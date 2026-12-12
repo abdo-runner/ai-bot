@@ -124,6 +124,11 @@ def _startup() -> None:
             log("webhook مسجّل على " + PUBLIC_URL)
         else:
             log("PUBLIC_URL أو WEBHOOK_SECRET ناقص — الويبهوك مش هيتسجّل")
+        try:
+            me = loop.run_until_complete(bot.get_me())
+            STATE["bot_username"] = getattr(me, "username", None)
+        except Exception as exc:  # noqa: BLE001
+            log("مقدرتش أجيب بيانات البوت: " + str(exc))
         STATE["ready"] = True
         STATE["bot_id"] = getattr(bot, "bot_id", None)
         log(f"جاهز — bot_id={STATE['bot_id']}")
@@ -186,6 +191,7 @@ def index():
         ok=bool(STATE["ready"]) and not STARTUP_ERROR,
         service="ai-bot",
         bot_id=STATE["bot_id"],
+        bot_username=STATE["bot_username"],
         ready=STATE["ready"],
         admin=(ai.global_config.get("admin_id") if not STARTUP_ERROR else None),
         public_url=PUBLIC_URL or None,
