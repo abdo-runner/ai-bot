@@ -29,7 +29,7 @@ REQUIRED = [("telebot", "pyTelegramBotAPI==4.38.0"), ("aiohttp", "aiohttp>=3.9")
 
 STARTUP_ERROR = ""
 STATE = {"ready": False, "updates": 0, "owner_messages": 0, "last_update_id": None,
-         "last_error": "", "last_update_at": None, "processing": 0, "last_duration": None, "last_done_at": None, "bot_id": None, "bot_username": None}
+         "last_error": "", "last_update_at": None, "processing": 0, "hb": None, "loop_started": False, "last_duration": None, "last_done_at": None, "bot_id": None, "bot_username": None}
 
 
 def log(msg: str) -> None:
@@ -156,6 +156,14 @@ def _startup() -> None:
         traceback.print_exc()
     finally:
         _ready.set()
+    async def _heartbeat() -> None:
+        while True:
+            STATE["hb"] = int(time.time())
+            await asyncio.sleep(1)
+
+    loop.create_task(_heartbeat())
+    STATE["loop_started"] = True
+    log("loop.run_forever() starting")
     loop.run_forever()
 
 
