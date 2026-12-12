@@ -29,7 +29,7 @@ REQUIRED = [("telebot", "pyTelegramBotAPI==4.38.0"), ("aiohttp", "aiohttp>=3.9")
 
 STARTUP_ERROR = ""
 STATE = {"ready": False, "updates": 0, "owner_messages": 0, "last_update_id": None,
-         "last_error": "", "last_update_at": None, "bot_id": None, "bot_username": None}
+         "last_error": "", "last_update_at": None, "processing": 0, "last_duration": None, "last_done_at": None, "bot_id": None, "bot_username": None}
 
 
 def log(msg: str) -> None:
@@ -154,23 +154,34 @@ def hook(secret: str):
     if bot is None:
         return jsonify(ok=False, error=STARTUP_ERROR or "البوت لسه بيقوم"), 503
     payload = request.get_json(force=True, silent=True) or {}
-    try:
+    msg = payload.get("message") or {}
+    STATE["updates"] += 1
+    STATE["last_update_id"] = payload.get("update_id")
+    STATE["last_update_at"] = int(time.time())
+    if (msg.get("from") or {}).get("id") == ai.global_config.get("admin_id"):
+        STATE["owner_messages"] += 1
+
+    def work() -> None:
+        started = time.time()
         try:
             update = Update.de_json(payload)
         except TypeError:
             update = Update.de_json(payload, bot)
-        msg = payload.get("message") or {}
-        STATE["updates"] += 1
-        STATE["last_update_id"] = payload.get("update_id")
-        STATE["last_update_at"] = int(time.time())
-        if (msg.get("from") or {}).get("id") == ai.global_config.get("admin_id"):
-            STATE["owner_messages"] += 1
-        future = asyncio.run_coroutine_threadsafe(bot.process_new_updates([update]), loop)
-        future.result(timeout=100)
-    except Exception as exc:  # noqa: BLE001
-        STATE["last_error"] = f"{type(exc).__name__}: {exc}"
-        log("خطأ في معالجة تحديث: " + STATE["last_error"])
-        traceback.print_exc()
+        try:
+            future = asyncio.run_coroutine_threadsafe(bot.process_new_updates([update]), loop)
+            future.result(timeout=600)
+            STATE["last_duration"] = round(time.time() - started, 1)
+            STATE["last_done_at"] = int(time.time())
+        except Exception as exc:  # noqa: BLE001
+            STATE["last_error"] = f"{type(exc).__name__}: {exc}"
+            STATE["last_duration"] = round(time.time() - started, 1)
+            log("خطأ في معالجة تحديث: " + STATE["last_error"])
+            traceback.print_exc()
+        finally:
+            STATE["processing"] = max(0, STATE["processing"] - 1)
+
+    STATE["processing"] += 1
+    threading.Thread(target=work, daemon=True).start()
     return "", 200
 
 
