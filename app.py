@@ -111,6 +111,16 @@ def _startup() -> None:
     asyncio.set_event_loop(loop)
     try:
         bot = ai.initialize()
+
+        def _unsupported(name: str):
+            async def _fail(*args, **kwargs):
+                raise RuntimeError(name + " not supported on this host")
+            return _fail
+
+        for _name in ("send_message_draft", "send_rich_message_draft"):
+            if hasattr(bot, _name):
+                setattr(bot, _name, _unsupported(_name))
+                log("disabled " + _name)
         loop.run_until_complete(ai.setup(ai.global_config["database"]))
         ai.register(bot)
         if PUBLIC_URL and SECRET:
