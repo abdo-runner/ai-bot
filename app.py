@@ -117,6 +117,13 @@ def _startup() -> None:
                 raise RuntimeError(name + " not supported on this host")
             return _fail
 
+        if os.environ.get("DIAG_STUB_STREAM") == "1":
+            async def _fake_stream(messages, enabled=None, **kw):
+                for part in ("أهلًا ", "بك ", "يا ", "عبدو"):
+                    yield part
+            ai.manager.stream = _fake_stream
+            log("DIAG: stream stubbed")
+
         for _name in ("send_message_draft", "send_rich_message_draft"):
             if hasattr(bot, _name):
                 setattr(bot, _name, _unsupported(_name))
