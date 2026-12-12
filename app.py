@@ -211,6 +211,23 @@ def healthz():
     return jsonify(body), (200 if ok else 503)
 
 
+@app.get("/debug-tasks")
+def debug_tasks():
+    if not SECRET or request.headers.get("X-Debug-Key") != SECRET:
+        abort(403)
+    out = []
+    try:
+        tasks = asyncio.all_tasks(loop)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error=str(exc))
+    for task in tasks:
+        stack = []
+        for frame in task.get_stack():
+            stack.append(f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno} {frame.f_code.co_name}")
+        out.append({"task": str(task)[:120], "done": task.done(), "stack": stack[-6:]})
+    return jsonify(ok=True, count=len(out), tasks=out)
+
+
 @app.get("/stats")
 def stats():
     return jsonify(STATE)
