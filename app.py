@@ -155,7 +155,10 @@ def hook(secret: str):
         return jsonify(ok=False, error=STARTUP_ERROR or "البوت لسه بيقوم"), 503
     payload = request.get_json(force=True, silent=True) or {}
     try:
-        update = Update.de_json(payload, bot)
+        try:
+            update = Update.de_json(payload)
+        except TypeError:
+            update = Update.de_json(payload, bot)
         msg = payload.get("message") or {}
         STATE["updates"] += 1
         STATE["last_update_id"] = payload.get("update_id")
