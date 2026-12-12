@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import os
+import sys
 import threading
 import traceback
 
@@ -24,6 +25,7 @@ PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 
 _spec = importlib.util.spec_from_file_location("ai_bot", os.path.join(BASE, "ai_bot.py"))
 ai = importlib.util.module_from_spec(_spec)
+sys.modules["ai_bot"] = ai
 _spec.loader.exec_module(ai)
 
 loop = asyncio.new_event_loop()
