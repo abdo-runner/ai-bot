@@ -79,6 +79,8 @@ from logging import Logger
 from pathlib import Path
 from telebot import asyncio_helper, util
 from telebot.apihelper import ApiTelegramException
+from telebot.asyncio_helper import ApiTelegramException as AsyncApiTelegramException
+TELEGRAM_ERRORS = (ApiTelegramException, AsyncApiTelegramException)
 from telebot.async_telebot import AsyncTeleBot
 from telebot.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InlineQuery, InlineQueryResultArticle, InputFile, InputRichMessage, InputTextMessageContent, LinkPreviewOptions, Message
 from telebot.util import extract_arguments
@@ -1082,11 +1084,13 @@ def filter_sudo(admin_id: int | str):
 async def is_admin(bot, chat_id: int, user_id: int) -> bool:
     try:
         admins = await bot.get_chat_administrators(chat_id)
-    except ApiTelegramException:
+    except TELEGRAM_ERRORS:
         return False
     return any(admin.user.id == user_id for admin in admins)
 FENCE = "```"
-def split_message(text: str, limit: int = 4096) -> list[str]:
+TELEGRAM_TEXT_LIMIT = 4096
+PREVIEW_LIMIT = TELEGRAM_TEXT_LIMIT - 96
+def split_message(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> list[str]:
     """ Splits long text on newlines and closes open code blocks."""
     if len(text) <= limit:
         return [text]
@@ -1114,7 +1118,7 @@ async def safe_edit(bot, chat_id: int, message_id: int, text: str, **kwargs):
             text=text,
             **kwargs,
         )
-    except ApiTelegramException as exc:
+    except TELEGRAM_ERRORS as exc:
         if "not modified" in str(exc).lower():
             return None
         if kwargs.get("parse_mode"):
@@ -1126,13 +1130,13 @@ async def safe_edit(bot, chat_id: int, message_id: int, text: str, **kwargs):
                     text=text,
                     **retry,
                 )
-            except ApiTelegramException:
+            except TELEGRAM_ERRORS:
                 return None
         return None
 async def safe_delete(bot, chat_id: int, message_id: int) -> None:
     try:
         await bot.delete_message(chat_id=chat_id, message_id=message_id)
-    except ApiTelegramException:
+    except TELEGRAM_ERRORS:
         pass
 @asynccontextmanager
 async def typing_indicator(bot, chat_id: int, action: str = "typing", interval: float = 4.5):
@@ -1291,8 +1295,9 @@ class Streamer:
         )
     async def _preview(self) -> None:
         text = self.buffer
-        if len(text) > self.limit:
-            text = text[: self.limit - len(self.cursor)]
+        limit = self.limit if self.draft_id else PREVIEW_LIMIT
+        if len(text) > limit:
+            text = text[: limit - len(self.cursor)]
         preview = text + self.cursor
         if preview == self.shown:
             return
@@ -1309,7 +1314,7 @@ class Streamer:
             await safe_delete(self.bot, self.chat_id, self.message_id)
             self.message_id = None
         text = self.buffer.strip() or self.placeholder
-        parts = split_message(text, self.limit)
+        parts = split_message(text, TELEGRAM_TEXT_LIMIT)
         for index, part in enumerate(parts):
             markup = self.reply_markup if index == len(parts) - 1 else None
             message = await self._send_rich(part, markup)
