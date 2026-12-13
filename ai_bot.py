@@ -1090,6 +1090,41 @@ async def is_admin(bot, chat_id: int, user_id: int) -> bool:
 FENCE = "```"
 TELEGRAM_TEXT_LIMIT = 4096
 PREVIEW_LIMIT = TELEGRAM_TEXT_LIMIT - 96
+CODE_BLOCK = re.compile(r"```([A-Za-z0-9_+.#-]*)[ \t]*\r?\n(.*?)```", re.S)
+CODE_SUFFIX = {
+    "python": ".py", "py": ".py", "py3": ".py",
+    "javascript": ".js", "js": ".js", "jsx": ".jsx", "node": ".js",
+    "typescript": ".ts", "ts": ".ts", "tsx": ".tsx",
+    "html": ".html", "css": ".css", "json": ".json", "xml": ".xml",
+    "bash": ".sh", "sh": ".sh", "shell": ".sh", "zsh": ".sh", "console": ".sh",
+    "sql": ".sql", "java": ".java", "kotlin": ".kt", "c": ".c", "cpp": ".cpp",
+    "c++": ".cpp", "csharp": ".cs", "cs": ".cs", "php": ".php", "ruby": ".rb",
+    "go": ".go", "rust": ".rs", "yaml": ".yml", "yml": ".yml", "toml": ".toml",
+    "dart": ".dart", "swift": ".swift", "lua": ".lua",
+}
+FILE_NOTE_CODE = "الكود جاهز في الملف 👇"
+FILE_NOTE_LONG = "الرد طويل، بعته في ملف 👇"
+def code_blocks(text: str) -> list[tuple[str, str]]:
+    return [(lang.strip().lower(), body) for lang, body in CODE_BLOCK.findall(text)]
+def is_code_answer(text: str) -> bool:
+    """ True when most of the answer is a fenced code block."""
+    blocks = code_blocks(text)
+    if not blocks:
+        return False
+    code_chars = sum(len(body) for _, body in blocks)
+    return code_chars >= max(1000, int(len(text) * 0.4))
+def file_reply(text: str) -> tuple[str, str, str] | None:
+    """ A long or code answer goes out as one document instead of split messages."""
+    blocks = code_blocks(text)
+    if blocks and is_code_answer(text):
+        body = "\n\n".join(body.rstrip() for _, body in blocks).strip() + "\n"
+        name = "answer" + CODE_SUFFIX.get(blocks[0][0], ".txt")
+        prose = CODE_BLOCK.sub("", text).strip()
+        note = FILE_NOTE_CODE if not prose else FILE_NOTE_CODE + "\n\n" + prose[:700]
+        return name, body, note
+    if len(text) > TELEGRAM_TEXT_LIMIT:
+        return "answer.txt", text + "\n", FILE_NOTE_LONG
+    return None
 def split_message(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> list[str]:
     """ Splits long text on newlines and closes open code blocks."""
     if len(text) <= limit:
@@ -1314,6 +1349,10 @@ class Streamer:
             await safe_delete(self.bot, self.chat_id, self.message_id)
             self.message_id = None
         text = self.buffer.strip() or self.placeholder
+        attachment = file_reply(text)
+        if attachment is not None:
+            await self._send_file(*attachment)
+            return
         parts = split_message(text, TELEGRAM_TEXT_LIMIT)
         for index, part in enumerate(parts):
             markup = self.reply_markup if index == len(parts) - 1 else None
@@ -1322,6 +1361,16 @@ class Streamer:
                 self.message_id = message.message_id
             else:
                 self.extra.append(message.message_id)
+    async def _send_file(self, name: str, body: str, note: str) -> None:
+        """ يبعت الرد كملف واحد ومعه سطر قصير في الشات."""
+        document = InputFile(io.BytesIO(body.encode("utf-8")), name)
+        message = await self.bot.send_document(
+            self.chat_id,
+            document,
+            caption=note[:1024] if note else None,
+            reply_markup=self.reply_markup,
+        )
+        self.message_id = getattr(message, "message_id", None)
     async def _send_rich(self, text: str, markup):
         try:
             return await self.bot.send_rich_message(
@@ -2083,7 +2132,7 @@ TEXT_SUFFIXES = {
     ".html", ".css", ".xml", ".yaml", ".yml", ".ini", ".conf", ".sh", ".sql", ".toml",
 }
 MAX_BYTES = 20 * 1024 * 1024
-MAX_TEXT = 12000
+MAX_TEXT = 300_000
 def upload_target(message: Message) -> tuple[str, str, str]:
     if message.photo:
         return message.photo[-1].file_id, "image/jpeg", "photo.jpg"
@@ -2105,6 +2154,13 @@ async def read_upload(bot: AsyncTeleBot, message: Message) -> bytes:
     if (info.file_size or 0) > MAX_BYTES:
         raise ValueError("file is too large")
     return await bot.download_file(info.file_path)
+def document_content(prompt: str, data: bytes) -> str:
+    """ يحوّل الملف النصي لمحتوى كامل داخل السياق."""
+    raw = data.decode("utf-8", errors="replace")
+    text = raw[:MAX_TEXT]
+    if len(text) < len(raw):
+        text += f"\n\n[... الملف أطول من الحد: اتقرأ {len(text)} حرف من {len(raw)}]"
+    return f"{prompt}\n\n---\n{text}"
 def image_parts(prompt: str, data: bytes, mime: str) -> list[dict]:
     encoded = base64.b64encode(data).decode()
     return [
@@ -2172,8 +2228,7 @@ def upload_handler(bot: AsyncTeleBot) -> None:
         if photo:
             messages[-1] = {"role": "user", "content": image_parts(prompt, data, mime)}
         else:
-            text = data.decode("utf-8", errors="replace")[:MAX_TEXT]
-            messages[-1] = {"role": "user", "content": f"{prompt}\n\n---\n{text}"}
+            messages[-1] = {"role": "user", "content": document_content(prompt, data)}
         answer = await stream_answer(
             bot,
             user,
@@ -2383,3 +2438,4 @@ if __name__ == "__main__":
             print("[bot] التوكن غلط أو اتلغى. جيب توكن صح من @BotFather وحطه في BOT_TOKEN.", file=sys.stderr)
             sys.exit(3)
         raise
+
