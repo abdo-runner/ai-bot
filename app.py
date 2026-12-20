@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import traceback
+from functools import wraps
 
 from flask import Flask, abort, jsonify, request
 
@@ -169,13 +170,23 @@ def ensure_booted() -> None:
 app = Flask(__name__)
 
 
-@app.before_request
-def _ensure():
-    ensure_booted()
+API_KEY = os.environ.get("WEB_API_KEY", "").strip()
+
+
+def require_api_key(view):
+    @wraps(view)
+    def protected(*args, **kwargs):
+        if API_KEY:
+            supplied = request.headers.get("X-API-Key", "").strip()
+            if supplied != API_KEY:
+                abort(401)
+        return view(*args, **kwargs)
+    return protected
 
 
 @app.post("/telegram/<secret>")
 def hook(secret: str):
+    ensure_booted()
     if not SECRET or secret != SECRET:
         abort(404)
     bot = _holder["bot"]
@@ -259,19 +270,207 @@ def stats():
     return jsonify(STATE)
 
 
+@app.get("/api/providers")
+@require_api_key
+def api_providers():
+    ensure_booted()
+    ai = _holder["ai"]
+    if ai is None:
+        return jsonify(ok=False, providers=[], error=_holder["error"] or "البوت لسه بيقوم"), 503
+    names = ai.manager.names()
+    arabic_labels = {
+        "pollinations": "بولينيشنز",
+        "phind": "فِند",
+        "openrouter": "أوبن روتر",
+        "deepinfra": "ديب إنفرا",
+    }
+    providers = []
+    for name in names:
+        provider = ai.manager.get(name)
+        providers.append({
+            "name": name,
+            "label": arabic_labels.get(name, getattr(provider, "label", name)),
+            "model": getattr(provider, "model", ""),
+            "ready": bool(provider.ready()),
+            "vision": bool(getattr(provider, "supports_vision", False)),
+        })
+    return jsonify(ok=True, providers=providers)
+
+
+@app.post("/api/chat")
+@require_api_key
+def api_chat():
+    ensure_booted()
+    ai = _holder["ai"]
+    if ai is None:
+        return jsonify(ok=False, error=_holder["error"] or "الخدمة الذكية ما زالت تعمل"), 503
+
+    payload = request.get_json(force=True, silent=True) or {}
+    prompt = str(payload.get("prompt") or "").strip()
+    messages = payload.get("messages")
+    provider = str(payload.get("provider") or "").strip() or None
+    model = str(payload.get("model") or "").strip() or None
+
+    if not isinstance(messages, list):
+        messages = [{"role": "user", "content": prompt}] if prompt else []
+    messages = [
+        {"role": str(item.get("role") or "user"),
+         "content": str(item.get("content") or "")}
+        for item in messages
+        if isinstance(item, dict) and str(item.get("content") or "").strip()
+    ][-30:]
+    if not messages:
+        return jsonify(ok=False, error="اكتب طلبك أولًا"), 400
+
+    loop = _holder["loop"]
+    try:
+        future = asyncio.run_coroutine_threadsafe(
+            ai.manager.chat(messages, provider=provider, model=model),
+            loop,
+        )
+        result = future.result(timeout=180)
+        return jsonify(
+            ok=True,
+            text=result.text,
+            provider=result.provider,
+            model=result.model,
+            elapsed=result.elapsed,
+        )
+    except Exception as exc:
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+
+
+@app.post("/api/image")
+@require_api_key
+def api_image():
+    ensure_booted()
+    ai = _holder["ai"]
+    if ai is None:
+        return jsonify(ok=False, error=_holder["error"] or "الخدمة الذكية ما زالت تعمل"), 503
+
+    payload = request.get_json(force=True, silent=True) or {}
+    prompt = str(payload.get("prompt") or "").strip()
+    if not prompt:
+        return jsonify(ok=False, error="اكتب وصف الصورة أولًا"), 400
+    try:
+        width = max(256, min(1536, int(payload.get("width") or 1024)))
+        height = max(256, min(1536, int(payload.get("height") or 1024)))
+        seed = payload.get("seed")
+        seed = int(seed) if seed not in (None, "") else None
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error="خيارات الصورة غير صحيحة"), 400
+
+    provider = ai.manager.get("pollinations")
+    if provider is None:
+        return jsonify(ok=False, error="مولد الصور غير متاح الآن"), 503
+    url = provider.image(prompt, width=width, height=height, seed=seed)
+    return jsonify(ok=True, url=url)
+
+
 @app.get("/")
 def index():
-    ai = _holder["ai"]
-    return jsonify(
-        ok=bool(STATE["ready"]) and not _holder["error"],
-        service="ai-bot",
-        bot_id=STATE["bot_id"],
-        bot_username=STATE["bot_username"],
-        ready=STATE["ready"],
-        admin=(ai.global_config.get("admin_id") if ai else None),
-        public_url=PUBLIC_URL or None,
-        webhook_configured=bool(PUBLIC_URL and SECRET),
-        error=_holder["error"] or None,
-        stats={k: STATE[k] for k in ("updates", "owner_messages", "last_update_id",
-                                     "last_error", "processing", "hb")},
-    )
+    return """<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>استوديو الذكاء البرمجي</title>
+  <style>
+    :root { color-scheme: dark; --bg:#090b10; --panel:#11151d; --line:#252b38; --text:#edf2f7; --muted:#9ca7b8; --accent:#7c6df2; --accent2:#38bdf8; }
+    * { box-sizing:border-box }
+    body { margin:0; background:radial-gradient(circle at 20% 0%,#171a35 0,transparent 32%),var(--bg); color:var(--text); font-family:Inter,Tahoma,Arial,sans-serif; height:100vh; overflow:hidden }
+    .app { display:grid; grid-template-columns:260px 1fr; height:100vh }
+    aside { border-left:1px solid var(--line); background:rgba(13,16,24,.92); padding:18px; display:flex; flex-direction:column; gap:14px }
+    main { min-width:0; display:grid; grid-template-rows:62px 1fr auto; }
+    .brand { display:flex; align-items:center; gap:10px; font-weight:800 }
+    .logo { width:38px;height:38px;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:grid;place-items:center }
+    .new { border:1px solid var(--line);background:#171c27;color:white;border-radius:12px;padding:12px;cursor:pointer }
+    .history { flex:1;overflow:auto }.item{padding:10px;border-radius:9px;color:var(--muted);font-size:14px}
+    header { border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 22px;background:rgba(9,11,16,.72);backdrop-filter:blur(12px)}
+    select,button,input { font:inherit }
+    select { border:1px solid var(--line);border-radius:9px;background:#151922;color:white;padding:8px 10px;max-width:200px }
+    .status { color:#86efac;font-size:13px }
+    #chat { overflow:auto;padding:28px max(28px,calc((100% - 860px)/2));scroll-behavior:smooth }
+    .message { display:flex;gap:12px;margin:0 0 22px;line-height:1.75 }.message.user{justify-content:flex-end}
+    .bubble { max-width:min(760px,88%);border:1px solid var(--line);border-radius:16px;padding:14px 16px;background:var(--panel);white-space:pre-wrap;overflow-wrap:anywhere }
+    .user .bubble { background:linear-gradient(135deg,#6358d7,#4f46b8);border-color:#7168db }
+    .role { width:32px;height:32px;border-radius:10px;display:grid;place-items:center;flex:none;background:#202634;font-size:13px }
+    pre { direction:ltr;text-align:left;white-space:pre-wrap;border-radius:12px;background:#080a0f;border:1px solid var(--line);padding:14px;overflow:auto }
+    code { font-family:"SFMono-Regular",Consolas,monospace }
+    .composer { padding:14px 22px 20px }
+    .box { max-width:860px;margin:auto;border:1px solid var(--line);border-radius:17px;background:#121620;display:flex;align-items:flex-end;padding:8px;box-shadow:0 12px 40px rgba(0,0,0,.25) }
+    textarea { flex:1;resize:none;border:0;outline:0;background:transparent;color:white;padding:10px;min-height:48px;max-height:180px }
+    .send { width:42px;height:42px;border:0;border-radius:11px;background:var(--accent);color:white;cursor:pointer;font-size:18px }
+    .send:disabled { opacity:.55;cursor:wait }
+    .hint { text-align:center;color:var(--muted);font-size:12px;margin-top:8px }
+    @media(max-width:760px){.app{grid-template-columns:1fr}aside{display:none}header{padding:0 14px}.composer{padding:10px}.bubble{max-width:92%}}
+  </style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div class="brand"><div class="logo">ذكا</div><span>استوديو الذكاء البرمجي</span></div>
+    <button class="new" id="newChat">+ محادثة جديدة</button>
+    <div class="history"><div class="item">محادثة البرمجة الحالية</div></div>
+  </aside>
+  <main>
+    <header>
+      <strong>المساعد البرمجي الذكي</strong>
+      <div style="display:flex;align-items:center;gap:10px">
+        <span class="status" id="status">● متصل</span>
+        <select id="provider"><option value="">أسرع مزود متاح</option></select>
+      </div>
+    </header>
+    <div id="chat">
+      <div class="message">      <div class="role">ذكا</div><div class="bubble">مرحبًا. أقدر أنشئ وأشرح الكود، أصلح الأخطاء، وأنظم مشروعك. اكتب المهمة المطلوبة.</div></div>
+    </div>
+    <div class="composer">
+      <div class="box">
+        <textarea id="prompt" rows="1" placeholder="صف التطبيق أو المشكلة البرمجية..."></textarea>
+        <button class="send" id="send" title="إرسال">↑</button>
+      </div>
+      <div class="hint">يدعم HTML وCSS وJavaScript وPython وواجهة GitHub البرمجية</div>
+    </div>
+  </main>
+</div>
+<script>
+const chat=document.querySelector('#chat'), prompt=document.querySelector('#prompt'), send=document.querySelector('#send'), provider=document.querySelector('#provider');
+let messages=[];
+function escapeHtml(s){const e=document.createElement('div');e.textContent=s;return e.innerHTML}
+function formatText(s){return escapeHtml(s).replace(/```([^\\n]*)\\n([\\s\\S]*?)```/g,(m,lang,code)=>'<pre><code>'+code.trim().replace(/&lt;\\/?(?:pre|code)&gt;/g,'')+'</code></pre>').replace(/\\n/g,'<br>')}
+function add(role,text){
+  const div=document.createElement('div'); div.className='message '+(role==='user'?'user':'');
+  div.innerHTML=(role==='user'?'<div class="bubble"></div>':'<div class="role">ذكا</div><div class="bubble"></div>');
+  div.querySelector('.bubble').innerHTML=role==='user'?escapeHtml(text):formatText(text);
+  chat.appendChild(div); chat.scrollTop=chat.scrollHeight; return div.querySelector('.bubble');
+}
+async function loadProviders(){
+  try{
+    const r=await fetch('/api/providers',{headers:{'X-API-Key':localStorage.aiKey||''}});
+    const d=await r.json();
+    document.querySelector('#status').textContent=d.ok?'● متصل':'● غير متصل';
+    if(d.ok)(d.providers||[]).filter(p=>p.ready).forEach(p=>provider.add(new Option(p.label+' · '+p.model,p.name)));
+  }catch(e){document.querySelector('#status').textContent='● غير متصل'}
+}
+async function submit(){
+  const text=prompt.value.trim(); if(!text||send.disabled)return;
+  prompt.value='';prompt.style.height='48px';add('user',text);
+  messages.push({role:'user',content:text});
+  send.disabled=true;add('assistant','يفكر الآن…');
+  const bubble=chat.lastElementChild.querySelector('.bubble');
+  try{
+    const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json','X-API-Key':localStorage.aiKey||''},body:JSON.stringify({messages,provider:provider.value||null})});
+    const d=await r.json();
+    if(!d.ok)throw new Error(d.error||'تعذر الحصول على إجابة');
+    bubble.innerHTML=formatText(d.text); messages.push({role:'assistant',content:d.text});
+  }catch(e){bubble.textContent='خطأ: '+e.message}
+  finally{send.disabled=false;chat.scrollTop=chat.scrollHeight}
+}
+send.addEventListener('click',submit);
+prompt.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit()}});
+prompt.addEventListener('input',()=>{prompt.style.height='48px';prompt.style.height=Math.min(prompt.scrollHeight,180)+'px'});
+document.querySelector('#newChat').addEventListener('click',()=>{messages=[];chat.innerHTML='<div class="message"><div class="role">AI</div><div class="bubble">ابدأ محادثة برمجية جديدة.</div></div>';prompt.focus()});
+loadProviders();
+</script>
+</body>
+</html>""", 200, {"Content-Type":"text/html; charset=utf-8"}
