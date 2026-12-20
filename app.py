@@ -20,9 +20,12 @@ import sys
 import threading
 import time
 import traceback
+import json
+import re
+from pathlib import Path
 from functools import wraps
 
-from flask import Flask, abort, jsonify, request
+from flask import Flask, abort, jsonify, request, send_file, redirect
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
@@ -169,8 +172,40 @@ def ensure_booted() -> None:
 
 app = Flask(__name__)
 
-
 API_KEY = os.environ.get("WEB_API_KEY", "").strip()
+WORKSPACE = Path(os.environ.get("WORKSPACE_PATH", os.path.join(BASE, "workspace"))).resolve()
+WORKSPACE.mkdir(parents=True, exist_ok=True)
+
+
+def ensure_ai():
+    ai = _holder["ai"]
+    if ai is not None:
+        return ai
+    ai = _import_bot_module()
+    _holder["ai"] = ai
+    return ai
+
+
+def safe_project(project_id: str) -> Path | None:
+    project_id = re.sub(r"[^a-zA-Z0-9_-]", "-", str(project_id)).strip("-")
+    if not project_id:
+        return None
+    project = (WORKSPACE / project_id).resolve()
+    if project.parent != WORKSPACE:
+        return None
+    return project
+
+
+def safe_project_file(project: Path, relative: str) -> Path | None:
+    relative = str(relative or "").replace("\\", "/").lstrip("/")
+    if not relative or relative.startswith("../"):
+        return None
+    target = (project / relative).resolve()
+    try:
+        target.relative_to(project.resolve())
+    except ValueError:
+        return None
+    return target
 
 
 def require_api_key(view):
@@ -273,10 +308,10 @@ def stats():
 @app.get("/api/providers")
 @require_api_key
 def api_providers():
-    ensure_booted()
-    ai = _holder["ai"]
-    if ai is None:
-        return jsonify(ok=False, providers=[], error=_holder["error"] or "البوت لسه بيقوم"), 503
+    try:
+        ai = ensure_ai()
+    except Exception as exc:
+        return jsonify(ok=False, providers=[], error=f"تعذر تحميل مزودي الذكاء: {type(exc).__name__}: {exc}"), 503
     names = ai.manager.names()
     arabic_labels = {
         "pollinations": "بولينيشنز",
@@ -300,10 +335,10 @@ def api_providers():
 @app.post("/api/chat")
 @require_api_key
 def api_chat():
-    ensure_booted()
-    ai = _holder["ai"]
-    if ai is None:
-        return jsonify(ok=False, error=_holder["error"] or "الخدمة الذكية ما زالت تعمل"), 503
+    try:
+        ai = ensure_ai()
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تعذر تحميل الذكاء الاصطناعي: {type(exc).__name__}: {exc}"), 503
 
     payload = request.get_json(force=True, silent=True) or {}
     prompt = str(payload.get("prompt") or "").strip()
@@ -343,10 +378,10 @@ def api_chat():
 @app.post("/api/image")
 @require_api_key
 def api_image():
-    ensure_booted()
-    ai = _holder["ai"]
-    if ai is None:
-        return jsonify(ok=False, error=_holder["error"] or "الخدمة الذكية ما زالت تعمل"), 503
+    try:
+        ai = ensure_ai()
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تعذر تحميل مولد الصور: {type(exc).__name__}: {exc}"), 503
 
     payload = request.get_json(force=True, silent=True) or {}
     prompt = str(payload.get("prompt") or "").strip()
@@ -367,8 +402,310 @@ def api_image():
     return jsonify(ok=True, url=url)
 
 
+@app.get("/api/projects")
+@require_api_key
+def api_projects():
+    projects = []
+    for project in sorted(WORKSPACE.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+        if project.is_dir():
+            files = sum(1 for p in project.rglob("*") if p.is_file())
+            projects.append({"id": project.name, "name": project.name, "files": files})
+    return jsonify(ok=True, workspace=str(WORKSPACE), projects=projects)
+
+
+@app.post("/api/projects")
+@require_api_key
+def api_project_create():
+    payload = request.get_json(force=True, silent=True) or {}
+    name = str(payload.get("name") or "مشروع-جديد").strip()
+    project_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", name, flags=re.UNICODE).strip("-").lower()
+    project_id = re.sub(r"^-+|-+$", "", project_id) or "project"
+    project = safe_project(project_id)
+    if project is None:
+        return jsonify(ok=False, error="اسم المشروع غير صالح"), 400
+    project.mkdir(parents=True, exist_ok=True)
+
+    files = payload.get("files")
+    if isinstance(files, dict):
+        for relative, content in files.items():
+            target = safe_project_file(project, relative)
+            if target is None:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(str(content), encoding="utf-8")
+    elif not any(project.iterdir()):
+        (project / "index.html").write_text(
+            "<!doctype html>\n<html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>"
+            + name
+            + "</title></head><body><h1>"
+            + name
+            + "</h1></body></html>\n",
+            encoding="utf-8",
+        )
+    return jsonify(ok=True, project={"id": project_id, "name": name})
+
+
+@app.get("/api/projects/<project_id>/files")
+@require_api_key
+def api_project_files(project_id):
+    project = safe_project(project_id)
+    if project is None or not project.exists():
+        return jsonify(ok=False, error="المشروع غير موجود"), 404
+    files = []
+    for path in sorted(project.rglob("*")):
+        if path.is_file():
+            relative = path.relative_to(project).as_posix()
+            if path.stat().st_size <= 2_000_000:
+                files.append({"path": relative, "size": path.stat().st_size,
+                              "content": path.read_text(encoding="utf-8", errors="replace")})
+    return jsonify(ok=True, project=project.name, files=files)
+
+
+@app.post("/api/projects/<project_id>/files")
+@require_api_key
+def api_project_save(project_id):
+    project = safe_project(project_id)
+    if project is None:
+        return jsonify(ok=False, error="المشروع غير صالح"), 400
+    payload = request.get_json(force=True, silent=True) or {}
+    relative = str(payload.get("path") or "")
+    target = safe_project_file(project, relative)
+    if target is None:
+        return jsonify(ok=False, error="مسار الملف غير صالح"), 400
+    content = payload.get("content")
+    if not isinstance(content, str):
+        return jsonify(ok=False, error="المحتوى يجب أن يكون نصًا"), 400
+    project.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return jsonify(ok=True, path=target.relative_to(project).as_posix())
+
+
+@app.get("/preview/<project_id>")
+@app.get("/preview/<project_id>/")
+@app.get("/preview/<project_id>/<path:relative>")
+def api_project_preview(project_id, relative="index.html"):
+    project = safe_project(project_id)
+    relative = relative or "index.html"
+    target = safe_project_file(project, relative) if project else None
+    if target is None:
+        abort(404)
+    if target.is_dir():
+        target = target / "index.html"
+    if not target.exists():
+        abort(404)
+    return send_file(str(target))
+
+
+@app.post("/api/projects/<project_id>/generate")
+@require_api_key
+def api_project_generate(project_id):
+    project = safe_project(project_id)
+    if project is None:
+        return jsonify(ok=False, error="المشروع غير صالح"), 400
+    payload = request.get_json(force=True, silent=True) or {}
+    prompt = str(payload.get("prompt") or "").strip()
+    if not prompt:
+        return jsonify(ok=False, error="اكتب وصف التطبيق"), 400
+    try:
+        ai = ensure_ai()
+        instruction = (
+            "أنشئ موقعًا ويبًا متكاملًا عربيًا. أعد JSON فقط بالشكل "
+            "{\"files\":{\"index.html\":\"...\",\"styles.css\":\"...\",\"script.js\":\"...\"}} "
+            "بدون Markdown ودون أي شرح خارج JSON. "
+            "المطلوب: " + prompt
+        )
+        loop = _holder["loop"]
+        if loop is not None and loop.is_running():
+            result = asyncio.run_coroutine_threadsafe(
+                ai.manager.chat([{"role": "user", "content": instruction}]), loop
+            ).result(timeout=180)
+            text = result.text
+        else:
+            text = asyncio.run(ai.manager.chat([{"role": "user", "content": instruction}])).text
+        match = re.search(r"\{[\s\S]*\}", text)
+        data = json.loads(match.group(0) if match else text)
+        files = data.get("files")
+        if not isinstance(files, dict) or not files:
+            raise ValueError("لم يرجع الذكاء تنسيق ملفات صحيحًا")
+        project.mkdir(parents=True, exist_ok=True)
+        written = []
+        for relative, content in files.items():
+            target = safe_project_file(project, relative)
+            if target is None or not isinstance(content, str):
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            written.append(target.relative_to(project).as_posix())
+        return jsonify(ok=True, files=written, preview=f"/preview/{project.name}/")
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تعذر إنشاء التطبيق: {type(exc).__name__}: {exc}"), 502
+
+
+@app.post("/api/video")
+@require_api_key
+def api_video():
+    payload = request.get_json(force=True, silent=True) or {}
+    prompt = str(payload.get("prompt") or "").strip()
+    if not prompt:
+        return jsonify(ok=False, error="اكتب وصف الفيديو"), 400
+    project_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(payload.get("project") or "video")).strip("-").lower() or "video"
+    project = safe_project(project_id)
+    if project is None:
+        return jsonify(ok=False, error="اسم المشروع غير صالح"), 400
+    project.mkdir(parents=True, exist_ok=True)
+    html = f"""<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>فيديو مولد</title>
+<style>body{{margin:0;background:#090b10;color:white;font-family:Tahoma;overflow:hidden}}canvas{{width:100vw;height:100vh}}button{{position:fixed;z-index:2}}</style></head>
+<body><button id="record">بدء التسجيل والتصدير</button><canvas id="canvas" width="1280" height="720"></canvas>
+<script>
+const c=document.querySelector('#canvas'),x=c.getContext('2d'),prompt={json.dumps(prompt)};
+let i=0, frames=0;
+function draw(){{
+ const g=x.createLinearGradient(0,0,c.width,c.height);g.addColorStop(0,'#181b46');g.addColorStop(1,'#7c3aed');
+ x.fillStyle=g;x.fillRect(0,0,c.width,c.height);x.fillStyle='rgba(255,255,255,.12)';
+ for(let n=0;n<24;n++){{x.beginPath();x.arc((n*113+frames*2)%c.width,(n*71+frames)%c.height,40+n%12,0,Math.PI*2);x.fill()}}
+ x.fillStyle='white';x.font='bold 64px Tahoma';x.textAlign='center';x.fillText(prompt.slice(0,42),c.width/2,c.height/2);
+ frames++;requestAnimationFrame(draw)
+}}
+draw();
+document.querySelector('#record').onclick=()=>{{const stream=c.captureStream(30),rec=new MediaRecorder(stream,{{mimeType:'video/webm'}}),chunks=[];
+ rec.ondataavailable=e=>chunks.push(e.data);rec.onstop=()=>{{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(chunks,{{type:'video/webm'}}));a.download='video.webm';a.click()}};
+ rec.start();setTimeout(()=>rec.stop(),8000);document.querySelector('#record').textContent='جارٍ التصوير...'}}
+</script></body></html>"""
+    target = project / "video.html"
+    target.write_text(html, encoding="utf-8")
+    return jsonify(ok=True, project=project.name, url=f"/preview/{project.name}/video.html")
+
+
+@app.post("/api/channels/send")
+@require_api_key
+def api_channel_send():
+    payload = request.get_json(force=True, silent=True) or {}
+    chat_id = str(payload.get("chat_id") or "").strip()
+    text = str(payload.get("text") or "").strip()
+    if not chat_id or not text:
+        return jsonify(ok=False, error="رقم القناة والنص مطلوبان"), 400
+    try:
+        ai = ensure_ai()
+        if not os.getenv("BOT_TOKEN"):
+            return jsonify(ok=False, error="BOT_TOKEN غير مضبوط"), 503
+        bot = ai.initialize()
+        loop = asyncio.new_event_loop()
+        sent = loop.run_until_complete(bot.send_message(chat_id, text))
+        loop.close()
+        return jsonify(ok=True, message_id=getattr(sent, "message_id", None))
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تعذر إرسال الرسالة: {type(exc).__name__}: {exc}"), 502
+
+
+@app.get("/api/github/status")
+@require_api_key
+def api_github_status():
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(BASE), "status", "--short", "--branch"],
+            capture_output=True, text=True, timeout=20
+        )
+        remote = subprocess.run(
+            ["git", "-C", str(BASE), "remote", "get-url", "origin"],
+            capture_output=True, text=True, timeout=20
+        )
+        return jsonify(ok=True, connected=bool(token), status=result.stdout.strip(),
+                       remote=remote.stdout.strip())
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تعذر قراءة حالة Git: {type(exc).__name__}: {exc}")
+
+
 @app.get("/")
 def index():
+    return redirect("/studio")
+
+
+@app.get("/studio")
+def studio():
+    return """<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>استوديو كلّ شيء</title>
+<style>
+:root{color-scheme:dark;--bg:#090b10;--panel:#11151d;--line:#252b38;--text:#f2f5f9;--muted:#9da8b8;--accent:#7568f6}
+*{box-sizing:border-box}body{margin:0;height:100vh;overflow:hidden;background:var(--bg);color:var(--text);font-family:Tahoma,Arial,sans-serif}
+.app{display:grid;grid-template-columns:232px 1fr;height:100vh}.side{background:#0d1017;border-left:1px solid var(--line);padding:16px;display:flex;flex-direction:column;gap:8px}
+.brand{display:flex;gap:10px;align-items:center;font-weight:bold;padding:4px 4px 16px}.logo{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;background:linear-gradient(135deg,#7568f6,#38bdf8)}
+.nav button,.primary{width:100%;border:1px solid transparent;background:transparent;color:var(--muted);padding:11px 12px;border-radius:9px;text-align:right;cursor:pointer}
+.nav button.active,.nav button:hover{background:#171b25;border-color:var(--line);color:white}.primary{background:var(--accent);color:white;text-align:center;border:0}.primary:disabled{opacity:.5}
+.main{min-width:0;display:grid;grid-template-rows:58px 1fr}.top{border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 20px}.online{color:#86efac;font-size:13px}
+.view{display:none;min-height:0}.view.active{display:grid}.chatView{grid-template-rows:1fr auto}.chat{overflow:auto;padding:24px}.bubble{max-width:760px;border:1px solid var(--line);background:var(--panel);border-radius:14px;padding:13px 15px;margin:10px 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7}.bubble.user{margin-right:auto;background:#554bd1}.bubble pre{direction:ltr;text-align:left;background:#080a0f;padding:12px;border-radius:8px;overflow:auto}
+.composer{display:flex;gap:8px;padding:12px 18px;border-top:1px solid var(--line)}textarea,input,select{background:#151922;border:1px solid var(--line);border-radius:9px;color:white;padding:10px}textarea{flex:1;resize:none;height:46px}.send{width:46px;border:0;border-radius:9px;background:var(--accent);color:white}
+.projectView{grid-template-columns:260px 1fr}.projectSide{border-left:1px solid var(--line);padding:14px;overflow:auto}.workspace{display:grid;grid-template-columns:220px 1fr 1fr;min-height:0}.files{border-left:1px solid var(--line);padding:10px;overflow:auto}.editor{border-left:1px solid var(--line);display:flex;flex-direction:column}.editor textarea{border:0;border-radius:0;resize:none;flex:1;font-family:monospace;direction:ltr}.preview{min-height:0}.preview iframe{border:0;width:100%;height:100%;background:white}
+.cardGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;padding:20px;overflow:auto}.card{border:1px solid var(--line);background:var(--panel);border-radius:13px;padding:16px}.card h3{margin-top:0}.card input,.card textarea,.card select{width:100%;margin:7px 0}.card textarea{height:100px}.resultImage{width:100%;border-radius:10px;margin-top:10px}.mono{direction:ltr;text-align:left;white-space:pre-wrap;background:#080a0f;border-radius:8px;padding:10px}
+.channelTools{padding:20px;overflow:auto}.channelTools input,.channelTools textarea{width:100%;margin:8px 0}.channelTools textarea{height:130px}
+.projectItem{border:1px solid var(--line);border-radius:8px;padding:9px;margin:6px 0;cursor:pointer}.projectItem:hover{border-color:var(--accent)}
+.fileItem{direction:ltr;text-align:left;padding:8px;border-radius:7px;cursor:pointer}.fileItem:hover{background:#1a1f29}
+@media(max-width:900px){.app{grid-template-columns:56px 1fr}.brand span,.nav button span{display:none}.nav button{text-align:center}.projectView{grid-template-columns:1fr}.projectSide{display:none}.workspace{grid-template-columns:1fr}.files{display:none}.preview{display:none}}
+</style>
+</head>
+<body>
+<div class="app">
+<aside class="side">
+<div class="brand"><div class="logo">ذكا</div><span>استوديو كل شيء</span></div>
+<nav class="nav">
+<button class="active" data-view="chat"><span>💬 الدردشة الذكية</span></button>
+<button data-view="projects"><span>🧩 التطبيقات والمشاريع</span></button>
+<button data-view="media"><span>🖼️ الصور والفيديو</span></button>
+<button data-view="channels"><span>📣 إدارة القنوات والبوتات</span></button>
+<button data-view="github"><span>🐙 GitHub</span></button>
+</nav>
+</aside>
+<main class="main">
+<header class="top"><strong id="title">الدردشة الذكية</strong><div><span class="online" id="status">● متصل</span> <select id="provider"><option value="">أفضل مزود متاح</option></select></div></header>
+<section id="chat" class="view chatView active"><div id="chatBox" class="chat"><div class="bubble">مرحبًا بك. أستطيع المساعدة في البرمجة، إنشاء تطبيقات كاملة، ومعاينة المشاريع مباشرة.</div></div><div class="composer"><textarea id="prompt" placeholder="صف ما تريد إنشاءه أو تعديله..."></textarea><button class="send" id="send">↑</button></div></section>
+<section id="projects" class="view projectView">
+<div class="projectSide"><button class="primary" id="newProject">+ مشروع جديد</button><button class="primary" id="generateProject" style="margin-top:8px">✨ إنشاء تطبيق بالذكاء</button><div id="projectList"></div></div>
+<div class="workspace"><div class="files" id="fileList"></div><div class="editor"><textarea id="codeEditor" spellcheck="false" placeholder="اختر ملفًا للتعديل"></textarea><button class="primary" id="saveFile">حفظ الملف</button></div><div class="preview"><iframe id="preview" title="معاينة التطبيق"></iframe></div></div>
+</section>
+<section id="media" class="view"><div class="cardGrid">
+<div class="card"><h3>توليد صورة</h3><textarea id="imagePrompt" placeholder="صف الصورة بالتفصيل"></textarea><button class="primary" id="makeImage">إنشاء الصورة</button><img class="resultImage" id="imageResult" alt="الصورة الناتجة"></div>
+<div class="card"><h3>توليد مشروع فيديو متحرك</h3><textarea id="videoPrompt" placeholder="صف مشهد الفيديو والنصوص والحركة"></textarea><button class="primary" id="makeVideo">إنشاء معاينة فيديو</button><div id="videoResult"></div></div>
+</div></section>
+<section id="channels" class="view"><div class="channelTools"><div class="card"><h3>إرسال عبر بوت تيليجرام</h3><input id="chatId" placeholder="معرّف القناة أو المحادثة"><textarea id="channelText" placeholder="النص الذي تريد إرساله"></textarea><button class="primary" id="sendChannel">إرسال</button><div id="channelResult"></div></div></div></section>
+<section id="github" class="view"><div class="cardGrid"><div class="card"><h3>حالة مستودع GitHub</h3><button class="primary" id="githubStatus">تحديث الحالة</button><pre class="mono" id="githubResult">اضغط لتحديث الحالة.</pre></div></div></section>
+</main></div>
+<script>
+const key=()=>localStorage.aiKey||'';let messages=[],project=null,currentFile=null;
+function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML}
+function fmt(s){return esc(s).replace(/```([^\\n]*)\\n([\\s\\S]*?)```/g,(m,l,c)=>'<pre><code>'+c+'</code></pre>').replace(/\\n/g,'<br>')}
+function auth(extra={}){return Object.assign({'Content-Type':'application/json','X-API-Key':key()},extra)}
+async function req(url,opt={}){const r=await fetch(url,opt);const d=await r.json();if(!r.ok&&!d.ok)throw new Error(d.error||'تعذر تنفيذ الطلب');return d}
+document.querySelectorAll('.nav button').forEach(b=>b.onclick=()=>{
+ document.querySelectorAll('.nav button').forEach(x=>x.classList.remove('active'));b.classList.add('active');
+ document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));document.querySelector('#'+b.dataset.view).classList.add('active');
+ document.querySelector('#title').textContent=b.textContent.trim();
+ if(b.dataset.view==='projects')loadProjects();
+});
+async function providers(){try{const d=await req('/api/providers',{headers:{'X-API-Key':key()}});document.querySelector('#status').textContent=d.ok?'● متصل':'● غير متصل';const p=document.querySelector('#provider');(d.providers||[]).filter(x=>x.ready).forEach(x=>p.add(new Option(x.label+' · '+x.model,x.name)))}catch(e){document.querySelector('#status').textContent='● غير متصل'}}
+function addChat(role,text){const d=document.createElement('div');d.className='bubble '+(role==='user'?'user':'');d.innerHTML=role==='user'?esc(text):fmt(text);document.querySelector('#chatBox').appendChild(d);d.scrollIntoView()}
+async function chat(){const t=document.querySelector('#prompt').value.trim();if(!t)return;document.querySelector('#prompt').value='';addChat('user',t);messages.push({role:'user',content:t});const d=document.createElement('div');d.className='bubble';d.textContent='يفكر الآن...';document.querySelector('#chatBox').appendChild(d);try{const r=await req('/api/chat',{method:'POST',headers:auth(),body:JSON.stringify({messages,provider:document.querySelector('#provider').value||null})});d.innerHTML=fmt(r.text);messages.push({role:'assistant',content:r.text})}catch(e){d.textContent='خطأ: '+e.message}}
+document.querySelector('#send').onclick=chat;document.querySelector('#prompt').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();chat()}};
+async function loadProjects(){const d=await req('/api/projects',{headers:{'X-API-Key':key()}});const out=document.querySelector('#projectList');out.innerHTML='';d.projects.forEach(p=>{const x=document.createElement('div');x.className='projectItem';x.textContent=p.name+' · '+p.files+' ملف';out.appendChild(x);x.onclick=()=>openProject(p.id)})}
+document.querySelector('#newProject').onclick=async()=>{const name=prompt('اسم المشروع');if(!name)return;const d=await req('/api/projects',{method:'POST',headers:auth(),body:JSON.stringify({name,files:{'index.html':'<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><title>'+name+'</title></head><body><h1>'+name+'</h1></body></html>'}})});await loadProjects();openProject(d.project.id)};
+document.querySelector('#generateProject').onclick=async()=>{const name=prompt('اسم التطبيق');if(!name)return;const promptText=prompt('صف التطبيق بالتفصيل');if(!promptText)return;const d=await req('/api/projects',{method:'POST',headers:auth(),body:JSON.stringify({name})});try{const g=await req('/api/projects/'+encodeURIComponent(d.project.id)+'/generate',{method:'POST',headers:auth(),body:JSON.stringify({prompt:promptText})});await loadProjects();await openProject(d.project.id);alert('تم إنشاء التطبيق ومعاينته')}catch(e){alert(e.message)}};
+async function openProject(id){project=id;const d=await req('/api/projects/'+encodeURIComponent(id)+'/files',{headers:{'X-API-Key':key()}});const list=document.querySelector('#fileList');list.innerHTML='';d.files.forEach(f=>{const x=document.createElement('div');x.className='fileItem';x.textContent=f.path;list.appendChild(x);x.onclick=()=>{currentFile=f.path;document.querySelector('#codeEditor').value=f.content}});document.querySelector('#preview').src='/preview/'+encodeURIComponent(id)+'/'}
+document.querySelector('#saveFile').onclick=async()=>{if(!project||!currentFile)return alert('اختر ملفًا أولًا');await req('/api/projects/'+encodeURIComponent(project)+'/files',{method:'POST',headers:auth(),body:JSON.stringify({path:currentFile,content:document.querySelector('#codeEditor').value})});document.querySelector('#preview').src='/preview/'+encodeURIComponent(project)+'/'+currentFile+'?v='+Date.now()};
+document.querySelector('#makeImage').onclick=async()=>{const prompt=document.querySelector('#imagePrompt').value.trim();if(!prompt)return;try{const d=await req('/api/image',{method:'POST',headers:auth(),body:JSON.stringify({prompt})});document.querySelector('#imageResult').src=d.url}catch(e){alert(e.message)}};
+document.querySelector('#makeVideo').onclick=async()=>{const prompt=document.querySelector('#videoPrompt').value.trim();if(!prompt)return;try{const d=await req('/api/video',{method:'POST',headers:auth(),body:JSON.stringify({prompt,project:'فيديو-'+Date.now()})});document.querySelector('#videoResult').innerHTML='<iframe style=\"width:100%;height:320px;border:1px solid #252b38\" src=\"'+d.url+'\"></iframe>'}catch(e){alert(e.message)}};
+document.querySelector('#sendChannel').onclick=async()=>{try{const d=await req('/api/channels/send',{method:'POST',headers:auth(),body:JSON.stringify({chat_id:document.querySelector('#chatId').value,text:document.querySelector('#channelText').value})});document.querySelector('#channelResult').textContent='تم الإرسال: '+d.message_id}catch(e){document.querySelector('#channelResult').textContent='خطأ: '+e.message}};
+document.querySelector('#githubStatus').onclick=async()=>{try{const d=await req('/api/github/status',{headers:{'X-API-Key':key()}});document.querySelector('#githubResult').textContent=JSON.stringify(d,null,2)}catch(e){document.querySelector('#githubResult').textContent=e.message}};
+providers();
+</script>
+</body></html>""", 200, {"Content-Type":"text/html; charset=utf-8"}
+
+
+@app.get("/legacy")
+def legacy_index():
     return """<!doctype html>
 <html lang="ar" dir="rtl">
 <head>
