@@ -33,6 +33,12 @@ the webhook, health endpoints, and web interface.
 - Build: `pip install -r requirements.txt`
 - Start: `gunicorn --workers 1 --threads 8 --timeout 180 --bind 0.0.0.0:$PORT app:app`
 
+## النشر على Render
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/abdo-runner/ai-bot)
+
+بعد النشر، ضع عنوان الخدمة المخصص في متغير `PUBLIC_URL`، ثم أعد نشر الخدمة.
+
 ## Web interface
 
 Open `/` or `/studio` to use the complete AI studio:
