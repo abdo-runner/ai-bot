@@ -17,6 +17,16 @@ the webhook, health endpoints, and web interface.
 - `DEEPINFRA_API_KEY` - optional DeepInfra provider key
 - `WORKSPACE_PATH` - project workspace directory (default `workspace/`)
 - `GITHUB_TOKEN` or `GH_TOKEN` - optional token for GitHub status and repository tools
+- `OWNER_EMAIL` - application owner email (defaults to `abdomahmoud3856@gmail.com`)
+- `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET` - GitHub OAuth sign-in credentials
+- `SESSION_SECRET` - persistent random key for secure owner sessions
+- `TELEGRAM_CHANNEL_ID` - default channel for scheduled Telegram publishing
+- `DISCORD_WEBHOOK_URL` / `SLACK_WEBHOOK_URL` - optional channel publishing integrations
+- `X_USER_ACCESS_TOKEN` - X API user access token with post-writing permission
+- `FACEBOOK_PAGE_ID` / `FACEBOOK_PAGE_ACCESS_TOKEN` - Meta Page publishing credentials
+- `INSTAGRAM_BUSINESS_USER_ID` / `INSTAGRAM_ACCESS_TOKEN` - Instagram professional account credentials
+- `META_GRAPH_API_VERSION` - Meta Graph API version (default `v24.0`)
+- `PUBLISH_DB_PATH` - SQLite file for queued social posts
 
 ## Run
 
@@ -31,8 +41,22 @@ Open `/` or `/studio` to use the complete AI studio:
 - إنشاء المشاريع وتوليد مواقع كاملة بالذكاء
 - محرر ملفات ومعاينة مباشرة داخل المتصفح
 - توليد صور ومعاينات فيديو قابلة للتسجيل
-- إرسال رسائل عبر بوت تيليجرام لقناة أو محادثة مصرح بها
+- تسجيل دخول المالك عبر GitHub OAuth بعد التحقق من البريد الموثق
+- تحرير ملفات التطبيق من لوحة المالك وحفظها ودفعها إلى GitHub
+- إنشاء مسودات منشورات عربية، والنشر أو الجدولة إلى Telegram وDiscord وSlack وX وFacebook وInstagram
 - متابعة حالة مستودع GitHub المحلي
+
+### إعداد دخول المالك والنشر
+
+أنشئ GitHub OAuth App واجعل عنوان callback هو
+`<PUBLIC_URL>/api/auth/github/callback`، ثم أضف معرّف العميل وسر العميل إلى
+إعدادات بيئة الاستضافة. يجب أن يطابق البريد الموثق في حساب GitHub قيمة
+`OWNER_EMAIL`. عيّن `SESSION_SECRET` ثابتًا وآمنًا. لدفع تعديلات الملفات من لوحة
+المالك، وفّر `GITHUB_TOKEN` بصلاحية محتوى المستودع. النشر الاجتماعي يحتاج بيانات
+اعتماد رسمية لكل منصة، وبوت تيليجرام يجب أن يكون مشرفًا في القناة. جدولة المنشورات
+تعمل ما دامت الخدمة مستمرة التشغيل. الوسائط للنشر تحتاج رابط HTTPS عامًا؛ يدعم
+الربط الرسمي النصوص والصور والفيديو حسب إمكانات كل منصة. ليظهر تعديل الشفرة لكل
+المستخدمين، اربط فرع `main` بمنصة الاستضافة وفَعّل النشر التلقائي بعد كل دفع.
 
 ```bash
 curl -X POST "$PUBLIC_URL/api/chat" \

@@ -52,8 +52,10 @@ load_dotenv(os.path.join(HERE, ".env"))
 _tok = str(os.getenv("BOT_TOKEN") or BOT_TOKEN or "").strip()
 _adm = str(os.getenv("ADMIN_ID") or ADMIN_ID or "").strip()
 if not re.fullmatch(r"\d{5,}:[A-Za-z0-9_-]{20,}", _tok):
-    print("[bot] التوكن ناقص أو لسه placeholder. افتح bot.py وحط BOT_TOKEN فوق (من @BotFather) وشغّل تاني.", file=sys.stderr)
-    sys.exit(2)
+    if __name__ == "__main__":
+        print("[bot] التوكن ناقص أو لسه placeholder. افتح bot.py وحط BOT_TOKEN فوق (من @BotFather) وشغّل تاني.", file=sys.stderr)
+        sys.exit(2)
+    _tok = ""
 os.environ["BOT_TOKEN_ALIAS"] = _tok
 os.environ["6086711056"] = _adm if _adm.isdigit() else ""
 os.environ.setdefault("DATABASE_PATH", os.path.join(HERE, "bot.db"))

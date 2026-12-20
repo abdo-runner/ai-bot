@@ -22,10 +22,19 @@ import time
 import traceback
 import json
 import re
+import secrets
+import urllib.parse
+import urllib.request
+import hmac
+import signal
+import sqlite3
+import base64
+import ipaddress
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from functools import wraps
 
-from flask import Flask, abort, jsonify, request, send_file, redirect
+from flask import Flask, abort, jsonify, request, send_file, redirect, session
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
@@ -171,10 +180,138 @@ def ensure_booted() -> None:
 
 
 app = Flask(__name__)
-
 API_KEY = os.environ.get("WEB_API_KEY", "").strip()
 WORKSPACE = Path(os.environ.get("WORKSPACE_PATH", os.path.join(BASE, "workspace"))).resolve()
 WORKSPACE.mkdir(parents=True, exist_ok=True)
+OWNER_EMAIL = os.environ.get("OWNER_EMAIL", "abdomahmoud3856@gmail.com").strip().lower()
+GITHUB_OAUTH_CLIENT_ID = os.environ.get("GITHUB_OAUTH_CLIENT_ID", "").strip()
+GITHUB_OAUTH_CLIENT_SECRET = os.environ.get("GITHUB_OAUTH_CLIENT_SECRET", "").strip()
+PUBLISH_DB = Path(os.environ.get("PUBLISH_DB_PATH", os.path.join(BASE, "publish.db"))).resolve()
+META_GRAPH_API_VERSION = os.environ.get("META_GRAPH_API_VERSION", "v24.0").strip()
+
+
+def session_secret() -> str:
+    configured = os.environ.get("SESSION_SECRET", "").strip()
+    if configured:
+        return configured
+    secret_file = Path(os.environ.get(
+        "SESSION_SECRET_FILE", str(WORKSPACE / ".session-secret")
+    )).resolve()
+    try:
+        return secret_file.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        secret_file.parent.mkdir(parents=True, exist_ok=True)
+        candidate = secrets.token_hex(32)
+        try:
+            fd = os.open(secret_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            return secret_file.read_text(encoding="utf-8").strip()
+        with os.fdopen(fd, "w", encoding="utf-8") as secret_handle:
+            secret_handle.write(candidate)
+        return candidate
+
+
+app.secret_key = session_secret()
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=bool(PUBLIC_URL.startswith("https://")),
+    PERMANENT_SESSION_LIFETIME=timedelta(days=7),
+)
+
+def git_environment():
+    env = os.environ.copy()
+    token = env.get("GITHUB_TOKEN") or env.get("GH_TOKEN")
+    if token:
+        credential = base64.b64encode(("x-access-token:" + token).encode("utf-8")).decode("ascii")
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+        env["GIT_CONFIG_VALUE_0"] = "AUTHORIZATION: basic " + credential
+    return env
+
+
+def publish_db():
+    PUBLISH_DB.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(PUBLISH_DB)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS scheduled_posts "
+        "(id INTEGER PRIMARY KEY AUTOINCREMENT, targets TEXT NOT NULL, "
+        "text TEXT NOT NULL, media_url TEXT, scheduled_at TEXT NOT NULL, "
+        "status TEXT NOT NULL DEFAULT 'pending', result TEXT)"
+    )
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(scheduled_posts)")}
+    if "claimed_at" not in columns:
+        conn.execute("ALTER TABLE scheduled_posts ADD COLUMN claimed_at TEXT")
+    return conn
+
+
+_scheduler_lock = threading.Lock()
+_scheduler_started = False
+
+
+def ensure_scheduler():
+    global _scheduler_started
+    with _scheduler_lock:
+        if _scheduler_started:
+            return
+        thread = threading.Thread(target=scheduled_publish_worker, name="scheduled-publisher", daemon=True)
+        thread.start()
+        _scheduler_started = True
+
+
+def scheduled_publish_worker():
+    while True:
+        try:
+            conn = publish_db()
+            now = datetime.now(timezone.utc).isoformat()
+            stale = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+            conn.execute(
+                "UPDATE scheduled_posts SET status='pending',claimed_at=NULL "
+                "WHERE status='processing' AND claimed_at<?",
+                (stale,),
+            )
+            conn.commit()
+            rows = conn.execute(
+                "SELECT id,targets,text,media_url,scheduled_at FROM scheduled_posts "
+                "WHERE status='pending' AND scheduled_at<=?",
+                (now,),
+            ).fetchall()
+            for row in rows:
+                claimed_at = datetime.now(timezone.utc).isoformat()
+                claimed = conn.execute(
+                    "UPDATE scheduled_posts SET status='processing',claimed_at=? "
+                    "WHERE id=? AND status='pending'",
+                    (claimed_at, row["id"]),
+                )
+                conn.commit()
+                if claimed.rowcount != 1:
+                    continue
+                try:
+                    targets = json.loads(row["targets"])
+                    results = publish_to_targets(
+                        row["text"], row["media_url"] or "", targets
+                    )
+                    succeeded = [result.get("ok") is not False for result in results.values()]
+                    status = (
+                        "published" if succeeded and all(succeeded)
+                        else "partial" if any(succeeded)
+                        else "failed"
+                    )
+                    conn.execute(
+                        "UPDATE scheduled_posts SET status=?,result=?,claimed_at=NULL WHERE id=?",
+                        (status, json.dumps(results, ensure_ascii=False), row["id"]),
+                    )
+                except Exception as exc:
+                    conn.execute(
+                        "UPDATE scheduled_posts SET status='failed',result=?,claimed_at=NULL WHERE id=?",
+                        (json.dumps({"error": type(exc).__name__}, ensure_ascii=False), row["id"]),
+                    )
+            conn.commit()
+            conn.close()
+        except Exception:
+            app.logger.exception("Scheduled publishing worker failed")
+        time.sleep(30)
 
 
 def ensure_ai():
@@ -211,12 +348,275 @@ def safe_project_file(project: Path, relative: str) -> Path | None:
 def require_api_key(view):
     @wraps(view)
     def protected(*args, **kwargs):
-        if API_KEY:
+        if API_KEY and not is_owner():
             supplied = request.headers.get("X-API-Key", "").strip()
             if supplied != API_KEY:
                 abort(401)
         return view(*args, **kwargs)
     return protected
+
+
+def is_owner():
+    return bool(session.get("owner"))
+
+
+def require_owner(view):
+    @wraps(view)
+    def protected(*args, **kwargs):
+        if not is_owner():
+            return jsonify(ok=False, error="يجب تسجيل الدخول بحساب مالك التطبيق"), 403
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            supplied = request.headers.get("X-CSRF-Token", "")
+            expected = session.get("csrf_token", "")
+            if not expected or not hmac.compare_digest(supplied, expected):
+                return jsonify(ok=False, error="رمز حماية الجلسة غير صالح"), 403
+        return view(*args, **kwargs)
+    return protected
+
+
+def github_api(path: str, token: str):
+    req = urllib.request.Request(
+        "https://api.github.com" + path,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": "Bearer " + token,
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "ai-bot-owner-console",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def http_request(url: str, payload: dict | None = None, headers: dict | None = None, method: str = "POST"):
+    body = None
+    request_headers = dict(headers or {})
+    if payload is not None:
+        if request_headers.get("Content-Type") == "application/json":
+            body = json.dumps(payload).encode("utf-8")
+        else:
+            body = urllib.parse.urlencode(payload).encode("utf-8")
+            request_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+    req = urllib.request.Request(url, data=body, headers=request_headers, method=method)
+    with urllib.request.urlopen(req, timeout=60) as response:
+        raw = response.read().decode("utf-8")
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return {"ok": True, "response": raw}
+
+
+def is_video_url(url: str) -> bool:
+    return urllib.parse.urlparse(url).path.lower().endswith((".mp4", ".mov", ".webm"))
+
+
+def is_public_media_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        return False
+    host = parsed.hostname.lower().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return address.is_global
+
+
+def publish_to_targets(text: str, media_url: str = "", targets: list[str] | None = None) -> dict:
+    results = {}
+    targets = targets or ["telegram"]
+
+    for target in targets:
+        target = str(target).strip().lower()
+        try:
+            if target == "telegram":
+                token = os.environ.get("BOT_TOKEN", "").strip()
+                chat_id = os.environ.get("TELEGRAM_CHANNEL_ID", "").strip()
+                if not token or not chat_id:
+                    raise RuntimeError("BOT_TOKEN أو TELEGRAM_CHANNEL_ID غير مضبوط")
+                base = f"https://api.telegram.org/bot{token}"
+                if media_url:
+                    url = base + ("/sendVideo" if is_video_url(media_url) else "/sendPhoto")
+                    key = "video" if is_video_url(media_url) else "photo"
+                    results[target] = http_request(url, {"chat_id": chat_id, key: media_url, "caption": text})
+                else:
+                    results[target] = http_request(base + "/sendMessage", {"chat_id": chat_id, "text": text})
+
+            elif target == "discord":
+                webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+                if not webhook:
+                    raise RuntimeError("DISCORD_WEBHOOK_URL غير مضبوط")
+                payload = {"content": text}
+                if media_url:
+                    payload["embeds"] = [{"image": {"url": media_url}}]
+                results[target] = http_request(webhook, payload, {"Content-Type": "application/json"})
+
+            elif target == "slack":
+                webhook = os.environ.get("SLACK_WEBHOOK_URL", "").strip()
+                if not webhook:
+                    raise RuntimeError("SLACK_WEBHOOK_URL غير مضبوط")
+                payload = {"text": text}
+                if media_url:
+                    payload["text"] = text + "\n" + media_url
+                results[target] = http_request(webhook, payload, {"Content-Type": "application/json"})
+
+            elif target == "x":
+                token = os.environ.get("X_USER_ACCESS_TOKEN", "").strip()
+                if not token:
+                    raise RuntimeError("X_USER_ACCESS_TOKEN غير مضبوط")
+                body = {"text": text}
+                if media_url:
+                    body["text"] = (text + "\n" + media_url).strip()
+                request_body = json.dumps(body).encode("utf-8")
+                req = urllib.request.Request(
+                    "https://api.x.com/2/tweets",
+                    data=request_body,
+                    headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=60) as response:
+                    results[target] = json.loads(response.read().decode("utf-8"))
+
+            elif target == "facebook":
+                page_id = os.environ.get("FACEBOOK_PAGE_ID", "").strip()
+                token = os.environ.get("FACEBOOK_PAGE_ACCESS_TOKEN", "").strip()
+                if not page_id or not token:
+                    raise RuntimeError("بيانات صفحة فيسبوك غير مضبوطة")
+                payload = {"message": text, "access_token": token}
+                if media_url:
+                    payload["link"] = media_url
+                results[target] = http_request(
+                    f"https://graph.facebook.com/{META_GRAPH_API_VERSION}/{page_id}/feed", payload
+                )
+
+            elif target == "instagram":
+                user_id = os.environ.get("INSTAGRAM_BUSINESS_USER_ID", "").strip()
+                token = os.environ.get("INSTAGRAM_ACCESS_TOKEN", "").strip()
+                if not user_id or not token:
+                    raise RuntimeError("بيانات حساب إنستغرام غير مضبوطة")
+                if not media_url:
+                    raise RuntimeError("نشر إنستغرام يحتاج صورة أو فيديو عامًا")
+                is_video = is_video_url(media_url)
+                payload = {
+                    "caption": text,
+                    "access_token": token,
+                }
+                if is_video:
+                    payload["media_type"] = "REELS"
+                    payload["video_url"] = media_url
+                else:
+                    payload["image_url"] = media_url
+                creation = http_request(
+                    f"https://graph.facebook.com/{META_GRAPH_API_VERSION}/{user_id}/media", payload
+                )
+                creation_id = str(creation.get("id") or "")
+                if not creation_id:
+                    raise RuntimeError("تعذر إنشاء منشور إنستغرام")
+                results[target] = http_request(
+                    f"https://graph.facebook.com/{META_GRAPH_API_VERSION}/{user_id}/media_publish",
+                    {"creation_id": creation_id, "access_token": token},
+                )
+
+            else:
+                raise RuntimeError(f"منصة غير مدعومة أو غير مضبوطة: {target}")
+        except Exception as exc:
+            results[target] = {"ok": False, "error": f"{type(exc).__name__}: تعذر النشر"}
+    return results
+
+
+@app.get("/api/auth/status")
+def api_auth_status():
+    csrf_token = session.setdefault("csrf_token", secrets.token_urlsafe(32))
+    return jsonify(
+        ok=True,
+        owner=is_owner(),
+        email=session.get("owner_email") if is_owner() else None,
+        login=session.get("github_login") if is_owner() else None,
+        csrf_token=csrf_token,
+        oauth_configured=bool(GITHUB_OAUTH_CLIENT_ID and GITHUB_OAUTH_CLIENT_SECRET),
+        owner_email=OWNER_EMAIL,
+    )
+
+
+@app.get("/api/auth/github")
+def api_auth_github():
+    if not GITHUB_OAUTH_CLIENT_ID:
+        return jsonify(ok=False, error="GITHUB_OAUTH_CLIENT_ID غير مضبوط"), 503
+    state = secrets.token_urlsafe(32)
+    session["oauth_state"] = state
+    callback = (PUBLIC_URL or request.url_root.rstrip("/")) + "/api/auth/github/callback"
+    params = urllib.parse.urlencode({
+        "client_id": GITHUB_OAUTH_CLIENT_ID,
+        "redirect_uri": callback,
+        "scope": "read:user user:email",
+        "state": state,
+    })
+    return redirect("https://github.com/login/oauth/authorize?" + params)
+
+
+@app.get("/api/auth/github/callback")
+def api_auth_github_callback():
+    state = request.args.get("state", "")
+    expected = session.pop("oauth_state", "")
+    if not expected or not hmac.compare_digest(state, expected):
+        return redirect("/studio?auth=invalid-state")
+    code = request.args.get("code", "").strip()
+    if not code:
+        return redirect("/studio?auth=cancelled")
+    if not GITHUB_OAUTH_CLIENT_ID or not GITHUB_OAUTH_CLIENT_SECRET:
+        return redirect("/studio?auth=not-configured")
+
+    callback = (PUBLIC_URL or request.url_root.rstrip("/")) + "/api/auth/github/callback"
+    data = urllib.parse.urlencode({
+        "client_id": GITHUB_OAUTH_CLIENT_ID,
+        "client_secret": GITHUB_OAUTH_CLIENT_SECRET,
+        "code": code,
+        "redirect_uri": callback,
+    }).encode("utf-8")
+    token_request = urllib.request.Request(
+        "https://github.com/login/oauth/access_token",
+        data=data,
+        headers={"Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(token_request, timeout=20) as response:
+            token_data = json.loads(response.read().decode("utf-8"))
+        token = str(token_data.get("access_token") or "")
+        if not token:
+            return redirect("/studio?auth=token-failed")
+
+        profile = github_api("/user", token)
+        emails = github_api("/user/emails", token)
+        verified_emails = {
+            str(item.get("email") or "").strip().lower()
+            for item in emails
+            if item.get("verified")
+        }
+        if OWNER_EMAIL not in verified_emails:
+            session.pop("owner", None)
+            session.pop("owner_email", None)
+            session.pop("github_login", None)
+            return redirect("/studio?auth=not-owner")
+
+        session["owner"] = True
+        session["owner_email"] = OWNER_EMAIL
+        session["github_login"] = str(profile.get("login") or "")
+        session["csrf_token"] = secrets.token_urlsafe(32)
+        session.permanent = True
+        return redirect("/studio?auth=owner")
+    except Exception as exc:
+        app.logger.warning("GitHub OAuth failed: %s", type(exc).__name__)
+        return redirect("/studio?auth=failed")
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout():
+    for key in ("owner", "owner_email", "github_login", "oauth_state", "csrf_token"):
+        session.pop(key, None)
+    return jsonify(ok=True)
 
 
 @app.post("/telegram/<secret>")
@@ -579,6 +979,7 @@ document.querySelector('#record').onclick=()=>{{const stream=c.captureStream(30)
 
 
 @app.post("/api/channels/send")
+@require_owner
 @require_api_key
 def api_channel_send():
     payload = request.get_json(force=True, silent=True) or {}
@@ -599,6 +1000,132 @@ def api_channel_send():
         return jsonify(ok=False, error=f"تعذر إرسال الرسالة: {type(exc).__name__}: {exc}"), 502
 
 
+@app.get("/api/social/status")
+@require_owner
+def api_social_status():
+    return jsonify(ok=True, platforms={
+        "telegram": bool(os.environ.get("BOT_TOKEN") and os.environ.get("TELEGRAM_CHANNEL_ID")),
+        "discord": bool(os.environ.get("DISCORD_WEBHOOK_URL")),
+        "slack": bool(os.environ.get("SLACK_WEBHOOK_URL")),
+        "x": bool(os.environ.get("X_USER_ACCESS_TOKEN")),
+        "facebook": bool(os.environ.get("FACEBOOK_PAGE_ID") and os.environ.get("FACEBOOK_PAGE_ACCESS_TOKEN")),
+        "instagram": bool(os.environ.get("INSTAGRAM_BUSINESS_USER_ID") and os.environ.get("INSTAGRAM_ACCESS_TOKEN")),
+    })
+
+
+@app.post("/api/social/draft")
+@require_owner
+@require_api_key
+def api_social_draft():
+    payload = request.get_json(force=True, silent=True) or {}
+    idea = str(payload.get("idea") or "").strip()
+    targets = payload.get("targets")
+    if not idea:
+        return jsonify(ok=False, error="اكتب فكرة المنشور أولًا"), 400
+    labels = {
+        "telegram": "تيليجرام",
+        "discord": "ديسكورد",
+        "slack": "سلاك",
+        "x": "منصة إكس",
+        "facebook": "فيسبوك",
+        "instagram": "إنستغرام",
+    }
+    platforms = [labels.get(str(target), str(target)) for target in targets or []]
+    instruction = (
+        "اكتب منشورًا جذابًا باللغة العربية الفصحى المبسطة، مناسبًا للنشر على "
+        + (" و".join(platforms) if platforms else "منصات التواصل الاجتماعي")
+        + ". اجعله واضحًا وطبيعيًا، أضف وسومًا قليلة مناسبة، ولا تدّع حقائق غير مذكورة. "
+        "أعد نص المنشور فقط دون مقدمات أو تنسيق JSON. فكرة المستخدم: "
+        + idea[:4000]
+    )
+    try:
+        ai = ensure_ai()
+        loop = _holder["loop"]
+        if loop is not None and loop.is_running():
+            result = asyncio.run_coroutine_threadsafe(
+                ai.manager.chat([{"role": "user", "content": instruction}]), loop
+            ).result(timeout=180)
+        else:
+            result = asyncio.run(ai.manager.chat([{"role": "user", "content": instruction}]))
+        return jsonify(ok=True, draft=result.text, provider=result.provider, model=result.model)
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تعذر إنشاء المنشور: {type(exc).__name__}: {exc}"), 502
+
+
+@app.post("/api/social/publish")
+@require_owner
+@require_api_key
+def api_social_publish():
+    payload = request.get_json(force=True, silent=True) or {}
+    text = str(payload.get("text") or "").strip()
+    media_url = str(payload.get("media_url") or "").strip()
+    targets = payload.get("targets")
+    if not text:
+        return jsonify(ok=False, error="اكتب المحتوى الذي تريد نشره"), 400
+    if media_url and not is_public_media_url(media_url):
+        return jsonify(ok=False, error="رابط الوسائط يجب أن يكون HTTPS عامًا وآمنًا"), 400
+    if not isinstance(targets, list) or not targets:
+        targets = ["telegram"]
+    targets = list(dict.fromkeys(str(target).strip().lower() for target in targets if str(target).strip()))
+    allowed_targets = {"telegram", "discord", "slack", "x", "facebook", "instagram"}
+    if any(target not in allowed_targets for target in targets):
+        return jsonify(ok=False, error="منصة نشر غير مدعومة"), 400
+    results = publish_to_targets(text, media_url, targets)
+    success = [name for name, result in results.items() if result.get("ok") is not False]
+    return jsonify(ok=bool(success), published=success, results=results)
+
+
+@app.post("/api/social/schedule")
+@require_owner
+@require_api_key
+def api_social_schedule():
+    payload = request.get_json(force=True, silent=True) or {}
+    text = str(payload.get("text") or "").strip()
+    media_url = str(payload.get("media_url") or "").strip()
+    targets = payload.get("targets")
+    scheduled_at = str(payload.get("scheduled_at") or "").strip()
+    if not text or not scheduled_at:
+        return jsonify(ok=False, error="النص ووقت النشر مطلوبان"), 400
+    if media_url and not is_public_media_url(media_url):
+        return jsonify(ok=False, error="رابط الوسائط يجب أن يكون HTTPS عامًا وآمنًا"), 400
+    if not isinstance(targets, list) or not targets:
+        targets = ["telegram"]
+    targets = list(dict.fromkeys(str(target).strip().lower() for target in targets if str(target).strip()))
+    allowed_targets = {"telegram", "discord", "slack", "x", "facebook", "instagram"}
+    if any(target not in allowed_targets for target in targets):
+        return jsonify(ok=False, error="منصة نشر غير مدعومة"), 400
+    try:
+        parsed = datetime.fromisoformat(scheduled_at.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        normalized = parsed.astimezone(timezone.utc).isoformat()
+    except ValueError:
+        return jsonify(ok=False, error="صيغة وقت النشر غير صحيحة"), 400
+    conn = publish_db()
+    cursor = conn.execute(
+        "INSERT INTO scheduled_posts(targets,text,media_url,scheduled_at,status) VALUES(?,?,?,?,?)",
+        (json.dumps(targets, ensure_ascii=False), text, media_url, normalized, "pending"),
+    )
+    conn.commit()
+    post_id = cursor.lastrowid
+    conn.close()
+    ensure_scheduler()
+    return jsonify(ok=True, id=post_id, scheduled_at=normalized)
+
+
+@app.get("/api/social/history")
+@require_owner
+def api_social_history():
+    ensure_scheduler()
+    conn = publish_db()
+    rows = conn.execute(
+        "SELECT id,targets,text,media_url,scheduled_at,status,result "
+        "FROM scheduled_posts ORDER BY id DESC LIMIT 100"
+    ).fetchall()
+    conn.close()
+    return jsonify(ok=True, posts=[dict(row) for row in rows])
+
+
 @app.get("/api/github/status")
 @require_api_key
 def api_github_status():
@@ -612,10 +1139,119 @@ def api_github_status():
             ["git", "-C", str(BASE), "remote", "get-url", "origin"],
             capture_output=True, text=True, timeout=20
         )
+        remote_url = remote.stdout.strip()
+        parsed_remote = urllib.parse.urlsplit(remote_url)
+        if parsed_remote.password or parsed_remote.username:
+            host = parsed_remote.hostname or ""
+            if parsed_remote.port:
+                host += f":{parsed_remote.port}"
+            remote_url = urllib.parse.urlunsplit(
+                (parsed_remote.scheme, host, parsed_remote.path, "", "")
+            )
         return jsonify(ok=True, connected=bool(token), status=result.stdout.strip(),
-                       remote=remote.stdout.strip())
+                       remote=remote_url)
     except Exception as exc:
         return jsonify(ok=False, error=f"تعذر قراءة حالة Git: {type(exc).__name__}: {exc}")
+
+
+@app.get("/api/admin/source")
+@require_owner
+def api_admin_source():
+    allowed = ("app.py", "ai_bot.py", "requirements.txt", "README.md")
+    files = []
+    for name in allowed:
+        path = Path(BASE) / name
+        if path.exists():
+            files.append({
+                "path": name,
+                "size": path.stat().st_size,
+                "content": path.read_text(encoding="utf-8", errors="replace"),
+            })
+    return jsonify(ok=True, files=files)
+
+
+@app.post("/api/admin/source/save")
+@require_owner
+@require_api_key
+def api_admin_source_save():
+    payload = request.get_json(force=True, silent=True) or {}
+    relative = str(payload.get("path") or "")
+    content = payload.get("content")
+    allowed = {"app.py", "ai_bot.py", "requirements.txt", "README.md"}
+    if relative not in allowed:
+        return jsonify(ok=False, error="ملف غير مسموح بتعديله"), 400
+    if not isinstance(content, str):
+        return jsonify(ok=False, error="المحتوى يجب أن يكون نصًا"), 400
+    target = Path(BASE) / relative
+    target.write_text(content, encoding="utf-8")
+
+    message = str(payload.get("message") or "Update AI studio from owner console").strip()
+    commit_enabled = bool(payload.get("commit", True))
+    push_enabled = bool(payload.get("push", True))
+    result = {"ok": True, "path": relative}
+    try:
+        if commit_enabled:
+            added = subprocess.run(
+                ["git", "-C", str(BASE), "add", "--", relative],
+                capture_output=True, text=True, timeout=20,
+            )
+            if added.returncode != 0:
+                return jsonify(ok=False, error="تعذر تجهيز الملف للحفظ", details=added.stderr[-1000:])
+            committed = subprocess.run(
+                ["git", "-C", str(BASE), "-c", "user.name=Abdo Mahmoud",
+                 "-c", "user.email=" + OWNER_EMAIL, "commit", "-m", message,
+                 "--", relative],
+                capture_output=True, text=True, timeout=30,
+            )
+            if committed.returncode != 0:
+                return jsonify(ok=False, error="تعذر إنشاء الحفظ في Git",
+                               details=(committed.stderr or committed.stdout)[-1000:])
+            result["commit"] = committed.stdout.strip()
+        if push_enabled:
+            pushed = subprocess.run(["git", "-C", str(BASE), "push", "origin", "main"],
+                                    capture_output=True, text=True, timeout=60, env=git_environment())
+            if pushed.returncode != 0:
+                return jsonify(ok=False, error="تم حفظ الملف لكن تعذر الدفع إلى GitHub",
+                               details=pushed.stderr[-1000:])
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تم حفظ الملف لكن تعذر الحفظ في Git: {type(exc).__name__}: {exc}")
+    return jsonify(result)
+
+
+@app.post("/api/admin/update")
+@require_owner
+@require_api_key
+def api_admin_update():
+    try:
+        fetch = subprocess.run(["git", "-C", str(BASE), "fetch", "origin", "main"],
+                               capture_output=True, text=True, timeout=60, env=git_environment())
+        if fetch.returncode != 0:
+            return jsonify(ok=False, error="تعذر جلب التحديث", details=fetch.stderr[-1000:])
+        pull = subprocess.run(["git", "-C", str(BASE), "pull", "--ff-only", "origin", "main"],
+                              capture_output=True, text=True, timeout=60, env=git_environment())
+        if pull.returncode != 0:
+            return jsonify(ok=False, error="تعذر تطبيق التحديث", details=pull.stderr[-1000:])
+        deps = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+             "-q", "-r", os.path.join(BASE, "requirements.txt")],
+            capture_output=True, text=True, timeout=300,
+        )
+        if deps.returncode != 0:
+            return jsonify(ok=False, error="الكود جُلب لكن تعذر تحديث المكتبات",
+                           details=deps.stderr[-1000:])
+        reload_requested = False
+        try:
+            parent_pid = os.getppid()
+            with open("/proc/self/cmdline", "rb") as cmdline:
+                if b"gunicorn" in cmdline.read():
+                    os.kill(parent_pid, signal.SIGHUP)
+                    reload_requested = True
+        except Exception:
+            reload_requested = False
+        return jsonify(ok=True, output=pull.stdout.strip(),
+                       reloading=reload_requested)
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تعذر تحديث التطبيق: {type(exc).__name__}: {exc}")
 
 
 @app.get("/")
@@ -641,7 +1277,7 @@ def studio():
 .view{display:none;min-height:0}.view.active{display:grid}.chatView{grid-template-rows:1fr auto}.chat{overflow:auto;padding:24px}.bubble{max-width:760px;border:1px solid var(--line);background:var(--panel);border-radius:14px;padding:13px 15px;margin:10px 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7}.bubble.user{margin-right:auto;background:#554bd1}.bubble pre{direction:ltr;text-align:left;background:#080a0f;padding:12px;border-radius:8px;overflow:auto}
 .composer{display:flex;gap:8px;padding:12px 18px;border-top:1px solid var(--line)}textarea,input,select{background:#151922;border:1px solid var(--line);border-radius:9px;color:white;padding:10px}textarea{flex:1;resize:none;height:46px}.send{width:46px;border:0;border-radius:9px;background:var(--accent);color:white}
 .projectView{grid-template-columns:260px 1fr}.projectSide{border-left:1px solid var(--line);padding:14px;overflow:auto}.workspace{display:grid;grid-template-columns:220px 1fr 1fr;min-height:0}.files{border-left:1px solid var(--line);padding:10px;overflow:auto}.editor{border-left:1px solid var(--line);display:flex;flex-direction:column}.editor textarea{border:0;border-radius:0;resize:none;flex:1;font-family:monospace;direction:ltr}.preview{min-height:0}.preview iframe{border:0;width:100%;height:100%;background:white}
-.cardGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;padding:20px;overflow:auto}.card{border:1px solid var(--line);background:var(--panel);border-radius:13px;padding:16px}.card h3{margin-top:0}.card input,.card textarea,.card select{width:100%;margin:7px 0}.card textarea{height:100px}.resultImage{width:100%;border-radius:10px;margin-top:10px}.mono{direction:ltr;text-align:left;white-space:pre-wrap;background:#080a0f;border-radius:8px;padding:10px}
+.cardGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;padding:20px;overflow:auto}.card{border:1px solid var(--line);background:var(--panel);border-radius:13px;padding:16px}.card h3{margin-top:0}.card input,.card textarea,.card select{width:100%;margin:7px 0}.card textarea{height:100px}.resultImage{width:100%;border-radius:10px;margin-top:10px}.mono{direction:ltr;text-align:left;white-space:pre-wrap;background:#080a0f;border-radius:8px;padding:10px}.ownerEditor{grid-column:1/-1}.ownerEditor textarea{height:360px;direction:ltr;text-align:left;font-family:monospace}
 .channelTools{padding:20px;overflow:auto}.channelTools input,.channelTools textarea{width:100%;margin:8px 0}.channelTools textarea{height:130px}
 .projectItem{border:1px solid var(--line);border-radius:8px;padding:9px;margin:6px 0;cursor:pointer}.projectItem:hover{border-color:var(--accent)}
 .fileItem{direction:ltr;text-align:left;padding:8px;border-radius:7px;cursor:pointer}.fileItem:hover{background:#1a1f29}
@@ -657,6 +1293,7 @@ def studio():
 <button data-view="projects"><span>🧩 التطبيقات والمشاريع</span></button>
 <button data-view="media"><span>🖼️ الصور والفيديو</span></button>
 <button data-view="channels"><span>📣 إدارة القنوات والبوتات</span></button>
+<button data-view="social"><span>🌐 النشر الاجتماعي</span></button>
 <button data-view="github"><span>🐙 GitHub</span></button>
 </nav>
 </aside>
@@ -672,14 +1309,38 @@ def studio():
 <div class="card"><h3>توليد مشروع فيديو متحرك</h3><textarea id="videoPrompt" placeholder="صف مشهد الفيديو والنصوص والحركة"></textarea><button class="primary" id="makeVideo">إنشاء معاينة فيديو</button><div id="videoResult"></div></div>
 </div></section>
 <section id="channels" class="view"><div class="channelTools"><div class="card"><h3>إرسال عبر بوت تيليجرام</h3><input id="chatId" placeholder="معرّف القناة أو المحادثة"><textarea id="channelText" placeholder="النص الذي تريد إرساله"></textarea><button class="primary" id="sendChannel">إرسال</button><div id="channelResult"></div></div></div></section>
-<section id="github" class="view"><div class="cardGrid"><div class="card"><h3>حالة مستودع GitHub</h3><button class="primary" id="githubStatus">تحديث الحالة</button><pre class="mono" id="githubResult">اضغط لتحديث الحالة.</pre></div></div></section>
+<section id="social" class="view"><div class="channelTools">
+<div class="card"><h3>النشر الموحد على المنصات</h3>
+<div id="socialStatus">جارٍ قراءة إعدادات النشر...</div>
+<div style="display:grid;grid-template-columns:repeat(3,minmax(140px,1fr));gap:8px">
+<label><input type="checkbox" class="socialTarget" value="telegram" checked> تيليجرام</label>
+<label><input type="checkbox" class="socialTarget" value="discord"> ديسكورذ</label>
+<label><input type="checkbox" class="socialTarget" value="slack"> سلاك</label>
+<label><input type="checkbox" class="socialTarget" value="x"> X</label>
+<label><input type="checkbox" class="socialTarget" value="facebook"> فيسبوك</label>
+<label><input type="checkbox" class="socialTarget" value="instagram"> إنستغرام</label>
+</div>
+<textarea id="socialText" placeholder="اكتب المحتوى الذكي للنشر"></textarea>
+<input id="socialMedia" placeholder="رابط صورة أو فيديو عام (اختياري)">
+<input id="socialSchedule" type="datetime-local" aria-label="وقت الجدولة">
+<button class="primary" id="draftPost">✨ اكتب المحتوى بالذكاء الاصطناعي</button>
+<button class="primary" id="publishNow">نشر الآن</button>
+<button class="primary" id="schedulePost" style="margin-top:8px">جدولة المنشور</button>
+<button class="primary" id="loadHistory" style="margin-top:8px">عرض المنشورات المجدولة</button>
+<pre class="mono" id="socialResult"></pre></div></div></section>
+<section id="github" class="view"><div class="cardGrid">
+<div class="card"><h3>حالة مستودع GitHub</h3><button class="primary" id="githubStatus">تحديث الحالة</button><pre class="mono" id="githubResult">اضغط لتحديث الحالة.</pre></div>
+<div class="card"><h3>ملكية التطبيق وتحديثه</h3><div id="ownerStatus">جارٍ التحقق...</div><button class="primary" id="ownerLogin">تسجيل الدخول كمالك التطبيق</button><button class="primary" id="ownerLogout" style="margin-top:8px">تسجيل الخروج</button><button class="primary" id="appUpdate" style="margin-top:8px">تحديث التطبيق من GitHub الآن</button><pre class="mono" id="ownerResult"></pre></div>
+<div class="card ownerEditor" id="sourcePanel" style="display:none"><h3>تعديل ملفات التطبيق</h3><select id="sourceFile"><option value="">اختر ملفًا</option></select><textarea id="sourceEditor" spellcheck="false" placeholder="محتوى الملف المحدد"></textarea><input id="sourceMessage" value="تحديث التطبيق من لوحة المالك" aria-label="رسالة التحديث"><button class="primary" id="saveSource">حفظ التعديل ودفعه للمستخدمين</button><pre class="mono" id="sourceResult"></pre></div>
+</div></section>
 </main></div>
 <script>
-const key=()=>localStorage.aiKey||'';let messages=[],project=null,currentFile=null;
+const key=()=>localStorage.aiKey||'';let messages=[],project=null,currentFile=null,csrfToken='';
 function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML}
 function fmt(s){return esc(s).replace(/```([^\\n]*)\\n([\\s\\S]*?)```/g,(m,l,c)=>'<pre><code>'+c+'</code></pre>').replace(/\\n/g,'<br>')}
-function auth(extra={}){return Object.assign({'Content-Type':'application/json','X-API-Key':key()},extra)}
+function auth(extra={}){return Object.assign({'Content-Type':'application/json','X-API-Key':key(),'X-CSRF-Token':csrfToken},extra)}
 async function req(url,opt={}){const r=await fetch(url,opt);const d=await r.json();if(!r.ok&&!d.ok)throw new Error(d.error||'تعذر تنفيذ الطلب');return d}
+function pretty(d){return JSON.stringify(d,null,2).replaceAll('"telegram"','"تيليجرام"').replaceAll('"discord"','"ديسكورد"').replaceAll('"slack"','"سلاك"').replaceAll('"facebook"','"فيسبوك"').replaceAll('"instagram"','"إنستغرام"').replaceAll('"published"','"تم النشر"').replaceAll('"failed"','"فشل"').replaceAll('"partial"','"نُشر جزئيًا"').replaceAll('"pending"','"بانتظار النشر"')}
 document.querySelectorAll('.nav button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('.nav button').forEach(x=>x.classList.remove('active'));b.classList.add('active');
  document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));document.querySelector('#'+b.dataset.view).classList.add('active');
@@ -698,7 +1359,21 @@ document.querySelector('#saveFile').onclick=async()=>{if(!project||!currentFile)
 document.querySelector('#makeImage').onclick=async()=>{const prompt=document.querySelector('#imagePrompt').value.trim();if(!prompt)return;try{const d=await req('/api/image',{method:'POST',headers:auth(),body:JSON.stringify({prompt})});document.querySelector('#imageResult').src=d.url}catch(e){alert(e.message)}};
 document.querySelector('#makeVideo').onclick=async()=>{const prompt=document.querySelector('#videoPrompt').value.trim();if(!prompt)return;try{const d=await req('/api/video',{method:'POST',headers:auth(),body:JSON.stringify({prompt,project:'فيديو-'+Date.now()})});document.querySelector('#videoResult').innerHTML='<iframe style=\"width:100%;height:320px;border:1px solid #252b38\" src=\"'+d.url+'\"></iframe>'}catch(e){alert(e.message)}};
 document.querySelector('#sendChannel').onclick=async()=>{try{const d=await req('/api/channels/send',{method:'POST',headers:auth(),body:JSON.stringify({chat_id:document.querySelector('#chatId').value,text:document.querySelector('#channelText').value})});document.querySelector('#channelResult').textContent='تم الإرسال: '+d.message_id}catch(e){document.querySelector('#channelResult').textContent='خطأ: '+e.message}};
+function socialTargets(){return [...document.querySelectorAll('.socialTarget:checked')].map(x=>x.value)}
+async function socialStatus(){try{const d=await req('/api/social/status',{headers:{'X-CSRF-Token':csrfToken}});const names={telegram:'تيليجرام',discord:'ديسكورد',slack:'سلاك',x:'إكس',facebook:'فيسبوك',instagram:'إنستغرام'};document.querySelector('#socialStatus').textContent='المنصات المضبوطة: '+Object.entries(d.platforms).filter(x=>x[1]).map(x=>names[x[0]]||x[0]).join('، ')}catch(e){document.querySelector('#socialStatus').textContent='سجّل الدخول كمالك أولًا'}}
+document.querySelector('#draftPost').onclick=async()=>{try{const d=await req('/api/social/draft',{method:'POST',headers:auth(),body:JSON.stringify({idea:document.querySelector('#socialText').value,targets:socialTargets()})});document.querySelector('#socialText').value=d.draft;document.querySelector('#socialResult').textContent='تم تجهيز مسودة بالعربية. راجعها قبل النشر.'}catch(e){document.querySelector('#socialResult').textContent='خطأ: '+e.message}};
+document.querySelector('#publishNow').onclick=async()=>{try{const d=await req('/api/social/publish',{method:'POST',headers:auth(),body:JSON.stringify({text:document.querySelector('#socialText').value,media_url:document.querySelector('#socialMedia').value,targets:socialTargets()})});document.querySelector('#socialResult').textContent=pretty(d)}catch(e){document.querySelector('#socialResult').textContent='خطأ: '+e.message}};
+document.querySelector('#schedulePost').onclick=async()=>{try{const d=await req('/api/social/schedule',{method:'POST',headers:auth(),body:JSON.stringify({text:document.querySelector('#socialText').value,media_url:document.querySelector('#socialMedia').value,targets:socialTargets(),scheduled_at:new Date(document.querySelector('#socialSchedule').value).toISOString()})});document.querySelector('#socialResult').textContent=pretty(d)}catch(e){document.querySelector('#socialResult').textContent='خطأ: '+e.message}};
+document.querySelector('#loadHistory').onclick=async()=>{try{const d=await req('/api/social/history',{headers:{'X-CSRF-Token':csrfToken}});document.querySelector('#socialResult').textContent=pretty(d.posts)}catch(e){document.querySelector('#socialResult').textContent='خطأ: '+e.message}};
 document.querySelector('#githubStatus').onclick=async()=>{try{const d=await req('/api/github/status',{headers:{'X-API-Key':key()}});document.querySelector('#githubResult').textContent=JSON.stringify(d,null,2)}catch(e){document.querySelector('#githubResult').textContent=e.message}};
+async function loadSource(){try{const d=await req('/api/admin/source',{headers:{'X-CSRF-Token':csrfToken}});const select=document.querySelector('#sourceFile');select.innerHTML='<option value="">اختر ملفًا</option>';d.files.forEach(f=>{const o=new Option(f.path,f.path);select.add(o)});window.sourceFiles=d.files;document.querySelector('#sourcePanel').style.display='block'}catch(e){document.querySelector('#ownerResult').textContent=e.message}}
+document.querySelector('#sourceFile').onchange=()=>{const f=(window.sourceFiles||[]).find(x=>x.path===document.querySelector('#sourceFile').value);document.querySelector('#sourceEditor').value=f?f.content:''};
+document.querySelector('#saveSource').onclick=async()=>{try{const d=await req('/api/admin/source/save',{method:'POST',headers:auth(),body:JSON.stringify({path:document.querySelector('#sourceFile').value,content:document.querySelector('#sourceEditor').value,message:document.querySelector('#sourceMessage').value,commit:true,push:true})});document.querySelector('#sourceResult').textContent=JSON.stringify(d,null,2)}catch(e){document.querySelector('#sourceResult').textContent='خطأ: '+e.message}};
+async function ownerStatus(){try{const d=await req('/api/auth/status');csrfToken=d.csrf_token||'';document.querySelector('#ownerStatus').textContent=d.owner?'مالك التطبيق: '+(d.login||d.email):'غير مسجل كمالك — البريد المصرح به: '+d.owner_email+(d.oauth_configured?'':' — يلزم إعداد تسجيل دخول GitHub على الخادم');document.querySelector('#ownerLogin').style.display=d.owner?'none':'block';document.querySelector('#ownerLogin').disabled=!d.oauth_configured;document.querySelector('#ownerLogout').style.display=d.owner?'block':'none';document.querySelector('#appUpdate').style.display=d.owner?'block':'none';if(d.owner){loadSource();socialStatus()}}catch(e){document.querySelector('#ownerStatus').textContent=e.message}}
+document.querySelector('#ownerLogin').onclick=()=>location.href='/api/auth/github';
+document.querySelector('#ownerLogout').onclick=async()=>{await req('/api/auth/logout',{method:'POST'});ownerStatus()};
+document.querySelector('#appUpdate').onclick=async()=>{try{const d=await req('/api/admin/update',{method:'POST',headers:auth()});document.querySelector('#ownerResult').textContent=JSON.stringify(d,null,2)}catch(e){document.querySelector('#ownerResult').textContent='خطأ: '+e.message}};
+ownerStatus();
 providers();
 </script>
 </body></html>""", 200, {"Content-Type":"text/html; charset=utf-8"}
