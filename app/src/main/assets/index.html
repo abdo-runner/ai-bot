@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+  <title>AI Studio</title>
+  <style>
+    :root{color-scheme:dark;--bg:#090b10;--panel:#11151d;--line:#252b38;--accent:#7568f6;--text:#f2f5f9}
+    *{box-sizing:border-box}body{margin:0;height:100vh;background:linear-gradient(145deg,#090b10,#15172a);color:var(--text);font-family:Tahoma,Arial,sans-serif}
+    .app{height:100vh;display:grid;grid-template-rows:62px 1fr auto}.top{display:flex;align-items:center;justify-content:space-between;padding:0 16px;border-bottom:1px solid var(--line);background:#0d1017}
+    .brand{display:flex;align-items:center;gap:10px;font-weight:bold}.logo{width:38px;height:38px;border-radius:12px;background:linear-gradient(135deg,#7568f6,#38bdf8);display:grid;place-items:center}
+    .tabs{display:flex;gap:4px}.tab{border:0;background:transparent;color:#9da8b8;padding:10px;border-radius:8px}.tab.active{background:#171b25;color:white}
+    .view{display:none;overflow:auto}.view.active{display:block}#chat{height:100%;overflow:auto;padding:18px}.bubble{max-width:88%;border:1px solid var(--line);background:var(--panel);border-radius:16px;padding:12px 14px;margin:10px 0;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere}.bubble.user{margin-right:auto;background:#554bd1}.composer{display:flex;gap:8px;padding:10px;border-top:1px solid var(--line);background:#0d1017}textarea,input{font:inherit;direction:rtl}textarea{flex:1;height:48px;resize:none;border:1px solid var(--line);border-radius:10px;background:#151922;color:white;padding:10px}.send{width:48px;border:0;border-radius:10px;background:var(--accent);color:white;font-size:20px}
+    .cardGrid{display:grid;grid-template-columns:1fr;gap:12px;padding:14px}.card{border:1px solid var(--line);background:var(--panel);border-radius:14px;padding:14px}.card input,.card textarea{width:100%;border:1px solid var(--line);border-radius:9px;background:#151922;color:white;margin:6px 0;padding:10px}.card textarea{height:100px}.primary{width:100%;border:0;border-radius:10px;background:var(--accent);color:white;padding:12px}.preview{width:100%;min-height:280px;border:1px solid var(--line);border-radius:10px;background:white;margin-top:8px}.result{width:100%;border-radius:10px;margin-top:8px}
+  </style>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="brand"><div class="logo">ذكا</div><span>استوديو الذكاء</span></div>
+    <div class="tabs"><button class="tab active" data-view="chatView">محادثة</button><button class="tab" data-view="createView">إنشاء</button></div>
+  </header>
+  <main>
+    <section id="chatView" class="view active"><div id="chat"></div></section>
+    <section id="createView" class="view">
+      <div class="cardGrid">
+        <div class="card"><h3>اكتب تطبيقًا من وصف</h3><textarea id="appPrompt" placeholder="مثال: تطبيق متجر عربي مع بحث وسلة"></textarea><button class="primary" id="createApp">إنشاء ومعاينة</button><iframe id="appPreview" class="preview"></iframe></div>
+        <div class="card"><h3>توليد صورة</h3><textarea id="imagePrompt" placeholder="صف الصورة بالتفصيل"></textarea><button class="primary" id="createImage">توليد الصورة</button><img id="imageResult" class="result" alt="الصورة الناتجة"></div>
+      </div>
+    </section>
+  </main>
+  <div class="composer"><textarea id="prompt" placeholder="اسأل أو اطلب كودًا وتطبيقًا..."></textarea><button class="send" id="send">↑</button></div>
+</div>
+<script>
+let history=[];
+const chat=document.querySelector('#chat');
+function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML}
+function add(role,text){const d=document.createElement('div');d.className='bubble '+(role==='user'?'user':'');d.innerHTML=esc(text);chat.appendChild(d);chat.scrollTop=chat.scrollHeight;return d}
+add('assistant','مرحبًا، أنا جاهز لمساعدتك في البرمجة والإنشاء.');
+document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));b.classList.add('active');document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));document.querySelector('#'+b.dataset.view).classList.add('active')});
+async function chatRequest(){
+ const text=document.querySelector('#prompt').value.trim();if(!text)return;
+ document.querySelector('#prompt').value='';add('user',text);const waiting=add('assistant','يفكر...');
+ history.push({role:'user',content:text});
+ try{
+  const r=await fetch('https://text.pollinations.ai/openai',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:'openai-fast',messages:history})});
+  if(!r.ok)throw new Error('تعذر الاتصال بالمزود');
+  const d=await r.json();const answer=d.choices?.[0]?.message?.content||'تعذر الحصول على إجابة';
+  waiting.textContent=answer;history.push({role:'assistant',content:answer});
+ }catch(e){waiting.textContent='خطأ: '+e.message}
+}
+document.querySelector('#send').onclick=chatRequest;
+document.querySelector('#prompt').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventEvent?.();chatRequest()}};
+document.querySelector('#createImage').onclick=()=>{
+ const p=document.querySelector('#imagePrompt').value.trim();if(!p)return;
+ const params=new URLSearchParams({width:'1024',height:'1024',nologo:'true'});
+ document.querySelector('#imageResult').src='https://image.pollinations.ai/prompt/'+encodeURIComponent(p)+'?'+params;
+};
+document.querySelector('#createApp').onclick=async()=>{
+ const p=document.querySelector('#appPrompt').value.trim();if(!p)return;
+ const waiting=add('assistant','أجهز معاينة التطبيق...');
+ try{
+  const r=await fetch('https://text.pollinations.ai/openai',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:'openai-fast',messages:[{role:'user',content:'أنشئ صفحة HTML كاملة باللغة العربية فقط، لا تكتب شرحًا. التطبيق المطلوب: '+p}]})});
+  const d=await r.json();let html=d.choices?.[0]?.message?.content||'';
+  const start=html.indexOf('<!doctype'), last=html.lastIndexOf('</html>');
+  if(start>=0&&last>=0)html=html.slice(start,last+7);
+  else html='<html lang="ar" dir="rtl"><body><main style="font-family:Tahoma;padding:24px">'+html.replace(/</g,'&lt;')+'</main></body></html>';
+  const preview=document.querySelector('#appPreview');preview.srcdoc=html;waiting.textContent='تم إنشاء المعاينة داخل الهاتف.';
+ }catch(e){waiting.textContent='تعذر إنشاء المعاينة: '+e.message}
+};
+</script>
+</body>
+</html>
