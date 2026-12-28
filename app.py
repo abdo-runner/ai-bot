@@ -1559,15 +1559,30 @@ def _scene_audio(scenes, work):
 
 
 RENDER_QUEUE_KEY = "renderqueue"
+RENDER_QUEUE_FILE = WORKSPACE / "render_queue.json"
+_RENDER_LOCK = threading.Lock()
 
 
 def _render_queue() -> list:
-    data = _kv_json_get(RENDER_QUEUE_KEY)
-    items = data.get("jobs")
-    return items if isinstance(items, list) else []
+    with _RENDER_LOCK:
+        try:
+            if RENDER_QUEUE_FILE.exists():
+                items = json.loads(RENDER_QUEUE_FILE.read_text(encoding="utf-8"))
+                if isinstance(items, list):
+                    return items
+        except Exception as exc:  # noqa: BLE001
+            log(f"render queue read failed: {type(exc).__name__}: {exc}")
+    return []
 
 
 def _render_queue_save(items: list) -> None:
+    with _RENDER_LOCK:
+        try:
+            tmp = RENDER_QUEUE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(items[-50:], ensure_ascii=False), encoding="utf-8")
+            tmp.replace(RENDER_QUEUE_FILE)
+        except Exception as exc:  # noqa: BLE001
+            log(f"render queue save failed: {type(exc).__name__}: {exc}")
     _kv_json_put(RENDER_QUEUE_KEY, {"jobs": items[-50:]})
 
 
