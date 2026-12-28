@@ -2014,6 +2014,13 @@ def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = N
     VIDEO_QUEUE.put((job_id, topic, False, chat_id, kind, daily))
     VIDEO_JOBS[job_id]["queue_pos"] = queue_position(job_id)
     _queue_persist()
+    bot = _holder.get("bot")
+    if chat_id and bot:
+        try:
+            _bot_call(bot.send_message, chat_id,
+                      "تمام، بجهّز الفيديو — هياخد حوالي ٨-١٠ دقايق وهبعتهولك أول ما يخلص.")
+        except Exception as exc:  # noqa: BLE001
+            log(f"start notice failed: {type(exc).__name__}: {exc}")
     return job_id
 
 
