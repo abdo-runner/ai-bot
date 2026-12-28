@@ -16,8 +16,8 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
 
 W = int(os.environ.get("CINE_W", "720"))      # 720×1280 = مقاس قناة عبدو، أخف من النص على الـCPU
 H = int(os.environ.get("CINE_H", "1280"))
-RW = int(os.environ.get("CINE_RW", str(int(W * 0.75))))   # رندر أصغر وبعدين تكبير
-RH = int(os.environ.get("CINE_RH", str(int(H * 0.75))))
+RW = int(os.environ.get("CINE_RW", str(W)))   # رندر بمقاس النهائي مباشرة
+RH = int(os.environ.get("CINE_RH", str(H)))
 MARGIN = int(W * 0.08)      # ٨٪ من العرض
 MAXW = W - 2 * MARGIN
 HOOK_FONT = int(W * 0.096)
@@ -398,29 +398,37 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None)
                        "layer": layer_png})
         log("مشهد %d: %s حركة %.2f مدة %.2f" % (i + 1, cand["id"], mv, durations[i]))
 
+    grain = os.path.join(work, "grain.png")
+    if not os.path.exists(grain):
+        g = Image.effect_noise((W, H), 22).convert("L").point(lambda v: 128 + (v - 128) // 3)
+        g.convert("RGB").save(grain)
+
     cmd = [ffmpeg_exe(), "-v", "error", "-y", "-threads", "1", "-filter_threads", "1"]
     for s_ in scenes:
         cmd += ["-ss", str(s_["start"]), "-t", str(s_["dur"]),
                 "-i", os.path.join(work, "clip_%s.mp4" % s_["clip"])]
     for s_ in scenes:
         cmd += ["-i", s_["layer"]]
+    cmd += ["-loop", "1", "-i", grain]
 
     parts = []
     for i, s_ in enumerate(scenes):
         parts.append(
             "[%d:v]fps=%d,scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
-            "zoompan=z='min(1.0+0.0011*on,1.08)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            "zoompan=z='min(1.0+0.0006*on,1.04)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
             ":s=%dx%d:fps=%d,scale=%d:%d,"
             "eq=contrast=1.07:brightness=-0.015:saturation=0.90:gamma=0.94,"
             "colorbalance=rs=.03:gs=.005:bs=-.03:rh=.05:gh=.015:bh=-.05,setsar=1[v%d];"
             "[v%d][%d:v]overlay=0:0[o%d]"
             % (i, FPS, RW, RH, RW, RH, RW, RH, FPS, W, H, i, i, len(scenes) + i, i))
     concat_in = "".join("[o%d]" % i for i in range(len(scenes)))
-    fc = ";".join(parts) + ";%sconcat=n=%d:v=1:a=0[cat];[cat]vignette=PI/4.8,noise=alls=8:allf=t+u,format=yuv420p[v]" % (
-        concat_in, len(scenes))
-
+    fc = (";".join(parts)
+          + ";%sconcat=n=%d:v=1:a=0[cat];[cat]vignette=PI/4.8[vg];"
+            "[vg][%d:v]blend=all_mode=overlay:all_opacity=0.10,format=yuv420p[v]"
+          % (concat_in, len(scenes), len(scenes) * 2))
     video = os.path.join(work, "video_only.mp4")
-    cmd += ["-filter_complex", fc, "-map", "[v]", "-an", "-threads", "1",
+    total = round(sum(s_["dur"] for s_ in scenes), 2)
+    cmd += ["-t", str(total), "-filter_complex", fc, "-map", "[v]", "-an", "-threads", "1",
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", video]
     run = _run(cmd)
     if run.returncode != 0:
