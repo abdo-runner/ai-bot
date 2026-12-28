@@ -2667,21 +2667,31 @@ def _chunk_text(text: str, size: int = 160) -> list[str]:
 
 async def edge_say(text: str, voice: str) -> bytes:
     """mp3 من edge-tts — بنقسّم النص لجمل عشان الخدمة بترفض النص الطويل."""
-    import edge_tts  # noqa: PLC0415
+    try:
+        import edge_tts  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"edge-tts مش متاح: {exc}")
+        return b""
+
+    import tempfile  # noqa: PLC0415
 
     out = b""
     for chunk in _chunk_text(text):
         for attempt in range(3):
+            path = os.path.join(tempfile.gettempdir(), f"tts-{secrets.token_hex(4)}.mp3")
             try:
-                buf = io.BytesIO()
-                await edge_tts.Communicate(chunk, voice).stream_to_fp(buf)
-                data = buf.getvalue()
+                await edge_tts.Communicate(chunk, voice).save(path)
+                with open(path, "rb") as fh:
+                    data = fh.read()
                 if len(data) > 1000:
                     out += data
                     break
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"edge-tts chunk failed ({attempt + 1}): {exc}")
                 await asyncio.sleep(1)
+            finally:
+                with suppress(Exception):
+                    os.remove(path)
     return out
 
 
