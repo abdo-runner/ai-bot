@@ -1,0 +1,2671 @@
+"""غلاف webhook لبوت الذكاء الاصطناعي (ai_bot.py).
+
+الملف الأصلي مبيتعدلش. الغلاف بيعمل:
+  1) يتأكد إن المكتبات المطلوبة موجودة (ولو ناقصة يحاول يثبتها) ولو فشل بيطلّع رسالة واضحة.
+  2) يحمّل ai_bot.py ويسجّل معالجاته في event loop مستقل — بيبدأ كسول جوه عملية الخدمة
+     نفسها، عشان يشتغل صح حتى لو gunicorn بيعمل fork بعد الاستيراد.
+  3) يستقبل تحديثات تليجرام على /telegram/<secret> ويشتغل في الخلفية ويرجّع 200 فورًا.
+  4) /healthz و/ و/stats و/debug-tasks بحالة واضحة بدل stack trace مبهم.
+
+متغيرات: BOT_TOKEN، ADMIN_ID، WEBHOOK_SECRET، PUBLIC_URL، DATABASE_PATH (اختياري)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import os
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import json
+import re
+import secrets
+import urllib.parse
+import urllib.request
+import hmac
+import signal
+import sqlite3
+import base64
+import ipaddress
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from functools import wraps
+
+from flask import (Flask, abort, jsonify, request, send_file, redirect, session,
+                   render_template_string)
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+
+REQUIRED = [("telebot", "pyTelegramBotAPI==4.38.0"), ("aiohttp", "aiohttp>=3.9"),
+            ("dotenv", "python-dotenv>=1.0"), ("edge_tts", "edge-tts>=7.0")]
+
+STATE = {
+    "ready": False, "updates": 0, "owner_messages": 0, "processing": 0,
+    "last_update_id": None, "last_error": "", "last_update_at": None,
+    "last_duration": None, "last_done_at": None, "hb": None,
+    "bot_id": None, "bot_username": None, "pid": None, "loop_thread": None,
+}
+
+_holder: dict = {"loop": None, "bot": None, "ai": None, "error": "", "thread": None,
+                 "pid": None, "ready": threading.Event()}
+_boot_lock = threading.Lock()
+
+
+def log(msg: str) -> None:
+    print(f"[launcher pid={os.getpid()}] {msg}", flush=True)
+
+
+def _missing() -> list[str]:
+    out = []
+    for mod, pkg in REQUIRED:
+        try:
+            if importlib.util.find_spec(mod) is None:
+                out.append(pkg)
+        except (ImportError, ValueError):
+            out.append(pkg)
+    return out
+
+
+def ensure_deps() -> str:
+    missing = _missing()
+    if not missing:
+        return ""
+    log("مكتبات ناقصة: " + ", ".join(missing) + " — بحاول أثبّتها")
+    for extra in ([], ["--break-system-packages"]):
+        cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "-q", *extra, *missing]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        except Exception as exc:  # noqa: BLE001
+            log(f"محاولة تثبيت فشلت: {type(exc).__name__}: {exc}")
+            continue
+        if res.returncode == 0 and not _missing():
+            log("تم تثبيت المكتبات الناقصة")
+            return ""
+        log("محاولة تثبيت لم تنجح: " + (res.stderr or res.stdout or "")[-300:])
+    return ("مكتبات ناقصة ومقدرتش أثبّتها: " + ", ".join(_missing()) +
+            " — تأكد إن requirements.txt فيها السطور دي وإن الـbuild نزّلها.")
+
+
+def _import_bot_module():
+    spec = importlib.util.spec_from_file_location("ai_bot", os.path.join(BASE, "ai_bot.py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["ai_bot"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+PROACTIVE_KEY = "proactive_state"
+QUIET_FROM, QUIET_TO = 1, 9            # مفيش رسايل من ١ بعد نص الليل لحد ٩ الصبح
+PROACTIVE_EVERY = 3 * 3600             # كل ٣ ساعات
+
+PROACTIVE_LINES = [
+    "عامل إيه النهاردة؟",
+    "إيه أخبارك، يومك ماشي إزاي؟",
+    "الدنيا عندك عاملة إيه؟",
+    "في حاجة جديدة حصلت معاك؟",
+    "إيه آخر حاجة عملتها النهاردة؟",
+    "إيه رأيك في يومك؟",
+    "صاحي ولا لسه بتفوق؟",
+]
+ABSENCE_LINES = [
+    "وحشتني والله، إيه أخبارك؟",
+    "بقالك فترة مختفي، كله تمام؟",
+    "فينك يا راجل، عاملة إيه؟",
+]
+
+
+def _user_stamp(user) -> float:
+    raw = getattr(user, "updated_at", None)
+    if not raw:
+        return 0.0
+    try:
+        when = datetime.fromisoformat(str(raw))
+    except Exception:  # noqa: BLE001
+        return 0.0
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.timestamp()
+
+
+async def _proactive(bot, ai) -> None:
+    """رسالة طبيعية كل ٣ ساعات، بأسلوب مختلف، ومن غير إزعاج بالليل."""
+    import json
+    import random
+    import zoneinfo
+    tz = zoneinfo.ZoneInfo("Africa/Cairo")
+    log("proactive task started")
+    while True:
+        try:
+            now = datetime.now(tz)
+            if QUIET_FROM <= now.hour < QUIET_TO:
+                await asyncio.sleep(300)
+                continue
+            row = await ai.KeyValue.get(key=PROACTIVE_KEY)
+            state: dict = {}
+            if row is not None and row.value:
+                try:
+                    state = json.loads(row.value)
+                except Exception:  # noqa: BLE001
+                    state = {}
+            users = await ai.User.filter()
+            sent = 0
+            changed = False
+            for user in users:
+                if getattr(user, "is_banned", 0):
+                    continue
+                key = str(user.id)
+                info = state.get(key) or {}
+                if int(info.get("dead") or 0) >= 2:
+                    continue
+                if time.time() - float(info.get("ts") or 0) < PROACTIVE_EVERY:
+                    continue
+                idle_hours = (time.time() - _user_stamp(user)) / 3600 if _user_stamp(user) else 99
+                pool = ABSENCE_LINES if idle_hours >= 12 else PROACTIVE_LINES
+                options = [line for line in pool if line != info.get("last_text")] or pool
+                pick = random.choice(options)
+                try:
+                    await bot.send_message(user.id, pick)
+                    sent += 1
+                    state[key] = {"ts": time.time(), "last_text": pick}
+                    changed = True
+                except Exception as exc:  # noqa: BLE001
+                    log(f"proactive skipped {user.id}: {type(exc).__name__}")
+                    dead = int(info.get("dead") or 0) + 1
+                    state[key] = {"ts": time.time(), "last_text": info.get("last_text") or "",
+                                  "dead": dead}
+                    changed = True
+                await asyncio.sleep(0.1)
+            if changed:
+                value = json.dumps(state, ensure_ascii=False)
+                if row is None:
+                    await ai.KeyValue.create(key=PROACTIVE_KEY, value=value)
+                else:
+                    row.value = value
+                    await row.save()
+            if sent:
+                log(f"proactive sent={sent}")
+        except Exception as exc:  # noqa: BLE001
+            log("proactive error: " + f"{type(exc).__name__}: {exc}")
+        await asyncio.sleep(300)
+
+
+CRITICAL_ENV = ("BOT_TOKEN", "ADMIN_ID", "WEBHOOK_SECRET", "PUBLIC_URL",
+                "TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN")
+
+
+def env_report() -> dict:
+    return {name: bool(os.environ.get(name, "").strip()) for name in CRITICAL_ENV}
+
+
+def _alert_admin(bot, text: str) -> None:
+    """تنبيه للمالك في تليجرام — بأقصى محاولة واحدة، ومن غير ما يوقف أي حاجة."""
+    admin = os.environ.get("ADMIN_ID", "").strip()
+    if not bot or not admin:
+        return
+    try:
+        bot.send_message(int(admin), text)
+    except Exception as exc:  # noqa: BLE001
+        log("مقدرتش أبعت تنبيه للمالك: " + str(exc))
+
+
+async def _selfcheck_loop(bot) -> None:
+    """فحص ذاتي كل ١٠ دقايق: المتغيرات الحرجة + صحة الويبهوك، وإصلاح تلقائي."""
+    first = True
+    while True:
+        try:
+            missing = [name for name, present in env_report().items() if not present]
+            info = await bot.get_webhook_info()
+            STATE["selfcheck"] = {
+                "at": int(time.time()),
+                "missing_env": missing,
+                "webhook_url": getattr(info, "url", ""),
+                "pending": getattr(info, "pending_update_count", None),
+                "last_error": getattr(info, "last_error_message", None),
+                "last_error_at": getattr(info, "last_error_date", None),
+            }
+            problems = []
+            if missing:
+                problems.append("متغيرات ناقصة: " + ", ".join(missing))
+            expected = f"{PUBLIC_URL}/telegram/{SECRET}" if (PUBLIC_URL and SECRET) else ""
+            if expected and getattr(info, "url", "") != expected:
+                problems.append("عنوان الويبهوك مش مطابق")
+                await bot.set_webhook(url=expected, allowed_updates=[
+                    "message", "edited_message", "callback_query",
+                    "inline_query", "chosen_inline_result"])
+                log("الفحص الذاتي: أعدت تسجيل الويبهوك")
+            err_at = getattr(info, "last_error_date", None) or 0
+            if err_at and time.time() - err_at < 1200:
+                problems.append("آخر خطأ ويبهوك: " + str(getattr(info, "last_error_message", ""))[:200])
+            if problems and (first or STATE.get("selfcheck_last_alert") != problems[0]):
+                STATE["selfcheck_last_alert"] = problems[0]
+                _alert_admin(bot, "فحص ذاتي: " + " | ".join(problems))
+                log("الفحص الذاتي: " + " | ".join(problems))
+            first = False
+        except Exception as exc:  # noqa: BLE001
+            log("الفحص الذاتي وقع: " + str(exc))
+        await asyncio.sleep(600)
+
+
+def _boot() -> None:
+    """يتشغّل في thread جوه عملية الخدمة: يعمل loop جديد + بوت + يحمّل الملف الأصلي."""
+    loop = asyncio.new_event_loop()
+    _holder["loop"] = loop
+    asyncio.set_event_loop(loop)
+    try:
+        _holder["ai"] = _import_bot_module()
+        ai = _holder["ai"]
+        bot = ai.initialize()
+        _holder["bot"] = bot
+
+        # توافق: واجهات الـdrafts الجديدة مش موثوقة هنا، بنعطّلها عشان الملف يرجع
+        # لطريقة الرسالة العادية بدل ما يعلّق.
+        def _unsupported(name: str):
+            async def _fail(*args, **kwargs):
+                raise RuntimeError(name + " not supported on this host")
+            return _fail
+
+        for name in ("send_message_draft", "send_rich_message_draft"):
+            if hasattr(bot, name):
+                setattr(bot, name, _unsupported(name))
+                log("disabled " + name)
+
+        loop.run_until_complete(ai.setup(ai.global_config["database"]))
+        ai.register(bot)
+        try:
+            ai.VIDEO_HOOK = start_video_job
+            ai.PUBLISH_APPROVE = approve_publish
+            log("video hook attached")
+            try:
+                _start_scheduler()
+            except Exception as exc:  # noqa: BLE001
+                log(f"scheduler start failed: {type(exc).__name__}: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            log(f"video hook attach failed: {exc}")
+
+        if PUBLIC_URL and SECRET:
+            ok_hook = False
+            for attempt in range(5):
+                try:
+                    loop.run_until_complete(bot.set_webhook(
+                        url=f"{PUBLIC_URL}/telegram/{SECRET}",
+                        allowed_updates=["message", "edited_message", "callback_query",
+                                         "inline_query", "chosen_inline_result"],
+                    ))
+                    ok_hook = True
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    wait = 2 * (attempt + 1)
+                    log(f"set_webhook فشل (محاولة {attempt + 1}): {exc} — إعادة بعد {wait}ث")
+                    time.sleep(wait)
+            if ok_hook:
+                log("webhook مسجّل على " + PUBLIC_URL)
+            else:
+                log("تحذير: set_webhook مافيش نجح — الويبهوك القديم لسه شغال")
+        else:
+            log("PUBLIC_URL أو WEBHOOK_SECRET ناقص — الويبهوك مش هيتسجّل")
+
+        try:
+            me = loop.run_until_complete(bot.get_me())
+            STATE["bot_username"] = getattr(me, "username", None)
+        except Exception as exc:  # noqa: BLE001
+            log("مقدرتش أجيب بيانات البوت: " + str(exc))
+
+        STATE["bot_id"] = getattr(bot, "bot_id", None)
+        STATE["ready"] = True
+        log(f"جاهز — bot_id={STATE['bot_id']}")
+
+        async def _heartbeat() -> None:
+            while True:
+                STATE["hb"] = int(time.time())
+                await asyncio.sleep(1)
+
+        loop.create_task(_heartbeat())
+        loop.create_task(_proactive(bot, ai))
+        loop.create_task(_selfcheck_loop(bot))
+        log("loop.run_forever() starting")
+    except Exception as exc:  # noqa: BLE001
+        _holder["error"] = f"{type(exc).__name__}: {exc}"
+        STATE["last_error"] = _holder["error"]
+        log("فشل الإقلاع: " + _holder["error"])
+        traceback.print_exc()
+        _holder["ready"].set()
+        return
+    _holder["ready"].set()
+    loop.run_forever()
+
+
+def ensure_booted() -> None:
+    """يضمن إن الـloop شغال جوه العملية الحالية (بعد أي fork)."""
+    pid = os.getpid()
+    with _boot_lock:
+        thread = _holder["thread"]
+        if _holder["pid"] == pid and thread is not None and thread.is_alive() and STATE["hb"]:
+            return
+        _holder["pid"] = pid
+        STATE["pid"] = pid
+        STATE["hb"] = None
+        _holder["ready"] = threading.Event()
+        thread = threading.Thread(target=_boot, name="ai-bot-loop", daemon=True)
+        _holder["thread"] = thread
+        thread.start()
+    _holder["ready"].wait(timeout=90)
+
+
+app = Flask(__name__)
+API_KEY = os.environ.get("WEB_API_KEY", "").strip()
+WORKSPACE = Path(os.environ.get("WORKSPACE_PATH", os.path.join(BASE, "workspace"))).resolve()
+WORKSPACE.mkdir(parents=True, exist_ok=True)
+OWNER_EMAIL = os.environ.get("OWNER_EMAIL", "abdomahmoud3856@gmail.com").strip().lower()
+GITHUB_OAUTH_CLIENT_ID = os.environ.get("GITHUB_OAUTH_CLIENT_ID", "").strip()
+GITHUB_OAUTH_CLIENT_SECRET = os.environ.get("GITHUB_OAUTH_CLIENT_SECRET", "").strip()
+PUBLISH_DB = Path(os.environ.get("PUBLISH_DB_PATH", os.path.join(BASE, "publish.db"))).resolve()
+META_GRAPH_API_VERSION = os.environ.get("META_GRAPH_API_VERSION", "v24.0").strip()
+
+
+def session_secret() -> str:
+    configured = os.environ.get("SESSION_SECRET", "").strip()
+    if configured:
+        return configured
+    secret_file = Path(os.environ.get(
+        "SESSION_SECRET_FILE", str(WORKSPACE / ".session-secret")
+    )).resolve()
+    try:
+        return secret_file.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        secret_file.parent.mkdir(parents=True, exist_ok=True)
+        candidate = secrets.token_hex(32)
+        try:
+            fd = os.open(secret_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            return secret_file.read_text(encoding="utf-8").strip()
+        with os.fdopen(fd, "w", encoding="utf-8") as secret_handle:
+            secret_handle.write(candidate)
+        return candidate
+
+
+app.secret_key = session_secret()
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=bool(PUBLIC_URL.startswith("https://")),
+    PERMANENT_SESSION_LIFETIME=timedelta(days=7),
+)
+
+def git_environment():
+    env = os.environ.copy()
+    token = env.get("GITHUB_TOKEN") or env.get("GH_TOKEN")
+    if token:
+        credential = base64.b64encode(("x-access-token:" + token).encode("utf-8")).decode("ascii")
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+        env["GIT_CONFIG_VALUE_0"] = "AUTHORIZATION: basic " + credential
+    return env
+
+
+def publish_db():
+    PUBLISH_DB.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(PUBLISH_DB)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS scheduled_posts "
+        "(id INTEGER PRIMARY KEY AUTOINCREMENT, targets TEXT NOT NULL, "
+        "text TEXT NOT NULL, media_url TEXT, scheduled_at TEXT NOT NULL, "
+        "status TEXT NOT NULL DEFAULT 'pending', result TEXT)"
+    )
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(scheduled_posts)")}
+    if "claimed_at" not in columns:
+        conn.execute("ALTER TABLE scheduled_posts ADD COLUMN claimed_at TEXT")
+    return conn
+
+
+_scheduler_lock = threading.Lock()
+_scheduler_started = False
+
+
+def ensure_scheduler():
+    global _scheduler_started
+    with _scheduler_lock:
+        if _scheduler_started:
+            return
+        thread = threading.Thread(target=scheduled_publish_worker, name="scheduled-publisher", daemon=True)
+        thread.start()
+        _scheduler_started = True
+
+
+def scheduled_publish_worker():
+    while True:
+        try:
+            conn = publish_db()
+            now = datetime.now(timezone.utc).isoformat()
+            stale = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+            conn.execute(
+                "UPDATE scheduled_posts SET status='pending',claimed_at=NULL "
+                "WHERE status='processing' AND claimed_at<?",
+                (stale,),
+            )
+            conn.commit()
+            rows = conn.execute(
+                "SELECT id,targets,text,media_url,scheduled_at FROM scheduled_posts "
+                "WHERE status='pending' AND scheduled_at<=?",
+                (now,),
+            ).fetchall()
+            for row in rows:
+                claimed_at = datetime.now(timezone.utc).isoformat()
+                claimed = conn.execute(
+                    "UPDATE scheduled_posts SET status='processing',claimed_at=? "
+                    "WHERE id=? AND status='pending'",
+                    (claimed_at, row["id"]),
+                )
+                conn.commit()
+                if claimed.rowcount != 1:
+                    continue
+                try:
+                    targets = json.loads(row["targets"])
+                    results = publish_to_targets(
+                        row["text"], row["media_url"] or "", targets
+                    )
+                    succeeded = [result.get("ok") is not False for result in results.values()]
+                    status = (
+                        "published" if succeeded and all(succeeded)
+                        else "partial" if any(succeeded)
+                        else "failed"
+                    )
+                    conn.execute(
+                        "UPDATE scheduled_posts SET status=?,result=?,claimed_at=NULL WHERE id=?",
+                        (status, json.dumps(results, ensure_ascii=False), row["id"]),
+                    )
+                except Exception as exc:
+                    conn.execute(
+                        "UPDATE scheduled_posts SET status='failed',result=?,claimed_at=NULL WHERE id=?",
+                        (json.dumps({"error": type(exc).__name__}, ensure_ascii=False), row["id"]),
+                    )
+            conn.commit()
+            conn.close()
+        except Exception:
+            app.logger.exception("Scheduled publishing worker failed")
+        time.sleep(30)
+
+
+def ensure_ai():
+    ai = _holder["ai"]
+    if ai is not None:
+        return ai
+    ai = _import_bot_module()
+    _holder["ai"] = ai
+    return ai
+
+
+def safe_project(project_id: str) -> Path | None:
+    project_id = re.sub(r"[^a-zA-Z0-9_-]", "-", str(project_id)).strip("-")
+    if not project_id:
+        return None
+    project = (WORKSPACE / project_id).resolve()
+    if project.parent != WORKSPACE:
+        return None
+    return project
+
+
+def safe_project_file(project: Path, relative: str) -> Path | None:
+    relative = str(relative or "").replace("\\", "/").lstrip("/")
+    if not relative or relative.startswith("../"):
+        return None
+    target = (project / relative).resolve()
+    try:
+        target.relative_to(project.resolve())
+    except ValueError:
+        return None
+    return target
+
+
+def require_api_key(view):
+    @wraps(view)
+    def protected(*args, **kwargs):
+        if API_KEY and not is_owner():
+            supplied = request.headers.get("X-API-Key", "").strip()
+            if supplied != API_KEY:
+                abort(401)
+        return view(*args, **kwargs)
+    return protected
+
+
+def is_owner():
+    return bool(session.get("owner"))
+
+
+def require_owner(view):
+    @wraps(view)
+    def protected(*args, **kwargs):
+        if not is_owner():
+            return jsonify(ok=False, error="يجب تسجيل الدخول بحساب مالك التطبيق"), 403
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            supplied = request.headers.get("X-CSRF-Token", "")
+            expected = session.get("csrf_token", "")
+            if not expected or not hmac.compare_digest(supplied, expected):
+                return jsonify(ok=False, error="رمز حماية الجلسة غير صالح"), 403
+        return view(*args, **kwargs)
+    return protected
+
+
+def github_api(path: str, token: str):
+    req = urllib.request.Request(
+        "https://api.github.com" + path,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": "Bearer " + token,
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "ai-bot-owner-console",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def http_request(url: str, payload: dict | None = None, headers: dict | None = None, method: str = "POST"):
+    body = None
+    request_headers = dict(headers or {})
+    if payload is not None:
+        if request_headers.get("Content-Type") == "application/json":
+            body = json.dumps(payload).encode("utf-8")
+        else:
+            body = urllib.parse.urlencode(payload).encode("utf-8")
+            request_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+    req = urllib.request.Request(url, data=body, headers=request_headers, method=method)
+    with urllib.request.urlopen(req, timeout=60) as response:
+        raw = response.read().decode("utf-8")
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return {"ok": True, "response": raw}
+
+
+def is_video_url(url: str) -> bool:
+    return urllib.parse.urlparse(url).path.lower().endswith((".mp4", ".mov", ".webm"))
+
+
+def is_public_media_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        return False
+    host = parsed.hostname.lower().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return address.is_global
+
+
+def publish_to_targets(text: str, media_url: str = "", targets: list[str] | None = None) -> dict:
+    results = {}
+    targets = targets or ["telegram"]
+
+    for target in targets:
+        target = str(target).strip().lower()
+        try:
+            if target == "telegram":
+                token = os.environ.get("BOT_TOKEN", "").strip()
+                chat_id = os.environ.get("TELEGRAM_CHANNEL_ID", "").strip()
+                if not token or not chat_id:
+                    raise RuntimeError("BOT_TOKEN أو TELEGRAM_CHANNEL_ID غير مضبوط")
+                base = f"https://api.telegram.org/bot{token}"
+                if media_url:
+                    url = base + ("/sendVideo" if is_video_url(media_url) else "/sendPhoto")
+                    key = "video" if is_video_url(media_url) else "photo"
+                    results[target] = http_request(url, {"chat_id": chat_id, key: media_url, "caption": text})
+                else:
+                    results[target] = http_request(base + "/sendMessage", {"chat_id": chat_id, "text": text})
+
+            elif target == "discord":
+                webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+                if not webhook:
+                    raise RuntimeError("DISCORD_WEBHOOK_URL غير مضبوط")
+                payload = {"content": text}
+                if media_url:
+                    payload["embeds"] = [{"image": {"url": media_url}}]
+                results[target] = http_request(webhook, payload, {"Content-Type": "application/json"})
+
+            elif target == "slack":
+                webhook = os.environ.get("SLACK_WEBHOOK_URL", "").strip()
+                if not webhook:
+                    raise RuntimeError("SLACK_WEBHOOK_URL غير مضبوط")
+                payload = {"text": text}
+                if media_url:
+                    payload["text"] = text + "\n" + media_url
+                results[target] = http_request(webhook, payload, {"Content-Type": "application/json"})
+
+            elif target == "x":
+                token = os.environ.get("X_USER_ACCESS_TOKEN", "").strip()
+                if not token:
+                    raise RuntimeError("X_USER_ACCESS_TOKEN غير مضبوط")
+                body = {"text": text}
+                if media_url:
+                    body["text"] = (text + "\n" + media_url).strip()
+                request_body = json.dumps(body).encode("utf-8")
+                req = urllib.request.Request(
+                    "https://api.x.com/2/tweets",
+                    data=request_body,
+                    headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=60) as response:
+                    results[target] = json.loads(response.read().decode("utf-8"))
+
+            elif target == "facebook":
+                page_id = os.environ.get("FACEBOOK_PAGE_ID", "").strip()
+                token = os.environ.get("FACEBOOK_PAGE_ACCESS_TOKEN", "").strip()
+                if not page_id or not token:
+                    raise RuntimeError("بيانات صفحة فيسبوك غير مضبوطة")
+                payload = {"message": text, "access_token": token}
+                if media_url:
+                    payload["link"] = media_url
+                results[target] = http_request(
+                    f"https://graph.facebook.com/{META_GRAPH_API_VERSION}/{page_id}/feed", payload
+                )
+
+            elif target == "instagram":
+                user_id = os.environ.get("INSTAGRAM_BUSINESS_USER_ID", "").strip()
+                token = os.environ.get("INSTAGRAM_ACCESS_TOKEN", "").strip()
+                if not user_id or not token:
+                    raise RuntimeError("بيانات حساب إنستغرام غير مضبوطة")
+                if not media_url:
+                    raise RuntimeError("نشر إنستغرام يحتاج صورة أو فيديو عامًا")
+                is_video = is_video_url(media_url)
+                payload = {
+                    "caption": text,
+                    "access_token": token,
+                }
+                if is_video:
+                    payload["media_type"] = "REELS"
+                    payload["video_url"] = media_url
+                else:
+                    payload["image_url"] = media_url
+                creation = http_request(
+                    f"https://graph.facebook.com/{META_GRAPH_API_VERSION}/{user_id}/media", payload
+                )
+                creation_id = str(creation.get("id") or "")
+                if not creation_id:
+                    raise RuntimeError("تعذر إنشاء منشور إنستغرام")
+                results[target] = http_request(
+                    f"https://graph.facebook.com/{META_GRAPH_API_VERSION}/{user_id}/media_publish",
+                    {"creation_id": creation_id, "access_token": token},
+                )
+
+            else:
+                raise RuntimeError(f"منصة غير مدعومة أو غير مضبوطة: {target}")
+        except Exception as exc:
+            results[target] = {"ok": False, "error": f"{type(exc).__name__}: تعذر النشر"}
+    return results
+
+
+@app.get("/api/auth/status")
+def api_auth_status():
+    csrf_token = session.setdefault("csrf_token", secrets.token_urlsafe(32))
+    return jsonify(
+        ok=True,
+        owner=is_owner(),
+        email=session.get("owner_email") if is_owner() else None,
+        login=session.get("github_login") if is_owner() else None,
+        csrf_token=csrf_token,
+        oauth_configured=bool(GITHUB_OAUTH_CLIENT_ID and GITHUB_OAUTH_CLIENT_SECRET),
+        owner_email=OWNER_EMAIL,
+    )
+
+
+@app.get("/api/auth/github")
+def api_auth_github():
+    if not GITHUB_OAUTH_CLIENT_ID:
+        return jsonify(ok=False, error="GITHUB_OAUTH_CLIENT_ID غير مضبوط"), 503
+    state = secrets.token_urlsafe(32)
+    session["oauth_state"] = state
+    callback = (PUBLIC_URL or request.url_root.rstrip("/")) + "/api/auth/github/callback"
+    params = urllib.parse.urlencode({
+        "client_id": GITHUB_OAUTH_CLIENT_ID,
+        "redirect_uri": callback,
+        "scope": "read:user user:email",
+        "state": state,
+    })
+    return redirect("https://github.com/login/oauth/authorize?" + params)
+
+
+@app.get("/api/auth/github/callback")
+def api_auth_github_callback():
+    state = request.args.get("state", "")
+    expected = session.pop("oauth_state", "")
+    if not expected or not hmac.compare_digest(state, expected):
+        return redirect("/studio?auth=invalid-state")
+    code = request.args.get("code", "").strip()
+    if not code:
+        return redirect("/studio?auth=cancelled")
+    if not GITHUB_OAUTH_CLIENT_ID or not GITHUB_OAUTH_CLIENT_SECRET:
+        return redirect("/studio?auth=not-configured")
+
+    callback = (PUBLIC_URL or request.url_root.rstrip("/")) + "/api/auth/github/callback"
+    data = urllib.parse.urlencode({
+        "client_id": GITHUB_OAUTH_CLIENT_ID,
+        "client_secret": GITHUB_OAUTH_CLIENT_SECRET,
+        "code": code,
+        "redirect_uri": callback,
+    }).encode("utf-8")
+    token_request = urllib.request.Request(
+        "https://github.com/login/oauth/access_token",
+        data=data,
+        headers={"Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(token_request, timeout=20) as response:
+            token_data = json.loads(response.read().decode("utf-8"))
+        token = str(token_data.get("access_token") or "")
+        if not token:
+            return redirect("/studio?auth=token-failed")
+
+        profile = github_api("/user", token)
+        emails = github_api("/user/emails", token)
+        verified_emails = {
+            str(item.get("email") or "").strip().lower()
+            for item in emails
+            if item.get("verified")
+        }
+        if OWNER_EMAIL not in verified_emails:
+            session.pop("owner", None)
+            session.pop("owner_email", None)
+            session.pop("github_login", None)
+            return redirect("/studio?auth=not-owner")
+
+        session["owner"] = True
+        session["owner_email"] = OWNER_EMAIL
+        session["github_login"] = str(profile.get("login") or "")
+        session["csrf_token"] = secrets.token_urlsafe(32)
+        session.permanent = True
+        return redirect("/studio?auth=owner")
+    except Exception as exc:
+        app.logger.warning("GitHub OAuth failed: %s", type(exc).__name__)
+        return redirect("/studio?auth=failed")
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout():
+    for key in ("owner", "owner_email", "github_login", "oauth_state", "csrf_token"):
+        session.pop(key, None)
+    return jsonify(ok=True)
+
+
+@app.post("/telegram/<secret>")
+def hook(secret: str):
+    ensure_booted()
+    if not SECRET or secret != SECRET:
+        abort(404)
+    bot = _holder["bot"]
+    if bot is None:
+        return jsonify(ok=False, error=_holder["error"] or "البوت لسه بيقوم"), 503
+    payload = request.get_json(force=True, silent=True) or {}
+    msg = payload.get("message") or {}
+    ai = _holder["ai"]
+    STATE["updates"] += 1
+    STATE["last_update_id"] = payload.get("update_id")
+    STATE["last_update_at"] = int(time.time())
+    if (msg.get("from") or {}).get("id") == ai.global_config.get("admin_id"):
+        STATE["owner_messages"] += 1
+
+    def work() -> None:
+        started = time.time()
+        try:
+            try:
+                update = ai.Update.de_json(payload) if hasattr(ai, "Update") else None
+            except Exception:  # noqa: BLE001
+                update = None
+            if update is None:
+                from telebot.types import Update
+                try:
+                    update = Update.de_json(payload)
+                except TypeError:
+                    update = Update.de_json(payload, bot)
+            loop = _holder["loop"]
+            future = asyncio.run_coroutine_threadsafe(bot.process_new_updates([update]), loop)
+            future.result(timeout=600)
+            STATE["last_duration"] = round(time.time() - started, 1)
+            STATE["last_done_at"] = int(time.time())
+        except Exception as exc:  # noqa: BLE001
+            STATE["last_error"] = f"{type(exc).__name__}: {exc}"
+            STATE["last_duration"] = round(time.time() - started, 1)
+            log("خطأ في معالجة تحديث: " + STATE["last_error"])
+            traceback.print_exc()
+        finally:
+            STATE["processing"] = max(0, STATE["processing"] - 1)
+
+    STATE["processing"] += 1
+    threading.Thread(target=work, daemon=True).start()
+    return "", 200
+
+
+@app.get("/healthz")
+def healthz():
+    # بنشغّل البوت من نفس الطلب عشان يشتغل بعد أي restart من غير ما حد يفتح الشات
+    if not STATE["ready"] and not _holder["error"]:
+        threading.Thread(target=ensure_booted, daemon=True).start()
+    ok = bool(STATE["ready"]) and not _holder["error"]
+    if not STATE["ready"] and not _holder["error"]:
+        ok = True
+    body = {"ok": ok, "ready": STATE["ready"], "pid": STATE["pid"]}
+    if _holder["error"]:
+        body["error"] = _holder["error"]
+    return jsonify(body), (200 if ok else 503)
+
+
+async def _dump_tasks():
+    out = []
+    for task in asyncio.all_tasks():
+        stack = []
+        for frame in task.get_stack():
+            stack.append(f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno} {frame.f_code.co_name}")
+        out.append({"task": str(task)[:120], "done": task.done(), "stack": stack[-6:]})
+    return out
+
+
+
+
+# ===== صفحة بيانات القناة (لينك آمن — مفيش باسوردات في الشات) =====
+
+def _data_token(user_id: int) -> str:
+    raw = f"chan:{user_id}".encode()
+    return hmac.new(SETUP_KEY.encode(), raw, "sha256").hexdigest()[:32]
+
+
+def _data_link(user_id: int) -> str:
+    base = PUBLIC_URL or ""
+    return f"{base}/data/{_data_token(user_id)}?u={user_id}"
+
+
+@app.get("/data/<token>")
+def channel_form(token: str):
+    user_id = request.args.get("u", "").strip()
+    if not SETUP_KEY or not user_id.isdigit() or token != _data_token(int(user_id)):
+        return ("<html dir=rtl><meta charset=utf-8><body style='font-family:system-ui;padding:28px'>"
+                "<h3>اللينك ده مش صالح</h3><p>اطلب لينك جديد من البوت.</p></body></html>"), 404
+    return render_template_string(CHANNEL_FORM_HTML, saved=request.args.get("saved") == "1")
+
+
+@app.post("/data/<token>")
+def channel_form_save(token: str):
+    user_id = request.args.get("u", "").strip()
+    if not SETUP_KEY or not user_id.isdigit() or token != _data_token(int(user_id)):
+        abort(404)
+    fields = {k: (request.form.get(k) or "").strip()[:300]
+              for k in ("channel_name", "channel_url", "niche", "notes", "country")}
+    if not fields["channel_name"]:
+        return redirect(request.path + f"?u={user_id}&saved=0")
+    try:
+        ai = _holder.get("ai")
+        loop = _holder.get("loop")
+        if ai and loop:
+            payload = json.dumps(fields, ensure_ascii=False)
+            asyncio.run_coroutine_threadsafe(
+                ai.KeyValue.put(f"channel:{user_id}", payload), loop).result(timeout=15)
+            bot = _holder.get("bot")
+            if bot:
+                try:
+                    bot.send_message(int(user_id),
+                                     "البيانات وصلت ✅\nعايز محتوى إيه بالظبط؟")
+                except Exception as exc:  # noqa: BLE001
+                    log(f"notify after channel form failed: {exc}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"channel form save failed: {type(exc).__name__}: {exc}")
+        return ("<html dir=rtl><meta charset=utf-8><body style='font-family:system-ui;padding:28px'>"
+                "<h3>حصلت مشكلة في الحفظ، جرّب تاني</h3></body></html>"), 502
+    return redirect(request.path + f"?u={user_id}&saved=1")
+
+
+CHANNEL_FORM_HTML = """<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>بيانات القناة — زكاي</title>
+<style>
+:root{--bg:#08090d;--panel:#12151d;--line:#232838;--txt:#eef1f7;--mut:#8b93a7;--acc:#6d5efc;--ok:#31d0aa}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--txt);font-family:"Segoe UI",Tahoma,system-ui,sans-serif;
+ background-image:radial-gradient(700px 400px at 85% -10%,rgba(109,94,252,.22),transparent 60%);min-height:100vh}
+.wrap{max-width:560px;margin:0 auto;padding:36px 20px 60px}
+.badge{display:inline-flex;gap:8px;align-items:center;font-size:13px;color:var(--mut);
+ border:1px solid var(--line);padding:6px 12px;border-radius:999px;background:rgba(255,255,255,.03)}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok)}
+h1{font-size:26px;margin:18px 0 6px}
+p.sub{color:var(--mut);font-size:14px;margin-bottom:22px}
+label{display:block;font-size:13px;color:var(--mut);margin:16px 0 6px}
+input,textarea{width:100%;background:#0d1017;border:1px solid var(--line);border-radius:12px;
+ padding:12px 14px;color:var(--txt);font-family:inherit;font-size:15px}
+textarea{min-height:96px;resize:vertical}
+button{margin-top:24px;width:100%;border:0;border-radius:12px;padding:14px;font-size:16px;font-weight:700;
+ background:linear-gradient(135deg,var(--acc),#8b7bff);color:#fff;cursor:pointer;font-family:inherit}
+.note{margin-top:18px;font-size:12px;color:var(--mut);border-inline-start:2px solid var(--acc);padding-inline-start:10px}
+.ok{margin-top:18px;padding:14px;border-radius:12px;background:rgba(49,208,170,.1);
+ border:1px solid rgba(49,208,170,.35);color:var(--ok);font-size:14px}
+</style></head><body><div class="wrap">
+<span class="badge"><span class="dot"></span> لينك آمن — بياناتك مش بتظهر في تليجرام</span>
+<h1>بيانات قناتك</h1>
+<p class="sub">اكتب بيانات القناة اللي زكاي هيديرها. مفيش باسوردات هنا — الإذن بيتم من لينك جوجل.</p>
+{% if saved %}<div class="ok">البيانات وصلت ✅ — رجع لتليجرام وكمّل مع زكاي.</div>{% endif %}
+<form method="post">
+  <label>اسم القناة</label>
+  <input name="channel_name" required placeholder="مثال: الربح من الإنترنت">
+  <label>لينك القناة</label>
+  <input name="channel_url" placeholder="https://youtube.com/@...">
+  <label>نوع المحتوى</label>
+  <input name="niche" placeholder="مثال: شروحات ربح من الإنترنت، فيديوهات قصيرة">
+  <label>البلد / الجمهور</label>
+  <input name="country" placeholder="مصر">
+  <label>ملاحظات لزكاي</label>
+  <textarea name="notes" placeholder="أسلوب الكلام، طول الفيديو، أي حاجة تحب يراعيها"></textarea>
+  <button type="submit">حفظ البيانات</button>
+</form>
+<div class="note">البيانات بتتخزن في قاعدة بياناتك ومحدش يشوفها غيرك. تقدر تعدّلها في أي وقت من نفس اللينك.</div>
+</div></body></html>"""
+
+
+@app.get("/api/selfcheck")
+def api_selfcheck():
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    return jsonify(ok=True, ready=STATE["ready"], pid=STATE["pid"],
+                   env=env_report(), webhook=STATE.get("selfcheck"),
+                   last_error=STATE.get("last_error"))
+
+
+@app.get("/debug-tasks")
+def debug_tasks():
+    if not SECRET or request.headers.get("X-Debug-Key") != SECRET:
+        abort(403)
+    loop = _holder["loop"]
+    if loop is None:
+        return jsonify(ok=False, error="مفيش loop")
+    try:
+        out = asyncio.run_coroutine_threadsafe(_dump_tasks(), loop).result(timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}")
+    return jsonify(ok=True, count=len(out), tasks=out)
+
+
+GOOGLE_OAUTH_CLIENT_ID = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+GOOGLE_OAUTH_CLIENT_SECRET = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+SETUP_KEY = os.environ.get("SETUP_KEY", "").strip()
+RENDER_API_KEY = os.environ.get("RENDER_API_KEY", "").strip()
+RENDER_SERVICE_ID = os.environ.get("RENDER_SERVICE_ID", "").strip()
+YOUTUBE_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
+
+
+def _persist_env(key: str, value: str) -> bool:
+    """يحفظ المتغير في إعدادات الخدمة على Render عشان يفضل بعد أي restart."""
+    if not (RENDER_API_KEY and RENDER_SERVICE_ID):
+        return False
+    url = f"https://api.render.com/v1/services/{RENDER_SERVICE_ID}/env-vars/{key}"
+    body = json.dumps({"value": value}).encode()
+    req = urllib.request.Request(
+        url, data=body, method="PUT",
+        headers={"Authorization": "Bearer " + RENDER_API_KEY,
+                 "Content-Type": "application/json", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            resp.read()
+        log(f"env var {key} saved on Render")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log(f"env var {key} save failed: {type(exc).__name__}: {exc}")
+        return False
+
+
+RENDER_JOBS: dict = {}
+
+
+def _render_worker(job_id: str, text: str) -> None:
+    import subprocess
+    import time as _time
+    job = RENDER_JOBS[job_id]
+    started = job["started"]
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+        from gtts import gTTS
+        import imageio_ffmpeg
+        job["steps"] = {"imports": "ok"}
+    except Exception as exc:  # noqa: BLE001
+        job.update(status="error", error=f"imports: {type(exc).__name__}: {exc}")
+        return
+
+    shaped = get_display(arabic_reshaper.reshape(text))
+    font_path = os.path.join(str(WORKSPACE), "NotoNaskhArabic.ttf")
+    if not os.path.exists(font_path):
+        try:
+            urllib.request.urlretrieve(
+                "https://github.com/google/fonts/raw/main/ofl/notonaskharabic/NotoNaskhArabic%5Bwght%5D.ttf",
+                font_path)
+            job["steps"]["font"] = "downloaded"
+        except Exception as exc:  # noqa: BLE001
+            job["steps"]["font"] = f"failed: {type(exc).__name__}"
+    else:
+        job["steps"]["font"] = "cached"
+
+    png = os.path.join(str(WORKSPACE), f"frame-{job_id}.png")
+    mp3 = os.path.join(str(WORKSPACE), f"voice-{job_id}.mp3")
+    mp4 = os.path.join(str(WORKSPACE), f"test-{job_id}.mp4")
+    try:
+        img = Image.new("RGB", (1080, 1920), (12, 22, 44))
+        draw = ImageDraw.Draw(img)
+        for y in range(0, 1920, 4):
+            shade = int(12 + (y / 1920) * 26)
+            draw.line([(0, y), (1080, y)], fill=(shade, shade + 8, shade + 28))
+        try:
+            font = ImageFont.truetype(font_path, 68)
+        except Exception:  # noqa: BLE001
+            font = ImageFont.load_default()
+        draw.multiline_text((90, 860), shaped, font=font, fill=(240, 246, 255), spacing=18)
+        img.save(png)
+        job["steps"]["image"] = "ok"
+    except Exception as exc:  # noqa: BLE001
+        job.update(status="error", error=f"image: {type(exc).__name__}: {exc}")
+        return
+
+    try:
+        gTTS(text=text, lang="ar").save(mp3)
+        job["steps"]["tts"] = "ok"
+    except Exception as exc:  # noqa: BLE001
+        job.update(status="error", error=f"tts: {type(exc).__name__}: {exc}")
+        return
+
+    try:
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        job["ffmpeg"] = subprocess.run([ff, "-version"], capture_output=True, text=True,
+                                       timeout=30).stdout.splitlines()[0][:110]
+        cmd = [ff, "-y", "-loop", "1", "-i", png, "-i", mp3, "-t", "15",
+               "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+               "-r", "25", "-vf", "scale=1080:1920", "-c:a", "aac", "-shortest", mp4]
+        run = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        if run.returncode != 0:
+            job.update(status="error", error="ffmpeg: " + (run.stderr or "")[-400:])
+            return
+        job["steps"]["video"] = "ok"
+        job["bytes"] = os.path.getsize(mp4)
+        job["mb"] = round(job["bytes"] / 1048576, 2)
+    except Exception as exc:  # noqa: BLE001
+        job.update(status="error", error=f"ffmpeg: {type(exc).__name__}: {exc}")
+        return
+
+    for path in [mp3, listfile] + scenes:
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except Exception:  # noqa: BLE001
+            pass
+    job["render_seconds"] = round(_time.time() - started, 1)
+    job["status"] = "done"
+    _queue_persist()
+
+
+
+
+# ===== بايبلاين الفيديو (سكربت → صور مولّدة → صوت → فيديو → إرسال للمالك) =====
+
+VIDEO_JOBS: dict = {}
+GEMINI_MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+GOOGLE_KEY = os.environ.get("GOOGLE_API_KEY", "").strip()
+IMAGE_MODELS = ("gemini-2.5-flash-image", "gemini-2.5-flash-image-preview",
+                "gemini-3-pro-image-preview", "gemini-2.0-flash-preview-image-generation")
+
+
+def _log_job(kind: str, title: str, status: str, detail: str = "", link: str = "") -> None:
+    ai = _holder.get("ai")
+    loop = _holder.get("loop")
+    if not ai or not loop:
+        return
+    try:
+        admin = int(os.environ.get("ADMIN_ID", "0") or 0)
+    except Exception:  # noqa: BLE001
+        admin = 0
+    try:
+        fut = asyncio.run_coroutine_threadsafe(
+            ai.Job.log(kind=kind, title=title, status=status,
+                       detail=detail[:900], link=link or None, user_id=admin),
+            loop)
+        fut.result(timeout=20)
+    except Exception as exc:  # noqa: BLE001
+        log(f"job log failed: {type(exc).__name__}: {exc}")
+
+
+def _api_post(url: str, payload: dict, timeout: int = 90) -> dict:
+    body = json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode() or "{}")
+
+
+SCRIPT_MODELS = (GEMINI_MODEL_NAME, "gemini-3.1-flash-lite", "gemini-2.5-flash-lite",
+                 "gemini-flash-lite-latest", "gemini-3-flash-preview", "gemini-2.5-flash")
+
+
+def _gemini_script(topic: str, hint: str = "") -> str:
+    if not GOOGLE_KEY:
+        return topic
+    extra = (f"\nنوع المحتوى: {hint}" if hint else "")
+    prompt = ("اكتب سكربت فيديو قصير جدًا (٢٠ ثانية كلام، ٣٥ كلمة كتير) بالمصري الطبيعي "
+              "عن الموضوع ده، من غير مقدمات ولا عناوين ولا إيموجي. الكلام بس." + extra +
+              "\nالموضوع: " + topic)
+    for model in SCRIPT_MODELS:
+        if not model:
+            continue
+        url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+               f"{model}:generateContent?key={GOOGLE_KEY}")
+        try:
+            data = _api_post(url, {"contents": [{"parts": [{"text": prompt}]}]}, timeout=60)
+            parts = data["candidates"][0]["content"]["parts"]
+            text = " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
+            if text and len(text) > 15:
+                log(f"script model ok: {model}")
+                return text
+        except Exception as exc:  # noqa: BLE001
+            log(f"script model {model} failed: {type(exc).__name__}: {str(exc)[:120]}")
+    return topic
+
+
+def _gen_image(prompt: str, path: str) -> str:
+    """صورة مولّدة من Gemini. بترجّع اسم الموديل اللي نجح، أو فاضي لو كلهم فشلوا."""
+    if not GOOGLE_KEY:
+        return ""
+    for model in IMAGE_MODELS:
+        try:
+            url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+                   f"{model}:generateContent?key={GOOGLE_KEY}")
+            payload = {"contents": [{"parts": [{"text": prompt}]}],
+                       "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}}
+            data = _api_post(url, payload, timeout=120)
+            parts = data["candidates"][0]["content"]["parts"]
+            for part in parts:
+                inline = part.get("inlineData") or part.get("inline_data")
+                if inline and inline.get("data"):
+                    with open(path, "wb") as fh:
+                        fh.write(base64.b64decode(inline["data"]))
+                    return model
+        except Exception as exc:  # noqa: BLE001
+            detail = str(exc)[:160]
+            try:
+                body = exc.read().decode()  # type: ignore[attr-defined]
+                detail = body[:400]
+            except Exception:  # noqa: BLE001
+                pass
+            log(f"image model {model} failed: {type(exc).__name__}: {detail}")
+    return ""
+
+
+POLLINATIONS_URL = ("https://image.pollinations.ai/prompt/{prompt}"
+                    "?width=720&height=1280&nologo=true&model=flux&seed={seed}")
+
+
+def _pollinations_image(prompt: str, path: str, seed: int = 7) -> bool:
+    """صورة مولّدة مجانية من Pollinations — بترجع True لو الملف اتكتب صح."""
+    import urllib.parse as _up
+    url = POLLINATIONS_URL.format(prompt=_up.quote(prompt[:400]), seed=seed)
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 zakai"})
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                data = resp.read()
+            if len(data) > 20000 and (data[:3] == b"\xff\xd8\xff" or data[:8].startswith(b"\x89PNG")):
+                with open(path, "wb") as fh:
+                    fh.write(data)
+                return True
+            log(f"pollinations attempt {attempt + 1}: غير صورة ({len(data)} bytes) {data[:120]!r}")
+        except Exception as exc:  # noqa: BLE001
+            detail = str(exc)[:160]
+            try:
+                detail = exc.read().decode()[:200]  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001
+                pass
+            log(f"pollinations attempt {attempt + 1} failed: {type(exc).__name__}: {detail}")
+        time.sleep(3)
+    return False
+
+
+def _pillow_scene(path: str, title: str, index: int, font_path: str) -> None:
+    from PIL import Image, ImageDraw, ImageFont
+    import arabic_reshaper
+    from bidi.algorithm import get_display
+    palettes = [((9, 14, 30), (24, 32, 62)), ((12, 22, 40), (30, 26, 70)),
+                ((8, 24, 32), (18, 46, 58)), ((22, 14, 34), (44, 24, 62))]
+    top, bottom = palettes[index % len(palettes)]
+    img = Image.new("RGB", (720, 1280), top)
+    draw = ImageDraw.Draw(img)
+    for y in range(1280):
+        t = y / 1280
+        draw.line([(0, y), (720, y)],
+                  fill=(int(top[0] + (bottom[0] - top[0]) * t),
+                        int(top[1] + (bottom[1] - top[1]) * t),
+                        int(top[2] + (bottom[2] - top[2]) * t)))
+    for i in range(9):
+        r = 60 + i * 34
+        cx = 120 + (i * 97) % 480
+        cy = 200 + (i * 131) % 900
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(70, 90, 150), width=2)
+    import textwrap
+    try:
+        font = ImageFont.truetype(font_path, 46)
+    except Exception:  # noqa: BLE001
+        font = ImageFont.load_default()
+    lines = textwrap.wrap(" ".join(title.split())[:260], 22)[:8]
+    y = 760
+    for chunk in lines:
+        try:
+            draw.text((664, y), chunk, font=font, fill=(240, 246, 255),
+                      anchor="ra", direction="rtl")
+        except Exception:  # noqa: BLE001
+            draw.text((56, y), chunk, font=font, fill=(240, 246, 255))
+        y += 62
+    img.save(path)
+
+
+CONTENT_SPECS = {
+    "islamic": {"scenes": 5, "seconds": 6, "size": "720:1280", "voice": "ar-EG-ShakirNeural",
+                "rate": "-14%",
+                "style": "مشهد سينمائي هادي بطابع إسلامي، زخارف خفيفة، إضاءة دافئة، بدون وجوه وبدون أي حروف أو كلام",
+                "hint": "قصة دينية قصيرة بأسلوب مصري بسيط، فيها عبرة واضحة في الآخر"},
+    "athkar": {"scenes": 4, "seconds": 5, "size": "720:1280", "voice": "ar-EG-ShakirNeural",
+               "rate": "-16%",
+               "style": "خلفية هادية بزخارف إسلامية، سماء ونجوم، بدون وجوه وبدون حروف",
+               "hint": "ذكر أو دعاء قصير بترتيب مريح، تكرار مناسب للسمع"},
+    "quran": {"scenes": 4, "seconds": 7, "size": "720:1280", "voice": "ar-EG-ShakirNeural",
+              "rate": "-20%",
+              "style": "مسجد هادي، نور خافت، مصحف مفتوح، سكينة، بدون وجوه وبدون حروف",
+              "hint": "آية قصيرة + معنى مبسط بالعامية، بنبرة خشوع"},
+    "football": {"scenes": 5, "seconds": 4, "size": "720:1280", "voice": "ar-EG-ShakirNeural",
+                 "rate": "-6%",
+                 "style": "ملعب كورة ليلي، أضواء استاد، كرة في المقدمة، حركة وطاقة، بدون وجوه وبدون حروف",
+                 "hint": "تحليل كورة سريع ومتحمس بأسلوب مصري، رأي واضح في الآخر"},
+    "horror": {"scenes": 6, "seconds": 4, "size": "720:1280", "voice": "ar-EG-ShakirNeural",
+               "rate": "-18%",
+               "style": "حكايات زمان، بيت قديم مصري، إضاءة خافتة، غموض وضباب، بدون وجوه وبدون حروف",
+               "hint": "حكاية رعب مصرية من حكايات زمان، تشويق وسرد هادي، نهاية مفتوحة"},
+    "manners": {"scenes": 4, "seconds": 5, "size": "720:1280", "voice": "ar-EG-ShakirNeural",
+                "rate": "-12%",
+                "style": "مشهد يومي مصري دافي، شمس هادية، تفاصيل بسيطة، بدون وجوه وبدون حروف",
+                "hint": "موقف بسيط عن حسن التعامل والذوق، درس عملي قصير"},
+    "animals": {"scenes": 4, "seconds": 5, "size": "720:1280", "voice": "ar-EG-ShakirNeural",
+                "rate": "-12%",
+                "style": "حيوانات أليفة في مشهد دافي، ضوء طبيعي، لقطة قريبة، بدون وجوه بشرية وبدون حروف",
+                "hint": "قصة قصيرة عن الطيبة والرحمة بالحيوان، تأثير عاطفي هادي"},
+}
+
+
+def _content_spec(kind: str | None) -> dict:
+    return CONTENT_SPECS.get(kind or "", CONTENT_SPECS["islamic"])
+
+
+def approve_publish(chat_id: int) -> str:
+    """بينشر الفيديو اللي المستخدم وافق عليه. بيرجّع رسالة نصية للرد على المستخدم."""
+    record = _kv_json_get(f"approve:{chat_id}")
+    if not record:
+        return "مفيش فيديو مستني موافقتك دلوقتي."
+    caption = record.get("caption") or record.get("description") or ""
+    file_path = record.get("file") or ""
+    try:
+        media_url = ""
+        if file_path and os.path.exists(file_path):
+            media_url = f"{PUBLIC_URL}/api/video/file?id={record.get('job_id', '')}"
+        results = publish_to_targets(caption, media_url, None)
+    except Exception as exc:  # noqa: BLE001
+        log(f"approve publish failed: {type(exc).__name__}: {exc}")
+        return f"النشر فشل: {type(exc).__name__}"
+    _kv_json_put(f"approve:{chat_id}", {})
+    ok = [k for k, v in (results or {}).items() if v]
+    if ok:
+        return "اتنشر على: " + ", ".join(ok)
+    return ("مش قادر أنشر دلوقتي — حساب يوتيوب لسه مش مربوط. "
+            "افتح لينك الإذن من /connect/youtube وبعدها ابعت: انشر")
+
+
+PUBLISH_APPROVE = approve_publish
+
+
+def _gemini_meta(topic: str, script: str, hint: str = "") -> dict:
+    """كابشن + وصف + هاشتاجات بالمصري، جاهزين للنشر على المنصات التلاتة."""
+    fallback = {"caption": topic[:90], "description": (script or topic)[:400],
+                "hashtags": "#زكاي #محتوى_مصري"}
+    if not GOOGLE_KEY:
+        return fallback
+    prompt = ("انت كاتب محتوى مصري. رجّع JSON بس من غير أي كلام تاني بالشكل ده:\n"
+              '{"caption": "سطر أو سطرين قصيرين مصري جذاب", '
+              '"description": "٣ جمل مصري شرح للفيديو", '
+              '"hashtags": "#هاشتاج #هاشتاج #هاشتاج #هاشتاج #هاشتاج"}\n'
+              "الهاشتاجات مصرية ومناسبة للمنصة، من ٥ لـ٨ هاشتاجات، من غير أي حروف إنجليزية زايدة.\n"
+              + (f"نوع المحتوى: {hint}\n" if hint else "")
+              + f"الموضوع: {topic}\nالسكربت: {script[:600]}")
+    for model in SCRIPT_MODELS:
+        if not model:
+            continue
+        url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+               f"{model}:generateContent?key={GOOGLE_KEY}")
+        try:
+            data = _api_post(url, {"contents": [{"parts": [{"text": prompt}]}]}, timeout=60)
+            parts = data["candidates"][0]["content"]["parts"]
+            text = " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
+            start, end = text.find("{"), text.rfind("}")
+            if start < 0 or end <= start:
+                continue
+            parsed = json.loads(text[start:end + 1])
+            caption = str(parsed.get("caption") or "").strip()
+            desc = str(parsed.get("description") or "").strip()
+            tags = str(parsed.get("hashtags") or "").strip()
+            if caption:
+                return {"caption": caption[:200], "description": desc[:600],
+                        "hashtags": tags[:300]}
+        except Exception as exc:  # noqa: BLE001
+            log(f"meta model {model} failed: {type(exc).__name__}: {str(exc)[:100]}")
+    return fallback
+
+
+def _video_worker(job_id: str, topic: str, do_send: bool = False,
+                  chat_id: int | None = None, kind: str | None = None,
+                  daily: str | None = None) -> None:
+    import subprocess
+    import time as _time
+    job = VIDEO_JOBS[job_id]
+    job["status"] = "running"
+    job["queue_pos"] = 0
+    started = job["started"]
+    _log_job("video", topic, "running")
+    try:
+        from gtts import gTTS
+        import imageio_ffmpeg
+        from PIL import Image
+    except Exception as exc:  # noqa: BLE001
+        job.update(status="error", error=f"imports: {type(exc).__name__}: {exc}")
+        _log_job("video", topic, "failed", str(exc))
+        return
+
+    work = str(WORKSPACE)
+    font_path = os.path.join(work, "NotoNaskhArabic.ttf")
+    if not os.path.exists(font_path):
+        try:
+            urllib.request.urlretrieve(
+                "https://github.com/google/fonts/raw/main/ofl/notonaskharabic/NotoNaskhArabic%5Bwght%5D.ttf",
+                font_path)
+        except Exception as exc:  # noqa: BLE001
+            log(f"font download failed: {exc}")
+
+    spec = _content_spec(kind)
+    job["kind"] = kind or ""
+    script = _gemini_script(topic, spec.get("hint", ""))
+    job["script"] = script
+    meta = _gemini_meta(topic, script, spec.get("hint", ""))
+    job["meta"] = meta
+
+    scenes = []
+    model_used = ""
+    total = int(spec.get("scenes", 3))
+    for i in range(total):
+        prompt = (f"صورة خلفية عمودية، {spec.get('style', '')}، عن موضوع: {topic}. "
+                  f"مشهد رقم {i + 1} من {total}، مساحة فاضية للنص في النص.")
+        path = os.path.join(work, f"vid-{job_id}-{i}.png")
+        used = _gen_image(prompt, path) if GOOGLE_KEY else ""
+        if used:
+            model_used = used
+            scenes.append(path)
+        elif i == 0 and _pollinations_image(prompt, path, seed=7):
+            model_used = "pollinations"
+            scenes.append(path)
+        else:
+            _pillow_scene(path, script if i == 0 else topic, i, font_path)
+            scenes.append(path)
+    job["image_model"] = model_used or "pillow"
+
+    mp3 = os.path.join(work, f"vid-{job_id}.mp3")
+    listfile = os.path.join(work, f"vid-{job_id}.txt")
+    mp4 = os.path.join(work, f"vid-{job_id}.mp4")
+    try:
+        done_voice = False
+        ai_mod = _holder.get("ai")
+        loop = _holder.get("loop")
+        if ai_mod is not None and loop is not None and hasattr(ai_mod, "edge_say"):
+            try:
+                import asyncio as _asyncio
+                audio = _asyncio.run_coroutine_threadsafe(
+                    ai_mod.edge_say(script, spec.get("voice", "ar-EG-ShakirNeural")), loop
+                ).result(timeout=180)
+                if audio and len(audio) > 1000:
+                    with open(mp3, "wb") as fh:
+                        fh.write(audio)
+                    done_voice = True
+            except Exception as exc:  # noqa: BLE001
+                log(f"edge voice in video failed: {type(exc).__name__}: {exc}")
+        if not done_voice:
+            gTTS(text=script, lang="ar").save(mp3)
+        with open(listfile, "w", encoding="utf-8") as fh:
+            for path in scenes:
+                fh.write(f"file '{path}'\nduration {int(spec.get('seconds', 4))}\n")
+            fh.write(f"file '{scenes[-1]}'\n")
+        job["steps"] = "audio+scenes ok"
+    except Exception as exc:  # noqa: BLE001
+        job.update(status="error", error=f"tts: {type(exc).__name__}: {exc}")
+        _log_job("video", topic, "failed", str(exc))
+        return
+
+    try:
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        cmd = [ff, "-y", "-f", "concat", "-safe", "0", "-i", listfile, "-i", mp3,
+               "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+               "-r", "25", "-vf", f"scale={spec.get('size', '720:1280')}", "-c:a", "aac", "-shortest", mp4]
+        run = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if run.returncode != 0:
+            job.update(status="error", error="ffmpeg: " + (run.stderr or "")[-300:])
+            _log_job("video", topic, "failed", "ffmpeg error")
+            return
+        job["mb"] = round(os.path.getsize(mp4) / 1048576, 2)
+    except Exception as exc:  # noqa: BLE001
+        job.update(status="error", error=f"ffmpeg: {type(exc).__name__}: {exc}")
+        _log_job("video", topic, "failed", str(exc))
+        return
+
+    sent = False
+    job["file"] = mp4
+    bot = _holder.get("bot")
+    admin = os.environ.get("ADMIN_ID", "").strip()
+    if chat_id and bot:
+        try:
+            with open(mp4, "rb") as fh:
+                bot.send_video(chat_id, fh,
+                               caption=f"{meta['caption']}\n\n{meta['hashtags']}"[:1000],
+                               supports_streaming=True)
+            sent = True
+            job["sent_to"] = chat_id
+            try:
+                bot.send_message(chat_id,
+                                 "الوصف:\n" + meta["description"] + "\n\n" + meta["hashtags"])
+            except Exception as exc:  # noqa: BLE001
+                log(f"send meta failed: {type(exc).__name__}: {exc}")
+            if daily:
+                _kv_json_put(f"approve:{chat_id}", {
+                    "job_id": job_id, "email": daily, "kind": kind or "",
+                    "file": mp4, "caption": meta["caption"],
+                    "description": meta["description"], "hashtags": meta["hashtags"],
+                    "at": int(time.time())})
+                try:
+                    bot.send_message(
+                        chat_id,
+                        "ده فيديو النهاردة لقناتك.\n"
+                        "لو موافق على النشر اكتب: انشر\n"
+                        "ولو مش عايزه اكتب: سيب")
+                except Exception as exc:  # noqa: BLE001
+                    log(f"send approval prompt failed: {type(exc).__name__}: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            log(f"send video to chat failed: {type(exc).__name__}: {exc}")
+            job["send_error"] = str(exc)[:200]
+    if not sent and do_send and bot and admin:
+        try:
+            with open(mp4, "rb") as fh:
+                bot.send_video(int(admin), fh, caption=f"فيديو جاهز: {topic[:120]}",
+                               supports_streaming=True)
+            sent = True
+        except Exception as exc:  # noqa: BLE001
+            log(f"send video failed: {type(exc).__name__}: {exc}")
+            job["send_error"] = str(exc)[:200]
+
+    job["render_seconds"] = round(_time.time() - started, 1)
+    job["status"] = "done"
+    job["sent"] = sent
+    _log_job("video", topic, "done" if sent else "ready",
+             f"{job.get('mb')}MB في {job['render_seconds']}ث، صور: {job.get('image_model')} — "
+             + ("اتبعت لعبدو" if sent else "جاهز بس مبعتناش"))
+
+
+@app.get("/api/models")
+def api_models():
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    if not GOOGLE_KEY:
+        return jsonify(ok=False, error="GOOGLE_API_KEY مش موجود")
+    try:
+        with urllib.request.urlopen(
+                f"https://generativelanguage.googleapis.com/v1beta/models?key={GOOGLE_KEY}",
+                timeout=40) as resp:
+            data = json.loads(resp.read().decode() or "{}")
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+    names = [m.get("name", "").split("/")[-1] for m in data.get("models", [])]
+    return jsonify(ok=True, count=len(names), models=names,
+                   image=[n for n in names if "image" in n],
+                   tts=[n for n in names if "tts" in n or "speech" in n])
+
+
+
+
+# ---- طابور الرندر: مشهد واحد في المرة عشان المجانيين ميعطّلوش بعض ----
+import queue as _queue  # noqa: E402
+
+VIDEO_QUEUE: "_queue.Queue" = _queue.Queue()
+_QUEUE_LOCK = threading.Lock()
+_DISPATCHER: dict = {"threads": []}
+
+
+def _dispatch_loop() -> None:
+    while True:
+        job_id, topic, do_send, chat_id, kind, daily = VIDEO_QUEUE.get()
+        try:
+            _video_worker(job_id, topic, do_send, chat_id, kind, daily)
+        except Exception as exc:  # noqa: BLE001
+            log(f"video worker crashed: {type(exc).__name__}: {exc}")
+            job = VIDEO_JOBS.get(job_id) or {}
+            job.update(status="error", error=f"{type(exc).__name__}: {exc}")
+        finally:
+            VIDEO_QUEUE.task_done()
+
+
+VIDEO_WORKERS = 2  # أقصى عدد رندرات في نفس الوقت (باقي الطلبات تستنى في الطابور)
+
+
+def _ensure_dispatcher() -> None:
+    with _QUEUE_LOCK:
+        alive = [t for t in _DISPATCHER.get("threads", []) if t.is_alive()]
+        while len(alive) < VIDEO_WORKERS:
+            thread = threading.Thread(target=_dispatch_loop, daemon=True)
+            alive.append(thread)
+            thread.start()
+        _DISPATCHER["threads"] = alive
+    if not _DISPATCHER.get("restored"):
+        _DISPATCHER["restored"] = True
+        try:
+            _queue_restore()
+        except Exception as exc:  # noqa: BLE001
+            log(f"queue restore skipped: {type(exc).__name__}: {exc}")
+
+
+# ---- جدولة الفيديو اليومي: الحالة في Turso مش في الذاكرة ----
+SCHED_KEY = "sched:last"
+SCHED_INTERVAL = 240  # ثواني بين كل فحص
+_SCHED = {"thread": None}
+
+
+def _kv_json_get(key: str) -> dict:
+    ai = _holder.get("ai")
+    loop = _holder.get("loop")
+    if not ai or not loop:
+        return {}
+    try:
+        raw = asyncio.run_coroutine_threadsafe(ai.KeyValue.fetch(key), loop).result(timeout=10)
+    except Exception:  # noqa: BLE001
+        return {}
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _kv_json_put(key: str, payload: dict) -> None:
+    ai = _holder.get("ai")
+    loop = _holder.get("loop")
+    if not ai or not loop:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(
+            ai.KeyValue.put(key, json.dumps(payload, ensure_ascii=False)), loop).result(timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        log(f"kv put {key} failed: {type(exc).__name__}: {exc}")
+
+
+def _cairo_now():
+    return datetime.now(timezone(timedelta(hours=2)))
+
+
+def _tg_chat_for(email: str) -> int | None:
+    """تليجرام آيدي المستخدم لو مربوط، وإلا الأدمن (المالك) كحل مؤقت."""
+    mapping = _kv_json_get(f"tg:{email}")
+    try:
+        if mapping.get("id"):
+            return int(mapping["id"])
+    except Exception:  # noqa: BLE001
+        pass
+    admin = os.environ.get("ADMIN_ID", "").strip()
+    return int(admin) if admin.isdigit() else None
+
+
+def _scheduler_tick() -> int:
+    """يبعت job لكل قناة نشطة فات ميعادها النهاردة — مرة واحدة في اليوم."""
+    import site_plans  # noqa: PLC0415
+    now = _cairo_now()
+    today = now.strftime("%Y-%m-%d")
+    state = _kv_json_get(SCHED_KEY)
+    due = []
+    for email, channel in site_plans.active_channels():
+        cid = str(channel.get("id") or "")
+        if not cid:
+            continue
+        if state.get(cid) == today:
+            continue
+        try:
+            slot = int(channel.get("slot_hour", -1))
+        except (TypeError, ValueError):
+            slot = -1
+        if slot < 0 or now.hour < slot:
+            continue
+        due.append((email, channel))
+    for email, channel in due:
+        chat_id = _tg_chat_for(email)
+        kind = channel.get("content_type") or "islamic"
+        topic = (channel.get("name") or "فيديو اليوم").strip()[:80]
+        job_id = start_video_job(topic, chat_id, kind, daily=email)
+        state[str(channel.get("id"))] = today
+        log(f"daily job {job_id} queued for {email} ({kind})")
+    if due:
+        _kv_json_put(SCHED_KEY, state)
+    return len(due)
+
+
+def _scheduler_loop() -> None:
+    _holder["ready"].wait(timeout=180)
+    while True:
+        try:
+            _scheduler_tick()
+        except Exception as exc:  # noqa: BLE001
+            log(f"scheduler tick failed: {type(exc).__name__}: {exc}")
+        time.sleep(SCHED_INTERVAL)
+
+
+def _start_scheduler() -> None:
+    thread = _SCHED.get("thread")
+    if thread is not None and thread.is_alive():
+        return
+    thread = threading.Thread(target=_scheduler_loop, name="daily-scheduler", daemon=True)
+    _SCHED["thread"] = thread
+    thread.start()
+    log("daily scheduler started")
+
+
+QUEUE_KEY = "videoqueue"
+
+
+def _queue_persist() -> None:
+    """يحفظ الـjobs اللي لسه ما خلصتش في Turso عشان ترجع بعد أي ريستارت."""
+    ai = _holder.get("ai")
+    loop = _holder.get("loop")
+    if not ai or not loop:
+        return
+    items = []
+    for jid, job in list(VIDEO_JOBS.items()):
+        if job.get("status") in ("queued", "running"):
+            items.append({"id": jid, "topic": job.get("topic", ""),
+                          "kind": job.get("kind", ""), "chat": job.get("chat_id"),
+                          "daily": job.get("daily", ""), "created": job.get("started")})
+    try:
+        asyncio.run_coroutine_threadsafe(
+            ai.KeyValue.put(QUEUE_KEY, json.dumps(items, ensure_ascii=False)), loop
+        ).result(timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        log(f"queue persist failed: {type(exc).__name__}: {exc}")
+
+
+def _queue_restore() -> None:
+    """بيرجّع الـjobs المحفوظة للطابور بعد الإقلاع."""
+    ai = _holder.get("ai")
+    loop = _holder.get("loop")
+    if not ai or not loop:
+        return
+    try:
+        raw = asyncio.run_coroutine_threadsafe(ai.KeyValue.fetch(QUEUE_KEY), loop).result(timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        log(f"queue restore failed: {type(exc).__name__}: {exc}")
+        return
+    if not raw:
+        return
+    try:
+        items = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return
+    for item in items:
+        jid = item.get("id") or secrets.token_hex(6)
+        if jid in VIDEO_JOBS:
+            continue
+        VIDEO_JOBS[jid] = {"status": "queued", "topic": item.get("topic", ""),
+                           "started": item.get("created") or time.time(),
+                           "chat_id": item.get("chat"), "kind": item.get("kind", ""),
+                           "daily": item.get("daily", ""), "restored": True}
+        VIDEO_QUEUE.put((jid, item.get("topic", ""), False, item.get("chat"),
+                         item.get("kind") or None, item.get("daily") or None))
+    log(f"queue restored: {len(items)} job(s)")
+
+
+def queue_position(job_id: str) -> int:
+    """كام job قبله في الطابور (٠ يعني بيترندر دلوقتي)."""
+    pending = list(VIDEO_QUEUE.queue)
+    for idx, item in enumerate(pending):
+        if item[0] == job_id:
+            return idx + 1
+    return 0
+
+
+def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = None,
+                    daily: str | None = None) -> str:
+    """يحط job الفيديو في الطابور ويرجّع الآيدي (بيتنادى من البوت على تليجرام)."""
+    job_id = secrets.token_hex(6)
+    VIDEO_JOBS[job_id] = {"status": "queued", "topic": topic, "started": time.time(),
+                          "chat_id": chat_id, "kind": kind or "", "daily": daily or ""}
+    _ensure_dispatcher()
+    VIDEO_QUEUE.put((job_id, topic, False, chat_id, kind, daily))
+    VIDEO_JOBS[job_id]["queue_pos"] = queue_position(job_id)
+    _queue_persist()
+    return job_id
+
+
+@app.get("/api/video/job")
+def api_video_job():
+    """يبدأ job فيديو حقيقي في الخلفية ويرجّع الآيدي."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    topic = (request.args.get("topic") or "فكرة سريعة من زكاي").strip()[:300]
+    do_send = request.args.get("send") == "1"
+    job_id = secrets.token_hex(6)
+    VIDEO_JOBS[job_id] = {"status": "queued", "topic": topic, "started": time.time()}
+    _ensure_dispatcher()
+    VIDEO_QUEUE.put((job_id, topic, do_send, None, None, None))
+    VIDEO_JOBS[job_id]["queue_pos"] = queue_position(job_id)
+    return jsonify(ok=True, job=job_id, topic=topic, send=do_send,
+                   queue_pos=VIDEO_JOBS[job_id]["queue_pos"])
+
+
+@app.get("/api/video/status")
+def api_video_status():
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    job_id = request.args.get("id", "")
+    job = VIDEO_JOBS.get(job_id)
+    if not job:
+        return jsonify(ok=False, error="مفيش job بالآيدي ده", jobs=list(VIDEO_JOBS.keys())), 404
+    return jsonify(ok=True, job=job)
+
+
+@app.get("/api/video/file")
+def api_video_file():
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    job = VIDEO_JOBS.get(request.args.get("id", ""))
+    path = (job or {}).get("file")
+    if not path or not os.path.exists(path):
+        return jsonify(ok=False, error="الملف مش جاهز"), 404
+    return send_file(path, mimetype="video/mp4", as_attachment=True,
+                     download_name="zakai-video.mp4")
+
+
+@app.get("/api/render-test")
+def api_render_test():
+    """يبدأ اختبار حقيقي في الخلفية (عشان الطلب ميتعلقش)."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    job_id = secrets.token_hex(6)
+    RENDER_JOBS[job_id] = {"status": "running", "started": time.time()}
+    threading.Thread(target=_render_worker, args=(job_id, "جرب كده فيديو من زكاي على السيرفر"),
+                     daemon=True).start()
+    return jsonify(ok=True, job=job_id)
+
+
+@app.get("/api/render-test/status")
+def api_render_test_status():
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    job = RENDER_JOBS.get(request.args.get("id", ""))
+    if not job:
+        return jsonify(ok=False, error="مفيش job بالآيدي ده"), 404
+    return jsonify(ok=True, job=job)
+
+
+@app.get("/connect/youtube")
+def connect_youtube():
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    if not (GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET):
+        return ("<html dir=rtl><meta charset=utf-8><body style='font-family:system-ui;padding:24px'>"
+                "<h3>إعداد يوتيوب لسه مش مكتمل على الخادم</h3>"
+                "<p>لازم GOOGLE_OAUTH_CLIENT_ID و GOOGLE_OAUTH_CLIENT_SECRET الأول.</p></body></html>", 400)
+    params = {
+        "client_id": GOOGLE_OAUTH_CLIENT_ID,
+        "redirect_uri": (PUBLIC_URL or request.host_url.rstrip("/")) + "/connect/youtube/callback",
+        "response_type": "code",
+        "scope": YOUTUBE_SCOPE,
+        "access_type": "offline",
+        "prompt": "consent",
+        "include_granted_scopes": "true",
+    }
+    return redirect("https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params))
+
+
+@app.get("/connect/youtube/callback")
+def connect_youtube_callback():
+    error = request.args.get("error")
+    if error:
+        return f"<html dir=rtl><meta charset=utf-8><body style='font-family:system-ui;padding:24px'>تم الإلغاء: {error}</body></html>", 400
+    code = request.args.get("code", "").strip()
+    if not code:
+        return "<html dir=rtl><meta charset=utf-8><body>مفيش كود موافقة.</body></html>", 400
+    payload = urllib.parse.urlencode({
+        "code": code,
+        "client_id": GOOGLE_OAUTH_CLIENT_ID,
+        "client_secret": GOOGLE_OAUTH_CLIENT_SECRET,
+        "redirect_uri": (PUBLIC_URL or request.host_url.rstrip("/")) + "/connect/youtube/callback",
+        "grant_type": "authorization_code",
+    }).encode()
+    req = urllib.request.Request("https://oauth2.googleapis.com/token", data=payload,
+                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            body = json.loads(resp.read().decode() or "{}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"youtube token exchange failed: {type(exc).__name__}: {exc}")
+        return "<html dir=rtl><meta charset=utf-8><body>فشل تبادل الكود مع جوجل.</body></html>", 502
+    refresh = body.get("refresh_token", "")
+    if not refresh:
+        return ("<html dir=rtl><meta charset=utf-8><body>جوجل مارجّعتش refresh token. "
+                "جرّب تاني من اللينك ووافق من جديد.</body></html>", 400)
+    saved = _persist_env("YOUTUBE_REFRESH_TOKEN", refresh)
+    os.environ["YOUTUBE_REFRESH_TOKEN"] = refresh
+    note = "اتحفظ في إعدادات الخدمة." if saved else "اتحفظ مؤقتًا لحد ما نحطه في إعدادات الخدمة."
+    return ("<html dir=rtl><meta charset=utf-8><body style='font-family:system-ui;padding:24px'>"
+            "<h3>تم ربط يوتيوب ✅</h3><p>" + note + " اقفل الصفحة وارجع للبوت.</p></body></html>", 200)
+
+
+@app.get("/stats")
+def stats():
+    return jsonify(STATE)
+
+
+@app.get("/api/providers")
+@require_api_key
+def api_providers():
+    try:
+        ai = ensure_ai()
+    except Exception as exc:
+        return jsonify(ok=False, providers=[], error=f"تعذر تحميل مزودي الذكاء: {type(exc).__name__}: {exc}"), 503
+    names = ai.manager.names()
+    arabic_labels = {
+        "pollinations": "بولينيشنز",
+        "phind": "فِند",
+        "openrouter": "أوبن روتر",
+        "deepinfra": "ديب إنفرا",
+    }
+    providers = []
+    for name in names:
+        provider = ai.manager.get(name)
+        providers.append({
+            "name": name,
+            "label": arabic_labels.get(name, getattr(provider, "label", name)),
+            "model": getattr(provider, "model", ""),
+            "ready": bool(provider.ready()),
+            "vision": bool(getattr(provider, "supports_vision", False)),
+        })
+    return jsonify(ok=True, providers=providers)
+
+
+@app.post("/api/chat")
+@require_api_key
+def api_chat():
+    try:
+        ai = ensure_ai()
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تعذر تحميل الذكاء الاصطناعي: {type(exc).__name__}: {exc}"), 503
+
+    payload = request.get_json(force=True, silent=True) or {}
+    prompt = str(payload.get("prompt") or "").strip()
+    messages = payload.get("messages")
+    provider = str(payload.get("provider") or "").strip() or None
+    model = str(payload.get("model") or "").strip() or None
+
+    if not isinstance(messages, list):
+        messages = [{"role": "user", "content": prompt}] if prompt else []
+    messages = [
+        {"role": str(item.get("role") or "user"),
+         "content": str(item.get("content") or "")}
+        for item in messages
+        if isinstance(item, dict) and str(item.get("content") or "").strip()
+    ][-30:]
+    if not messages:
+        return jsonify(ok=False, error="اكتب طلبك أولًا"), 400
+
+    loop = _holder["loop"]
+    try:
+        future = asyncio.run_coroutine_threadsafe(
+            ai.manager.chat(messages, provider=provider, model=model),
+            loop,
+        )
+        result = future.result(timeout=180)
+        return jsonify(
+            ok=True,
+            text=result.text,
+            provider=result.provider,
+            model=result.model,
+            elapsed=result.elapsed,
+        )
+    except Exception as exc:
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+
+
+@app.post("/api/image")
+@require_api_key
+def api_image():
+    try:
+        ai = ensure_ai()
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تعذر تحميل مولد الصور: {type(exc).__name__}: {exc}"), 503
+
+    payload = request.get_json(force=True, silent=True) or {}
+    prompt = str(payload.get("prompt") or "").strip()
+    if not prompt:
+        return jsonify(ok=False, error="اكتب وصف الصورة أولًا"), 400
+    try:
+        width = max(256, min(1536, int(payload.get("width") or 1024)))
+        height = max(256, min(1536, int(payload.get("height") or 1024)))
+        seed = payload.get("seed")
+        seed = int(seed) if seed not in (None, "") else None
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error="خيارات الصورة غير صحيحة"), 400
+
+    provider = ai.manager.get("pollinations")
+    if provider is None:
+        return jsonify(ok=False, error="مولد الصور غير متاح الآن"), 503
+    url = provider.image(prompt, width=width, height=height, seed=seed)
+    return jsonify(ok=True, url=url)
+
+
+@app.get("/api/projects")
+@require_api_key
+def api_projects():
+    projects = []
+    for project in sorted(WORKSPACE.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+        if project.is_dir():
+            files = sum(1 for p in project.rglob("*") if p.is_file())
+            projects.append({"id": project.name, "name": project.name, "files": files})
+    return jsonify(ok=True, workspace=str(WORKSPACE), projects=projects)
+
+
+@app.post("/api/projects")
+@require_api_key
+def api_project_create():
+    payload = request.get_json(force=True, silent=True) or {}
+    name = str(payload.get("name") or "مشروع-جديد").strip()
+    project_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", name, flags=re.UNICODE).strip("-").lower()
+    project_id = re.sub(r"^-+|-+$", "", project_id) or "project"
+    project = safe_project(project_id)
+    if project is None:
+        return jsonify(ok=False, error="اسم المشروع غير صالح"), 400
+    project.mkdir(parents=True, exist_ok=True)
+
+    files = payload.get("files")
+    if isinstance(files, dict):
+        for relative, content in files.items():
+            target = safe_project_file(project, relative)
+            if target is None:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(str(content), encoding="utf-8")
+    elif not any(project.iterdir()):
+        (project / "index.html").write_text(
+            "<!doctype html>\n<html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>"
+            + name
+            + "</title></head><body><h1>"
+            + name
+            + "</h1></body></html>\n",
+            encoding="utf-8",
+        )
+    return jsonify(ok=True, project={"id": project_id, "name": name})
+
+
+@app.get("/api/projects/<project_id>/files")
+@require_api_key
+def api_project_files(project_id):
+    project = safe_project(project_id)
+    if project is None or not project.exists():
+        return jsonify(ok=False, error="المشروع غير موجود"), 404
+    files = []
+    for path in sorted(project.rglob("*")):
+        if path.is_file():
+            relative = path.relative_to(project).as_posix()
+            if path.stat().st_size <= 2_000_000:
+                files.append({"path": relative, "size": path.stat().st_size,
+                              "content": path.read_text(encoding="utf-8", errors="replace")})
+    return jsonify(ok=True, project=project.name, files=files)
+
+
+@app.post("/api/projects/<project_id>/files")
+@require_api_key
+def api_project_save(project_id):
+    project = safe_project(project_id)
+    if project is None:
+        return jsonify(ok=False, error="المشروع غير صالح"), 400
+    payload = request.get_json(force=True, silent=True) or {}
+    relative = str(payload.get("path") or "")
+    target = safe_project_file(project, relative)
+    if target is None:
+        return jsonify(ok=False, error="مسار الملف غير صالح"), 400
+    content = payload.get("content")
+    if not isinstance(content, str):
+        return jsonify(ok=False, error="المحتوى يجب أن يكون نصًا"), 400
+    project.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return jsonify(ok=True, path=target.relative_to(project).as_posix())
+
+
+@app.get("/preview/<project_id>")
+@app.get("/preview/<project_id>/")
+@app.get("/preview/<project_id>/<path:relative>")
+def api_project_preview(project_id, relative="index.html"):
+    project = safe_project(project_id)
+    relative = relative or "index.html"
+    target = safe_project_file(project, relative) if project else None
+    if target is None:
+        abort(404)
+    if target.is_dir():
+        target = target / "index.html"
+    if not target.exists():
+        abort(404)
+    return send_file(str(target))
+
+
+@app.post("/api/projects/<project_id>/generate")
+@require_api_key
+def api_project_generate(project_id):
+    project = safe_project(project_id)
+    if project is None:
+        return jsonify(ok=False, error="المشروع غير صالح"), 400
+    payload = request.get_json(force=True, silent=True) or {}
+    prompt = str(payload.get("prompt") or "").strip()
+    if not prompt:
+        return jsonify(ok=False, error="اكتب وصف التطبيق"), 400
+    try:
+        ai = ensure_ai()
+        instruction = (
+            "أنشئ موقعًا ويبًا متكاملًا عربيًا. أعد JSON فقط بالشكل "
+            "{\"files\":{\"index.html\":\"...\",\"styles.css\":\"...\",\"script.js\":\"...\"}} "
+            "بدون Markdown ودون أي شرح خارج JSON. "
+            "المطلوب: " + prompt
+        )
+        loop = _holder["loop"]
+        if loop is not None and loop.is_running():
+            result = asyncio.run_coroutine_threadsafe(
+                ai.manager.chat([{"role": "user", "content": instruction}]), loop
+            ).result(timeout=180)
+            text = result.text
+        else:
+            text = asyncio.run(ai.manager.chat([{"role": "user", "content": instruction}])).text
+        match = re.search(r"\{[\s\S]*\}", text)
+        data = json.loads(match.group(0) if match else text)
+        files = data.get("files")
+        if not isinstance(files, dict) or not files:
+            raise ValueError("لم يرجع الذكاء تنسيق ملفات صحيحًا")
+        project.mkdir(parents=True, exist_ok=True)
+        written = []
+        for relative, content in files.items():
+            target = safe_project_file(project, relative)
+            if target is None or not isinstance(content, str):
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            written.append(target.relative_to(project).as_posix())
+        return jsonify(ok=True, files=written, preview=f"/preview/{project.name}/")
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تعذر إنشاء التطبيق: {type(exc).__name__}: {exc}"), 502
+
+
+@app.post("/api/video")
+@require_api_key
+def api_video():
+    payload = request.get_json(force=True, silent=True) or {}
+    prompt = str(payload.get("prompt") or "").strip()
+    if not prompt:
+        return jsonify(ok=False, error="اكتب وصف الفيديو"), 400
+    project_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(payload.get("project") or "video")).strip("-").lower() or "video"
+    project = safe_project(project_id)
+    if project is None:
+        return jsonify(ok=False, error="اسم المشروع غير صالح"), 400
+    project.mkdir(parents=True, exist_ok=True)
+    html = f"""<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>فيديو مولد</title>
+<style>body{{margin:0;background:#090b10;color:white;font-family:Tahoma;overflow:hidden}}canvas{{width:100vw;height:100vh}}button{{position:fixed;z-index:2}}</style></head>
+<body><button id="record">بدء التسجيل والتصدير</button><canvas id="canvas" width="1280" height="720"></canvas>
+<script>
+const c=document.querySelector('#canvas'),x=c.getContext('2d'),prompt={json.dumps(prompt)};
+let i=0, frames=0;
+function draw(){{
+ const g=x.createLinearGradient(0,0,c.width,c.height);g.addColorStop(0,'#181b46');g.addColorStop(1,'#7c3aed');
+ x.fillStyle=g;x.fillRect(0,0,c.width,c.height);x.fillStyle='rgba(255,255,255,.12)';
+ for(let n=0;n<24;n++){{x.beginPath();x.arc((n*113+frames*2)%c.width,(n*71+frames)%c.height,40+n%12,0,Math.PI*2);x.fill()}}
+ x.fillStyle='white';x.font='bold 64px Tahoma';x.textAlign='center';x.fillText(prompt.slice(0,42),c.width/2,c.height/2);
+ frames++;requestAnimationFrame(draw)
+}}
+draw();
+document.querySelector('#record').onclick=()=>{{const stream=c.captureStream(30),rec=new MediaRecorder(stream,{{mimeType:'video/webm'}}),chunks=[];
+ rec.ondataavailable=e=>chunks.push(e.data);rec.onstop=()=>{{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(chunks,{{type:'video/webm'}}));a.download='video.webm';a.click()}};
+ rec.start();setTimeout(()=>rec.stop(),8000);document.querySelector('#record').textContent='جارٍ التصوير...'}}
+</script></body></html>"""
+    target = project / "video.html"
+    target.write_text(html, encoding="utf-8")
+    return jsonify(ok=True, project=project.name, url=f"/preview/{project.name}/video.html")
+
+
+@app.post("/api/channels/send")
+@require_owner
+@require_api_key
+def api_channel_send():
+    payload = request.get_json(force=True, silent=True) or {}
+    chat_id = str(payload.get("chat_id") or "").strip()
+    text = str(payload.get("text") or "").strip()
+    if not chat_id or not text:
+        return jsonify(ok=False, error="رقم القناة والنص مطلوبان"), 400
+    try:
+        ai = ensure_ai()
+        if not os.getenv("BOT_TOKEN"):
+            return jsonify(ok=False, error="BOT_TOKEN غير مضبوط"), 503
+        bot = ai.initialize()
+        loop = asyncio.new_event_loop()
+        sent = loop.run_until_complete(bot.send_message(chat_id, text))
+        loop.close()
+        return jsonify(ok=True, message_id=getattr(sent, "message_id", None))
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تعذر إرسال الرسالة: {type(exc).__name__}: {exc}"), 502
+
+
+@app.get("/api/social/status")
+@require_owner
+def api_social_status():
+    return jsonify(ok=True, platforms={
+        "telegram": bool(os.environ.get("BOT_TOKEN") and os.environ.get("TELEGRAM_CHANNEL_ID")),
+        "discord": bool(os.environ.get("DISCORD_WEBHOOK_URL")),
+        "slack": bool(os.environ.get("SLACK_WEBHOOK_URL")),
+        "x": bool(os.environ.get("X_USER_ACCESS_TOKEN")),
+        "facebook": bool(os.environ.get("FACEBOOK_PAGE_ID") and os.environ.get("FACEBOOK_PAGE_ACCESS_TOKEN")),
+        "instagram": bool(os.environ.get("INSTAGRAM_BUSINESS_USER_ID") and os.environ.get("INSTAGRAM_ACCESS_TOKEN")),
+    })
+
+
+@app.post("/api/social/draft")
+@require_owner
+@require_api_key
+def api_social_draft():
+    payload = request.get_json(force=True, silent=True) or {}
+    idea = str(payload.get("idea") or "").strip()
+    targets = payload.get("targets")
+    if not idea:
+        return jsonify(ok=False, error="اكتب فكرة المنشور أولًا"), 400
+    labels = {
+        "telegram": "تيليجرام",
+        "discord": "ديسكورد",
+        "slack": "سلاك",
+        "x": "منصة إكس",
+        "facebook": "فيسبوك",
+        "instagram": "إنستغرام",
+    }
+    platforms = [labels.get(str(target), str(target)) for target in targets or []]
+    instruction = (
+        "اكتب منشورًا جذابًا باللغة العربية الفصحى المبسطة، مناسبًا للنشر على "
+        + (" و".join(platforms) if platforms else "منصات التواصل الاجتماعي")
+        + ". اجعله واضحًا وطبيعيًا، أضف وسومًا قليلة مناسبة، ولا تدّع حقائق غير مذكورة. "
+        "أعد نص المنشور فقط دون مقدمات أو تنسيق JSON. فكرة المستخدم: "
+        + idea[:4000]
+    )
+    try:
+        ai = ensure_ai()
+        loop = _holder["loop"]
+        if loop is not None and loop.is_running():
+            result = asyncio.run_coroutine_threadsafe(
+                ai.manager.chat([{"role": "user", "content": instruction}]), loop
+            ).result(timeout=180)
+        else:
+            result = asyncio.run(ai.manager.chat([{"role": "user", "content": instruction}]))
+        return jsonify(ok=True, draft=result.text, provider=result.provider, model=result.model)
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تعذر إنشاء المنشور: {type(exc).__name__}: {exc}"), 502
+
+
+@app.post("/api/social/publish")
+@require_owner
+@require_api_key
+def api_social_publish():
+    payload = request.get_json(force=True, silent=True) or {}
+    text = str(payload.get("text") or "").strip()
+    media_url = str(payload.get("media_url") or "").strip()
+    targets = payload.get("targets")
+    if not text:
+        return jsonify(ok=False, error="اكتب المحتوى الذي تريد نشره"), 400
+    if media_url and not is_public_media_url(media_url):
+        return jsonify(ok=False, error="رابط الوسائط يجب أن يكون HTTPS عامًا وآمنًا"), 400
+    if not isinstance(targets, list) or not targets:
+        targets = ["telegram"]
+    targets = list(dict.fromkeys(str(target).strip().lower() for target in targets if str(target).strip()))
+    allowed_targets = {"telegram", "discord", "slack", "x", "facebook", "instagram"}
+    if any(target not in allowed_targets for target in targets):
+        return jsonify(ok=False, error="منصة نشر غير مدعومة"), 400
+    results = publish_to_targets(text, media_url, targets)
+    success = [name for name, result in results.items() if result.get("ok") is not False]
+    return jsonify(ok=bool(success), published=success, results=results)
+
+
+@app.post("/api/social/schedule")
+@require_owner
+@require_api_key
+def api_social_schedule():
+    payload = request.get_json(force=True, silent=True) or {}
+    text = str(payload.get("text") or "").strip()
+    media_url = str(payload.get("media_url") or "").strip()
+    targets = payload.get("targets")
+    scheduled_at = str(payload.get("scheduled_at") or "").strip()
+    if not text or not scheduled_at:
+        return jsonify(ok=False, error="النص ووقت النشر مطلوبان"), 400
+    if media_url and not is_public_media_url(media_url):
+        return jsonify(ok=False, error="رابط الوسائط يجب أن يكون HTTPS عامًا وآمنًا"), 400
+    if not isinstance(targets, list) or not targets:
+        targets = ["telegram"]
+    targets = list(dict.fromkeys(str(target).strip().lower() for target in targets if str(target).strip()))
+    allowed_targets = {"telegram", "discord", "slack", "x", "facebook", "instagram"}
+    if any(target not in allowed_targets for target in targets):
+        return jsonify(ok=False, error="منصة نشر غير مدعومة"), 400
+    try:
+        parsed = datetime.fromisoformat(scheduled_at.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        normalized = parsed.astimezone(timezone.utc).isoformat()
+    except ValueError:
+        return jsonify(ok=False, error="صيغة وقت النشر غير صحيحة"), 400
+    conn = publish_db()
+    cursor = conn.execute(
+        "INSERT INTO scheduled_posts(targets,text,media_url,scheduled_at,status) VALUES(?,?,?,?,?)",
+        (json.dumps(targets, ensure_ascii=False), text, media_url, normalized, "pending"),
+    )
+    conn.commit()
+    post_id = cursor.lastrowid
+    conn.close()
+    ensure_scheduler()
+    return jsonify(ok=True, id=post_id, scheduled_at=normalized)
+
+
+@app.get("/api/social/history")
+@require_owner
+def api_social_history():
+    ensure_scheduler()
+    conn = publish_db()
+    rows = conn.execute(
+        "SELECT id,targets,text,media_url,scheduled_at,status,result "
+        "FROM scheduled_posts ORDER BY id DESC LIMIT 100"
+    ).fetchall()
+    conn.close()
+    return jsonify(ok=True, posts=[dict(row) for row in rows])
+
+
+@app.get("/api/github/status")
+@require_api_key
+def api_github_status():
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(BASE), "status", "--short", "--branch"],
+            capture_output=True, text=True, timeout=20
+        )
+        remote = subprocess.run(
+            ["git", "-C", str(BASE), "remote", "get-url", "origin"],
+            capture_output=True, text=True, timeout=20
+        )
+        remote_url = remote.stdout.strip()
+        parsed_remote = urllib.parse.urlsplit(remote_url)
+        if parsed_remote.password or parsed_remote.username:
+            host = parsed_remote.hostname or ""
+            if parsed_remote.port:
+                host += f":{parsed_remote.port}"
+            remote_url = urllib.parse.urlunsplit(
+                (parsed_remote.scheme, host, parsed_remote.path, "", "")
+            )
+        return jsonify(ok=True, connected=bool(token), status=result.stdout.strip(),
+                       remote=remote_url)
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تعذر قراءة حالة Git: {type(exc).__name__}: {exc}")
+
+
+@app.get("/api/admin/source")
+@require_owner
+def api_admin_source():
+    allowed = ("app.py", "ai_bot.py", "requirements.txt", "README.md")
+    files = []
+    for name in allowed:
+        path = Path(BASE) / name
+        if path.exists():
+            files.append({
+                "path": name,
+                "size": path.stat().st_size,
+                "content": path.read_text(encoding="utf-8", errors="replace"),
+            })
+    return jsonify(ok=True, files=files)
+
+
+@app.post("/api/admin/source/save")
+@require_owner
+@require_api_key
+def api_admin_source_save():
+    payload = request.get_json(force=True, silent=True) or {}
+    relative = str(payload.get("path") or "")
+    content = payload.get("content")
+    allowed = {"app.py", "ai_bot.py", "requirements.txt", "README.md"}
+    if relative not in allowed:
+        return jsonify(ok=False, error="ملف غير مسموح بتعديله"), 400
+    if not isinstance(content, str):
+        return jsonify(ok=False, error="المحتوى يجب أن يكون نصًا"), 400
+    target = Path(BASE) / relative
+    target.write_text(content, encoding="utf-8")
+
+    message = str(payload.get("message") or "Update AI studio from owner console").strip()
+    commit_enabled = bool(payload.get("commit", True))
+    push_enabled = bool(payload.get("push", True))
+    result = {"ok": True, "path": relative}
+    try:
+        if commit_enabled:
+            added = subprocess.run(
+                ["git", "-C", str(BASE), "add", "--", relative],
+                capture_output=True, text=True, timeout=20,
+            )
+            if added.returncode != 0:
+                return jsonify(ok=False, error="تعذر تجهيز الملف للحفظ", details=added.stderr[-1000:])
+            committed = subprocess.run(
+                ["git", "-C", str(BASE), "-c", "user.name=Abdo Mahmoud",
+                 "-c", "user.email=" + OWNER_EMAIL, "commit", "-m", message,
+                 "--", relative],
+                capture_output=True, text=True, timeout=30,
+            )
+            if committed.returncode != 0:
+                return jsonify(ok=False, error="تعذر إنشاء الحفظ في Git",
+                               details=(committed.stderr or committed.stdout)[-1000:])
+            result["commit"] = committed.stdout.strip()
+        if push_enabled:
+            pushed = subprocess.run(["git", "-C", str(BASE), "push", "origin", "main"],
+                                    capture_output=True, text=True, timeout=60, env=git_environment())
+            if pushed.returncode != 0:
+                return jsonify(ok=False, error="تم حفظ الملف لكن تعذر الدفع إلى GitHub",
+                               details=pushed.stderr[-1000:])
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تم حفظ الملف لكن تعذر الحفظ في Git: {type(exc).__name__}: {exc}")
+    return jsonify(result)
+
+
+@app.post("/api/admin/update")
+@require_owner
+@require_api_key
+def api_admin_update():
+    try:
+        fetch = subprocess.run(["git", "-C", str(BASE), "fetch", "origin", "main"],
+                               capture_output=True, text=True, timeout=60, env=git_environment())
+        if fetch.returncode != 0:
+            return jsonify(ok=False, error="تعذر جلب التحديث", details=fetch.stderr[-1000:])
+        pull = subprocess.run(["git", "-C", str(BASE), "pull", "--ff-only", "origin", "main"],
+                              capture_output=True, text=True, timeout=60, env=git_environment())
+        if pull.returncode != 0:
+            return jsonify(ok=False, error="تعذر تطبيق التحديث", details=pull.stderr[-1000:])
+        deps = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+             "-q", "-r", os.path.join(BASE, "requirements.txt")],
+            capture_output=True, text=True, timeout=300,
+        )
+        if deps.returncode != 0:
+            return jsonify(ok=False, error="الكود جُلب لكن تعذر تحديث المكتبات",
+                           details=deps.stderr[-1000:])
+        reload_requested = False
+        try:
+            parent_pid = os.getppid()
+            with open("/proc/self/cmdline", "rb") as cmdline:
+                if b"gunicorn" in cmdline.read():
+                    os.kill(parent_pid, signal.SIGHUP)
+                    reload_requested = True
+        except Exception:
+            reload_requested = False
+        return jsonify(ok=True, output=pull.stdout.strip(),
+                       reloading=reload_requested)
+    except Exception as exc:
+        return jsonify(ok=False, error=f"تعذر تحديث التطبيق: {type(exc).__name__}: {exc}")
+
+
+@app.get("/")
+def index():
+    return redirect("/studio")
+
+
+@app.get("/studio")
+def studio():
+    return """<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>استوديو كلّ شيء</title>
+<style>
+:root{color-scheme:dark;--bg:#090b10;--panel:#11151d;--line:#252b38;--text:#f2f5f9;--muted:#9da8b8;--accent:#7568f6}
+*{box-sizing:border-box}body{margin:0;height:100vh;overflow:hidden;background:var(--bg);color:var(--text);font-family:Tahoma,Arial,sans-serif}
+.app{display:grid;grid-template-columns:232px 1fr;height:100vh}.side{background:#0d1017;border-left:1px solid var(--line);padding:16px;display:flex;flex-direction:column;gap:8px}
+.brand{display:flex;gap:10px;align-items:center;font-weight:bold;padding:4px 4px 16px}.logo{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;background:linear-gradient(135deg,#7568f6,#38bdf8)}
+.nav button,.primary{width:100%;border:1px solid transparent;background:transparent;color:var(--muted);padding:11px 12px;border-radius:9px;text-align:right;cursor:pointer}
+.nav button.active,.nav button:hover{background:#171b25;border-color:var(--line);color:white}.primary{background:var(--accent);color:white;text-align:center;border:0}.primary:disabled{opacity:.5}
+.main{min-width:0;display:grid;grid-template-rows:58px 1fr}.top{border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 20px}.online{color:#86efac;font-size:13px}
+.view{display:none;min-height:0}.view.active{display:grid}.chatView{grid-template-rows:1fr auto}.chat{overflow:auto;padding:24px}.bubble{max-width:760px;border:1px solid var(--line);background:var(--panel);border-radius:14px;padding:13px 15px;margin:10px 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7}.bubble.user{margin-right:auto;background:#554bd1}.bubble pre{direction:ltr;text-align:left;background:#080a0f;padding:12px;border-radius:8px;overflow:auto}
+.composer{display:flex;gap:8px;padding:12px 18px;border-top:1px solid var(--line)}textarea,input,select{background:#151922;border:1px solid var(--line);border-radius:9px;color:white;padding:10px}textarea{flex:1;resize:none;height:46px}.send{width:46px;border:0;border-radius:9px;background:var(--accent);color:white}
+.projectView{grid-template-columns:260px 1fr}.projectSide{border-left:1px solid var(--line);padding:14px;overflow:auto}.workspace{display:grid;grid-template-columns:220px 1fr 1fr;min-height:0}.files{border-left:1px solid var(--line);padding:10px;overflow:auto}.editor{border-left:1px solid var(--line);display:flex;flex-direction:column}.editor textarea{border:0;border-radius:0;resize:none;flex:1;font-family:monospace;direction:ltr}.preview{min-height:0}.preview iframe{border:0;width:100%;height:100%;background:white}
+.cardGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;padding:20px;overflow:auto}.card{border:1px solid var(--line);background:var(--panel);border-radius:13px;padding:16px}.card h3{margin-top:0}.card input,.card textarea,.card select{width:100%;margin:7px 0}.card textarea{height:100px}.resultImage{width:100%;border-radius:10px;margin-top:10px}.mono{direction:ltr;text-align:left;white-space:pre-wrap;background:#080a0f;border-radius:8px;padding:10px}.ownerEditor{grid-column:1/-1}.ownerEditor textarea{height:360px;direction:ltr;text-align:left;font-family:monospace}
+.channelTools{padding:20px;overflow:auto}.channelTools input,.channelTools textarea{width:100%;margin:8px 0}.channelTools textarea{height:130px}
+.projectItem{border:1px solid var(--line);border-radius:8px;padding:9px;margin:6px 0;cursor:pointer}.projectItem:hover{border-color:var(--accent)}
+.fileItem{direction:ltr;text-align:left;padding:8px;border-radius:7px;cursor:pointer}.fileItem:hover{background:#1a1f29}
+@media(max-width:900px){.app{grid-template-columns:56px 1fr}.brand span,.nav button span{display:none}.nav button{text-align:center}.projectView{grid-template-columns:1fr}.projectSide{display:none}.workspace{grid-template-columns:1fr}.files{display:none}.preview{display:none}}
+</style>
+</head>
+<body>
+<div class="app">
+<aside class="side">
+<div class="brand"><div class="logo">ذكا</div><span>استوديو كل شيء</span></div>
+<nav class="nav">
+<button class="active" data-view="chat"><span>💬 الدردشة الذكية</span></button>
+<button data-view="projects"><span>🧩 التطبيقات والمشاريع</span></button>
+<button data-view="media"><span>🖼️ الصور والفيديو</span></button>
+<button data-view="channels"><span>📣 إدارة القنوات والبوتات</span></button>
+<button data-view="social"><span>🌐 النشر الاجتماعي</span></button>
+<button data-view="github"><span>🐙 GitHub</span></button>
+</nav>
+</aside>
+<main class="main">
+<header class="top"><strong id="title">الدردشة الذكية</strong><div><span class="online" id="status">● متصل</span> <select id="provider"><option value="">أفضل مزود متاح</option></select></div></header>
+<section id="chat" class="view chatView active"><div id="chatBox" class="chat"><div class="bubble">مرحبًا بك. أستطيع المساعدة في البرمجة، إنشاء تطبيقات كاملة، ومعاينة المشاريع مباشرة.</div></div><div class="composer"><textarea id="prompt" placeholder="صف ما تريد إنشاءه أو تعديله..."></textarea><button class="send" id="send">↑</button></div></section>
+<section id="projects" class="view projectView">
+<div class="projectSide"><button class="primary" id="newProject">+ مشروع جديد</button><button class="primary" id="generateProject" style="margin-top:8px">✨ إنشاء تطبيق بالذكاء</button><div id="projectList"></div></div>
+<div class="workspace"><div class="files" id="fileList"></div><div class="editor"><textarea id="codeEditor" spellcheck="false" placeholder="اختر ملفًا للتعديل"></textarea><button class="primary" id="saveFile">حفظ الملف</button></div><div class="preview"><iframe id="preview" title="معاينة التطبيق"></iframe></div></div>
+</section>
+<section id="media" class="view"><div class="cardGrid">
+<div class="card"><h3>توليد صورة</h3><textarea id="imagePrompt" placeholder="صف الصورة بالتفصيل"></textarea><button class="primary" id="makeImage">إنشاء الصورة</button><img class="resultImage" id="imageResult" alt="الصورة الناتجة"></div>
+<div class="card"><h3>توليد مشروع فيديو متحرك</h3><textarea id="videoPrompt" placeholder="صف مشهد الفيديو والنصوص والحركة"></textarea><button class="primary" id="makeVideo">إنشاء معاينة فيديو</button><div id="videoResult"></div></div>
+</div></section>
+<section id="channels" class="view"><div class="channelTools"><div class="card"><h3>إرسال عبر بوت تيليجرام</h3><input id="chatId" placeholder="معرّف القناة أو المحادثة"><textarea id="channelText" placeholder="النص الذي تريد إرساله"></textarea><button class="primary" id="sendChannel">إرسال</button><div id="channelResult"></div></div></div></section>
+<section id="social" class="view"><div class="channelTools">
+<div class="card"><h3>النشر الموحد على المنصات</h3>
+<div id="socialStatus">جارٍ قراءة إعدادات النشر...</div>
+<div style="display:grid;grid-template-columns:repeat(3,minmax(140px,1fr));gap:8px">
+<label><input type="checkbox" class="socialTarget" value="telegram" checked> تيليجرام</label>
+<label><input type="checkbox" class="socialTarget" value="discord"> ديسكورذ</label>
+<label><input type="checkbox" class="socialTarget" value="slack"> سلاك</label>
+<label><input type="checkbox" class="socialTarget" value="x"> X</label>
+<label><input type="checkbox" class="socialTarget" value="facebook"> فيسبوك</label>
+<label><input type="checkbox" class="socialTarget" value="instagram"> إنستغرام</label>
+</div>
+<textarea id="socialText" placeholder="اكتب المحتوى الذكي للنشر"></textarea>
+<input id="socialMedia" placeholder="رابط صورة أو فيديو عام (اختياري)">
+<input id="socialSchedule" type="datetime-local" aria-label="وقت الجدولة">
+<button class="primary" id="draftPost">✨ اكتب المحتوى بالذكاء الاصطناعي</button>
+<button class="primary" id="publishNow">نشر الآن</button>
+<button class="primary" id="schedulePost" style="margin-top:8px">جدولة المنشور</button>
+<button class="primary" id="loadHistory" style="margin-top:8px">عرض المنشورات المجدولة</button>
+<pre class="mono" id="socialResult"></pre></div></div></section>
+<section id="github" class="view"><div class="cardGrid">
+<div class="card"><h3>حالة مستودع GitHub</h3><button class="primary" id="githubStatus">تحديث الحالة</button><pre class="mono" id="githubResult">اضغط لتحديث الحالة.</pre></div>
+<div class="card"><h3>ملكية التطبيق وتحديثه</h3><div id="ownerStatus">جارٍ التحقق...</div><button class="primary" id="ownerLogin">تسجيل الدخول كمالك التطبيق</button><button class="primary" id="ownerLogout" style="margin-top:8px">تسجيل الخروج</button><button class="primary" id="appUpdate" style="margin-top:8px">تحديث التطبيق من GitHub الآن</button><pre class="mono" id="ownerResult"></pre></div>
+<div class="card ownerEditor" id="sourcePanel" style="display:none"><h3>تعديل ملفات التطبيق</h3><select id="sourceFile"><option value="">اختر ملفًا</option></select><textarea id="sourceEditor" spellcheck="false" placeholder="محتوى الملف المحدد"></textarea><input id="sourceMessage" value="تحديث التطبيق من لوحة المالك" aria-label="رسالة التحديث"><button class="primary" id="saveSource">حفظ التعديل ودفعه للمستخدمين</button><pre class="mono" id="sourceResult"></pre></div>
+</div></section>
+</main></div>
+<script>
+const key=()=>localStorage.aiKey||'';let messages=[],project=null,currentFile=null,csrfToken='';
+function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML}
+function fmt(s){return esc(s).replace(/```([^\\n]*)\\n([\\s\\S]*?)```/g,(m,l,c)=>'<pre><code>'+c+'</code></pre>').replace(/\\n/g,'<br>')}
+function auth(extra={}){return Object.assign({'Content-Type':'application/json','X-API-Key':key(),'X-CSRF-Token':csrfToken},extra)}
+async function req(url,opt={}){const r=await fetch(url,opt);const d=await r.json();if(!r.ok&&!d.ok)throw new Error(d.error||'تعذر تنفيذ الطلب');return d}
+function pretty(d){return JSON.stringify(d,null,2).replaceAll('"telegram"','"تيليجرام"').replaceAll('"discord"','"ديسكورد"').replaceAll('"slack"','"سلاك"').replaceAll('"facebook"','"فيسبوك"').replaceAll('"instagram"','"إنستغرام"').replaceAll('"published"','"تم النشر"').replaceAll('"failed"','"فشل"').replaceAll('"partial"','"نُشر جزئيًا"').replaceAll('"pending"','"بانتظار النشر"')}
+document.querySelectorAll('.nav button').forEach(b=>b.onclick=()=>{
+ document.querySelectorAll('.nav button').forEach(x=>x.classList.remove('active'));b.classList.add('active');
+ document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));document.querySelector('#'+b.dataset.view).classList.add('active');
+ document.querySelector('#title').textContent=b.textContent.trim();
+ if(b.dataset.view==='projects')loadProjects();
+});
+async function providers(){try{const d=await req('/api/providers',{headers:{'X-API-Key':key()}});document.querySelector('#status').textContent=d.ok?'● متصل':'● غير متصل';const p=document.querySelector('#provider');(d.providers||[]).filter(x=>x.ready).forEach(x=>p.add(new Option(x.label+' · '+x.model,x.name)))}catch(e){document.querySelector('#status').textContent='● غير متصل'}}
+function addChat(role,text){const d=document.createElement('div');d.className='bubble '+(role==='user'?'user':'');d.innerHTML=role==='user'?esc(text):fmt(text);document.querySelector('#chatBox').appendChild(d);d.scrollIntoView()}
+async function chat(){const t=document.querySelector('#prompt').value.trim();if(!t)return;document.querySelector('#prompt').value='';addChat('user',t);messages.push({role:'user',content:t});const d=document.createElement('div');d.className='bubble';d.textContent='يفكر الآن...';document.querySelector('#chatBox').appendChild(d);try{const r=await req('/api/chat',{method:'POST',headers:auth(),body:JSON.stringify({messages,provider:document.querySelector('#provider').value||null})});d.innerHTML=fmt(r.text);messages.push({role:'assistant',content:r.text})}catch(e){d.textContent='خطأ: '+e.message}}
+document.querySelector('#send').onclick=chat;document.querySelector('#prompt').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();chat()}};
+async function loadProjects(){const d=await req('/api/projects',{headers:{'X-API-Key':key()}});const out=document.querySelector('#projectList');out.innerHTML='';d.projects.forEach(p=>{const x=document.createElement('div');x.className='projectItem';x.textContent=p.name+' · '+p.files+' ملف';out.appendChild(x);x.onclick=()=>openProject(p.id)})}
+document.querySelector('#newProject').onclick=async()=>{const name=prompt('اسم المشروع');if(!name)return;const d=await req('/api/projects',{method:'POST',headers:auth(),body:JSON.stringify({name,files:{'index.html':'<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><title>'+name+'</title></head><body><h1>'+name+'</h1></body></html>'}})});await loadProjects();openProject(d.project.id)};
+document.querySelector('#generateProject').onclick=async()=>{const name=prompt('اسم التطبيق');if(!name)return;const promptText=prompt('صف التطبيق بالتفصيل');if(!promptText)return;const d=await req('/api/projects',{method:'POST',headers:auth(),body:JSON.stringify({name})});try{const g=await req('/api/projects/'+encodeURIComponent(d.project.id)+'/generate',{method:'POST',headers:auth(),body:JSON.stringify({prompt:promptText})});await loadProjects();await openProject(d.project.id);alert('تم إنشاء التطبيق ومعاينته')}catch(e){alert(e.message)}};
+async function openProject(id){project=id;const d=await req('/api/projects/'+encodeURIComponent(id)+'/files',{headers:{'X-API-Key':key()}});const list=document.querySelector('#fileList');list.innerHTML='';d.files.forEach(f=>{const x=document.createElement('div');x.className='fileItem';x.textContent=f.path;list.appendChild(x);x.onclick=()=>{currentFile=f.path;document.querySelector('#codeEditor').value=f.content}});document.querySelector('#preview').src='/preview/'+encodeURIComponent(id)+'/'}
+document.querySelector('#saveFile').onclick=async()=>{if(!project||!currentFile)return alert('اختر ملفًا أولًا');await req('/api/projects/'+encodeURIComponent(project)+'/files',{method:'POST',headers:auth(),body:JSON.stringify({path:currentFile,content:document.querySelector('#codeEditor').value})});document.querySelector('#preview').src='/preview/'+encodeURIComponent(project)+'/'+currentFile+'?v='+Date.now()};
+document.querySelector('#makeImage').onclick=async()=>{const prompt=document.querySelector('#imagePrompt').value.trim();if(!prompt)return;try{const d=await req('/api/image',{method:'POST',headers:auth(),body:JSON.stringify({prompt})});document.querySelector('#imageResult').src=d.url}catch(e){alert(e.message)}};
+document.querySelector('#makeVideo').onclick=async()=>{const prompt=document.querySelector('#videoPrompt').value.trim();if(!prompt)return;try{const d=await req('/api/video',{method:'POST',headers:auth(),body:JSON.stringify({prompt,project:'فيديو-'+Date.now()})});document.querySelector('#videoResult').innerHTML='<iframe style=\"width:100%;height:320px;border:1px solid #252b38\" src=\"'+d.url+'\"></iframe>'}catch(e){alert(e.message)}};
+document.querySelector('#sendChannel').onclick=async()=>{try{const d=await req('/api/channels/send',{method:'POST',headers:auth(),body:JSON.stringify({chat_id:document.querySelector('#chatId').value,text:document.querySelector('#channelText').value})});document.querySelector('#channelResult').textContent='تم الإرسال: '+d.message_id}catch(e){document.querySelector('#channelResult').textContent='خطأ: '+e.message}};
+function socialTargets(){return [...document.querySelectorAll('.socialTarget:checked')].map(x=>x.value)}
+async function socialStatus(){try{const d=await req('/api/social/status',{headers:{'X-CSRF-Token':csrfToken}});const names={telegram:'تيليجرام',discord:'ديسكورد',slack:'سلاك',x:'إكس',facebook:'فيسبوك',instagram:'إنستغرام'};document.querySelector('#socialStatus').textContent='المنصات المضبوطة: '+Object.entries(d.platforms).filter(x=>x[1]).map(x=>names[x[0]]||x[0]).join('، ')}catch(e){document.querySelector('#socialStatus').textContent='سجّل الدخول كمالك أولًا'}}
+document.querySelector('#draftPost').onclick=async()=>{try{const d=await req('/api/social/draft',{method:'POST',headers:auth(),body:JSON.stringify({idea:document.querySelector('#socialText').value,targets:socialTargets()})});document.querySelector('#socialText').value=d.draft;document.querySelector('#socialResult').textContent='تم تجهيز مسودة بالعربية. راجعها قبل النشر.'}catch(e){document.querySelector('#socialResult').textContent='خطأ: '+e.message}};
+document.querySelector('#publishNow').onclick=async()=>{try{const d=await req('/api/social/publish',{method:'POST',headers:auth(),body:JSON.stringify({text:document.querySelector('#socialText').value,media_url:document.querySelector('#socialMedia').value,targets:socialTargets()})});document.querySelector('#socialResult').textContent=pretty(d)}catch(e){document.querySelector('#socialResult').textContent='خطأ: '+e.message}};
+document.querySelector('#schedulePost').onclick=async()=>{try{const d=await req('/api/social/schedule',{method:'POST',headers:auth(),body:JSON.stringify({text:document.querySelector('#socialText').value,media_url:document.querySelector('#socialMedia').value,targets:socialTargets(),scheduled_at:new Date(document.querySelector('#socialSchedule').value).toISOString()})});document.querySelector('#socialResult').textContent=pretty(d)}catch(e){document.querySelector('#socialResult').textContent='خطأ: '+e.message}};
+document.querySelector('#loadHistory').onclick=async()=>{try{const d=await req('/api/social/history',{headers:{'X-CSRF-Token':csrfToken}});document.querySelector('#socialResult').textContent=pretty(d.posts)}catch(e){document.querySelector('#socialResult').textContent='خطأ: '+e.message}};
+document.querySelector('#githubStatus').onclick=async()=>{try{const d=await req('/api/github/status',{headers:{'X-API-Key':key()}});document.querySelector('#githubResult').textContent=JSON.stringify(d,null,2)}catch(e){document.querySelector('#githubResult').textContent=e.message}};
+async function loadSource(){try{const d=await req('/api/admin/source',{headers:{'X-CSRF-Token':csrfToken}});const select=document.querySelector('#sourceFile');select.innerHTML='<option value="">اختر ملفًا</option>';d.files.forEach(f=>{const o=new Option(f.path,f.path);select.add(o)});window.sourceFiles=d.files;document.querySelector('#sourcePanel').style.display='block'}catch(e){document.querySelector('#ownerResult').textContent=e.message}}
+document.querySelector('#sourceFile').onchange=()=>{const f=(window.sourceFiles||[]).find(x=>x.path===document.querySelector('#sourceFile').value);document.querySelector('#sourceEditor').value=f?f.content:''};
+document.querySelector('#saveSource').onclick=async()=>{try{const d=await req('/api/admin/source/save',{method:'POST',headers:auth(),body:JSON.stringify({path:document.querySelector('#sourceFile').value,content:document.querySelector('#sourceEditor').value,message:document.querySelector('#sourceMessage').value,commit:true,push:true})});document.querySelector('#sourceResult').textContent=JSON.stringify(d,null,2)}catch(e){document.querySelector('#sourceResult').textContent='خطأ: '+e.message}};
+async function ownerStatus(){try{const d=await req('/api/auth/status');csrfToken=d.csrf_token||'';document.querySelector('#ownerStatus').textContent=d.owner?'مالك التطبيق: '+(d.login||d.email):'غير مسجل كمالك — البريد المصرح به: '+d.owner_email+(d.oauth_configured?'':' — يلزم إعداد تسجيل دخول GitHub على الخادم');document.querySelector('#ownerLogin').style.display=d.owner?'none':'block';document.querySelector('#ownerLogin').disabled=!d.oauth_configured;document.querySelector('#ownerLogout').style.display=d.owner?'block':'none';document.querySelector('#appUpdate').style.display=d.owner?'block':'none';if(d.owner){loadSource();socialStatus()}}catch(e){document.querySelector('#ownerStatus').textContent=e.message}}
+document.querySelector('#ownerLogin').onclick=()=>location.href='/api/auth/github';
+document.querySelector('#ownerLogout').onclick=async()=>{await req('/api/auth/logout',{method:'POST'});ownerStatus()};
+document.querySelector('#appUpdate').onclick=async()=>{try{const d=await req('/api/admin/update',{method:'POST',headers:auth()});document.querySelector('#ownerResult').textContent=JSON.stringify(d,null,2)}catch(e){document.querySelector('#ownerResult').textContent='خطأ: '+e.message}};
+ownerStatus();
+providers();
+</script>
+</body></html>""", 200, {"Content-Type":"text/html; charset=utf-8"}
+
+
+@app.get("/legacy")
+def legacy_index():
+    return """<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>استوديو الذكاء البرمجي</title>
+  <style>
+    :root { color-scheme: dark; --bg:#090b10; --panel:#11151d; --line:#252b38; --text:#edf2f7; --muted:#9ca7b8; --accent:#7c6df2; --accent2:#38bdf8; }
+    * { box-sizing:border-box }
+    body { margin:0; background:radial-gradient(circle at 20% 0%,#171a35 0,transparent 32%),var(--bg); color:var(--text); font-family:Inter,Tahoma,Arial,sans-serif; height:100vh; overflow:hidden }
+    .app { display:grid; grid-template-columns:260px 1fr; height:100vh }
+    aside { border-left:1px solid var(--line); background:rgba(13,16,24,.92); padding:18px; display:flex; flex-direction:column; gap:14px }
+    main { min-width:0; display:grid; grid-template-rows:62px 1fr auto; }
+    .brand { display:flex; align-items:center; gap:10px; font-weight:800 }
+    .logo { width:38px;height:38px;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:grid;place-items:center }
+    .new { border:1px solid var(--line);background:#171c27;color:white;border-radius:12px;padding:12px;cursor:pointer }
+    .history { flex:1;overflow:auto }.item{padding:10px;border-radius:9px;color:var(--muted);font-size:14px}
+    header { border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 22px;background:rgba(9,11,16,.72);backdrop-filter:blur(12px)}
+    select,button,input { font:inherit }
+    select { border:1px solid var(--line);border-radius:9px;background:#151922;color:white;padding:8px 10px;max-width:200px }
+    .status { color:#86efac;font-size:13px }
+    #chat { overflow:auto;padding:28px max(28px,calc((100% - 860px)/2));scroll-behavior:smooth }
+    .message { display:flex;gap:12px;margin:0 0 22px;line-height:1.75 }.message.user{justify-content:flex-end}
+    .bubble { max-width:min(760px,88%);border:1px solid var(--line);border-radius:16px;padding:14px 16px;background:var(--panel);white-space:pre-wrap;overflow-wrap:anywhere }
+    .user .bubble { background:linear-gradient(135deg,#6358d7,#4f46b8);border-color:#7168db }
+    .role { width:32px;height:32px;border-radius:10px;display:grid;place-items:center;flex:none;background:#202634;font-size:13px }
+    pre { direction:ltr;text-align:left;white-space:pre-wrap;border-radius:12px;background:#080a0f;border:1px solid var(--line);padding:14px;overflow:auto }
+    code { font-family:"SFMono-Regular",Consolas,monospace }
+    .composer { padding:14px 22px 20px }
+    .box { max-width:860px;margin:auto;border:1px solid var(--line);border-radius:17px;background:#121620;display:flex;align-items:flex-end;padding:8px;box-shadow:0 12px 40px rgba(0,0,0,.25) }
+    textarea { flex:1;resize:none;border:0;outline:0;background:transparent;color:white;padding:10px;min-height:48px;max-height:180px }
+    .send { width:42px;height:42px;border:0;border-radius:11px;background:var(--accent);color:white;cursor:pointer;font-size:18px }
+    .send:disabled { opacity:.55;cursor:wait }
+    .hint { text-align:center;color:var(--muted);font-size:12px;margin-top:8px }
+    @media(max-width:760px){.app{grid-template-columns:1fr}aside{display:none}header{padding:0 14px}.composer{padding:10px}.bubble{max-width:92%}}
+  </style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div class="brand"><div class="logo">ذكا</div><span>استوديو الذكاء البرمجي</span></div>
+    <button class="new" id="newChat">+ محادثة جديدة</button>
+    <div class="history"><div class="item">محادثة البرمجة الحالية</div></div>
+  </aside>
+  <main>
+    <header>
+      <strong>المساعد البرمجي الذكي</strong>
+      <div style="display:flex;align-items:center;gap:10px">
+        <span class="status" id="status">● متصل</span>
+        <select id="provider"><option value="">أسرع مزود متاح</option></select>
+      </div>
+    </header>
+    <div id="chat">
+      <div class="message">      <div class="role">ذكا</div><div class="bubble">مرحبًا. أقدر أنشئ وأشرح الكود، أصلح الأخطاء، وأنظم مشروعك. اكتب المهمة المطلوبة.</div></div>
+    </div>
+    <div class="composer">
+      <div class="box">
+        <textarea id="prompt" rows="1" placeholder="صف التطبيق أو المشكلة البرمجية..."></textarea>
+        <button class="send" id="send" title="إرسال">↑</button>
+      </div>
+      <div class="hint">يدعم HTML وCSS وJavaScript وPython وواجهة GitHub البرمجية</div>
+    </div>
+  </main>
+</div>
+<script>
+const chat=document.querySelector('#chat'), prompt=document.querySelector('#prompt'), send=document.querySelector('#send'), provider=document.querySelector('#provider');
+let messages=[];
+function escapeHtml(s){const e=document.createElement('div');e.textContent=s;return e.innerHTML}
+function formatText(s){return escapeHtml(s).replace(/```([^\\n]*)\\n([\\s\\S]*?)```/g,(m,lang,code)=>'<pre><code>'+code.trim().replace(/&lt;\\/?(?:pre|code)&gt;/g,'')+'</code></pre>').replace(/\\n/g,'<br>')}
+function add(role,text){
+  const div=document.createElement('div'); div.className='message '+(role==='user'?'user':'');
+  div.innerHTML=(role==='user'?'<div class="bubble"></div>':'<div class="role">ذكا</div><div class="bubble"></div>');
+  div.querySelector('.bubble').innerHTML=role==='user'?escapeHtml(text):formatText(text);
+  chat.appendChild(div); chat.scrollTop=chat.scrollHeight; return div.querySelector('.bubble');
+}
+async function loadProviders(){
+  try{
+    const r=await fetch('/api/providers',{headers:{'X-API-Key':localStorage.aiKey||''}});
+    const d=await r.json();
+    document.querySelector('#status').textContent=d.ok?'● متصل':'● غير متصل';
+    if(d.ok)(d.providers||[]).filter(p=>p.ready).forEach(p=>provider.add(new Option(p.label+' · '+p.model,p.name)));
+  }catch(e){document.querySelector('#status').textContent='● غير متصل'}
+}
+async function submit(){
+  const text=prompt.value.trim(); if(!text||send.disabled)return;
+  prompt.value='';prompt.style.height='48px';add('user',text);
+  messages.push({role:'user',content:text});
+  send.disabled=true;add('assistant','يفكر الآن…');
+  const bubble=chat.lastElementChild.querySelector('.bubble');
+  try{
+    const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json','X-API-Key':localStorage.aiKey||''},body:JSON.stringify({messages,provider:provider.value||null})});
+    const d=await r.json();
+    if(!d.ok)throw new Error(d.error||'تعذر الحصول على إجابة');
+    bubble.innerHTML=formatText(d.text); messages.push({role:'assistant',content:d.text});
+  }catch(e){bubble.textContent='خطأ: '+e.message}
+  finally{send.disabled=false;chat.scrollTop=chat.scrollHeight}
+}
+send.addEventListener('click',submit);
+prompt.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit()}});
+prompt.addEventListener('input',()=>{prompt.style.height='48px';prompt.style.height=Math.min(prompt.scrollHeight,180)+'px'});
+document.querySelector('#newChat').addEventListener('click',()=>{messages=[];chat.innerHTML='<div class="message"><div class="role">AI</div><div class="bubble">ابدأ محادثة برمجية جديدة.</div></div>';prompt.focus()});
+loadProviders();
+</script>
+</body>
+</html>""", 200, {"Content-Type":"text/html; charset=utf-8"}
+
+
+try:
+    import site_pages
+    site_pages.register(app)
+    log("site pages registered")
+except Exception as exc:  # noqa: BLE001
+    log(f"site pages register failed: {type(exc).__name__}: {exc}")
