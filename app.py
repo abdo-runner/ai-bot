@@ -1051,7 +1051,9 @@ def _gen_image(prompt: str, path: str) -> str:
         try:
             url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
                    f"{model}:generateContent?key={GOOGLE_KEY}")
-            data = _api_post(url, {"contents": [{"parts": [{"text": prompt}]}]}, timeout=120)
+            payload = {"contents": [{"parts": [{"text": prompt}]}],
+                       "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}}
+            data = _api_post(url, payload, timeout=120)
             parts = data["candidates"][0]["content"]["parts"]
             for part in parts:
                 inline = part.get("inlineData") or part.get("inline_data")
@@ -1084,12 +1086,16 @@ def _pillow_scene(path: str, title: str, index: int, font_path: str) -> None:
         cx = 120 + (i * 97) % 480
         cy = 200 + (i * 131) % 900
         draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(70, 90, 150), width=2)
-    shaped = get_display(arabic_reshaper.reshape(title[:220]))
+    import textwrap
     try:
-        font = ImageFont.truetype(font_path, 46)
+        font = ImageFont.truetype(font_path, 44)
     except Exception:  # noqa: BLE001
         font = ImageFont.load_default()
-    draw.multiline_text((60, 900), shaped, font=font, fill=(240, 246, 255), spacing=16)
+    lines = []
+    for chunk in textwrap.wrap(" ".join(title.split())[:260], 20)[:9]:
+        lines.append(get_display(arabic_reshaper.reshape(chunk), base_dir="R"))
+    draw.multiline_text((56, 880), "\n".join(lines), font=font, fill=(240, 246, 255),
+                        spacing=18, align="right")
     img.save(path)
 
 
