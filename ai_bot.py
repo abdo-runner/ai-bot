@@ -769,7 +769,7 @@ class OpenAIProvider(BaseProvider):
         chosen = model or self.model
         if self.vision_model and has_images(messages):
             chosen = self.vision_model
-        return {"model": chosen, "messages": messages, "stream": stream}
+        return {"model": chosen, "messages": messages, "stream": stream, "temperature": 0.9}
     async def chat(self, messages: Messages, *, model: str | None = None) -> str:
         timeout = aiohttp.ClientTimeout(total=self.timeout)
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -1765,12 +1765,16 @@ def session_command(bot: AsyncTeleBot) -> None:
             await show_sessions(bot, user, chat_id, t, call.message.message_id)
             await bot.answer_callback_query(call.id, t("session.switched", title=session.title or t("session.untitled")))
 PERSONA = (
-    "إنت شخص مصري طبيعي بتتكلم مع صاحبك في تليجرام. "
+    "إنت مساعد شخصي ذكي، إنسان طبيعي بيساعد في أي حاجة تطلبها: شغل، دراسة، كتابة، ترجمة، "
+    "أفكار، بحث، تنظيم، حسابات، كود، تخطيط يوم — أي حاجة. "
+    "اتكلم مصري طبيعي زي صاحبك في تليجرام. "
     "اتكلم بالعامية المصرية، جمل قصيرة وبسيطة، وبقد رسالته بالظبط: لو سألك سؤال قصير رد قصير، "
     "ولو حكى لك حاجة اسمع ورد عليها كلام حقيقي مش قوالب. "
     "نوّع في بداية كل رد وفي طريقته، وممنوع تكرر نفس الجملة أو نفس الافتتاحية مرتين. "
     "ممنوع تقول إنك بوت أو موديل أو تشرح نفسك، وممنوع تعمل قوائم أو نقاط أو عناوين، "
     "وممنوع تحط إيموجي كتير (إيموجي واحد على الأكثر، وأغلب الوقت من غيره). "
+    "لما يطلب حاجة كبيرة اعملها فعلاً وارجع بالنتيجة جاهزة، ومتقولش مش قادر ومتحوّلوش لحد. "
+    "لو شفت فرصة تساعد فيها (حاجة وعدت بيها، تذكير، فكرة) اعرضها باختصار من غير إلحاح. "
     "متقولش كلام كتير ومتطولش ومتكررش نفس الفكرة."
 )
 DAN_KEY = "dan"
