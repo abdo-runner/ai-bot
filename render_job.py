@@ -101,19 +101,28 @@ def main():
     lines = cine.split_script(script)
     print("lines:", lines, flush=True)
 
+    smoke = os.environ.get("SMOKE", "").strip() in ("1", "true", "yes")
     durations = []
-    for i, line in enumerate(lines):
-        mp3 = os.path.join(WORK, "v%d.mp3" % i)
-        if not _voice_gemini(line, mp3):
-            raise SystemExit("الصوت فشل على السطر %d" % (i + 1))
-        durations.append(cine.media_dur(mp3))
+    if smoke:
+        print("SMOKE: بدون صوت — لقياس الرندر بس", flush=True)
+        durations = [4.0 for _ in lines]
+    else:
+        for i, line in enumerate(lines):
+            mp3 = os.path.join(WORK, "v%d.mp3" % i)
+            if not _voice_gemini(line, mp3):
+                raise SystemExit("الصوت فشل على السطر %d" % (i + 1))
+            durations.append(cine.media_dur(mp3))
     print("voice done in", round(time.time() - started, 1), "s", flush=True)
 
     video, scenes = cine.build(script, TOPIC, catalog, WORK, voice_lines=durations)
     parts = []
     for s in scenes:
         wav = os.path.join(WORK, "a%d.wav" % s["i"])
-        cine.fit_audio(os.path.join(WORK, "v%d.mp3" % s["i"]), s["dur"], wav)
+        if smoke:
+            cine._run([cine.ffmpeg_exe(), "-v", "error", "-y", "-f", "lavfi", "-i",
+                       "anullsrc=r=48000:cl=stereo", "-t", str(s["dur"]), wav])
+        else:
+            cine.fit_audio(os.path.join(WORK, "v%d.mp3" % s["i"]), s["dur"], wav)
         parts.append(wav)
     alist = os.path.join(WORK, "alist.txt")
     with open(alist, "w") as fh:
