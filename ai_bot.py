@@ -1212,7 +1212,12 @@ def pack(*parts: Any) -> str:
     return data
 def unpack(data: str) -> list[str]:
     return data.split(SEP)
-def inline(rows: Iterable[Iterable[tuple[str, str] | tuple[str, str, str]]]) -> InlineKeyboardMarkup:
+def inline(rows: Iterable[Iterable[tuple[str, str] | tuple[str, str, str]]]) -> InlineKeyboardMarkup | None:
+    # زراير اتشالت بطلب من صاحب البوت — البوت كلام بس
+    return None
+
+
+def _inline_unused(rows: Iterable[Iterable[tuple[str, str] | tuple[str, str, str]]]) -> InlineKeyboardMarkup:
     markup = InlineKeyboardMarkup()
     for row in rows:
         buttons = []
@@ -1759,12 +1764,23 @@ def session_command(bot: AsyncTeleBot) -> None:
                     await pin_current(bot, chat_id, session, t, replace=True)
             await show_sessions(bot, user, chat_id, t, call.message.message_id)
             await bot.answer_callback_query(call.id, t("session.switched", title=session.title or t("session.untitled")))
+PERSONA = (
+    "إنت شخص مصري طبيعي بتتكلم مع صاحبك في تليجرام. "
+    "اتكلم بالعامية المصرية، جمل قصيرة وبسيطة، وبقد رسالته بالظبط: لو سألك سؤال قصير رد قصير، "
+    "ولو حكى لك حاجة اسمع ورد عليها كلام حقيقي مش قوالب. "
+    "نوّع في بداية كل رد وفي طريقته، وممنوع تكرر نفس الجملة أو نفس الافتتاحية مرتين. "
+    "ممنوع تقول إنك بوت أو موديل أو تشرح نفسك، وممنوع تعمل قوائم أو نقاط أو عناوين، "
+    "وممنوع تحط إيموجي كتير (إيموجي واحد على الأكثر، وأغلب الوقت من غيره). "
+    "متقولش كلام كتير ومتطولش ومتكررش نفس الفكرة."
+)
 DAN_KEY = "dan"
 REGEN = "regen"
 async def history_for(user: User, session: ChatSession) -> list[dict[str, str]]:
     messages = await ChatMessage.history(session.id, global_config["history_limit"])
     if await ChatSetting.fetch(user.id, DAN_KEY) == "1":
         messages.insert(0, {"role": "system", "content": DAN_PROMPT})
+    else:
+        messages.insert(0, {"role": "system", "content": PERSONA})
     return messages
 async def prepare_session(bot: AsyncTeleBot, user: User, message: Message, prompt: str, t):
     session = await ChatSession.current(user.id, message.chat.id)
@@ -2350,7 +2366,46 @@ def start_command(bot: AsyncTeleBot) -> None:
                 "voice": t("start.voice_hint"),
             }
             await bot.answer_callback_query(call.id, hints.get(action, t("errors.unknown")), show_alert=True)
+def admin_command(bot: AsyncTeleBot) -> None:
+    @bot.message_handler(commands=["admin"], func=filter_sudo(global_config["admin_id"]))
+    async def _(message: Message) -> None:
+        try:
+            users = await User.filter()
+            total = len(users)
+            sessions = await ChatSession.count()
+            messages_count = await ChatMessage.count()
+            now = utcnow()
+            active = 0
+            last = ""
+            for user in users:
+                stamp_value = getattr(user, "updated_at", None) or ""
+                if not stamp_value:
+                    continue
+                try:
+                    when = datetime.fromisoformat(str(stamp_value))
+                except Exception:  # noqa: BLE001
+                    continue
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+                if (now - when).total_seconds() < 86400:
+                    active += 1
+                if not last or str(when) > last:
+                    last = when.astimezone().strftime("%Y-%m-%d %H:%M")
+            await bot.reply_to(
+                message,
+                f"الناس: {total}\n"
+                f"نشطين آخر ٢٤ ساعة: {active}\n"
+                f"محادثات: {sessions}\n"
+                f"رسائل: {messages_count}\n"
+                f"آخر نشاط: {last or '—'}",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("admin stats failed")
+            await bot.reply_to(message, f"حصلت مشكلة: {type(exc).__name__}")
+
+
 def register(bot: AsyncTeleBot) -> None:
+    admin_command(bot)
     start_command(bot)
     help_command(bot)
     ping_command(bot)
