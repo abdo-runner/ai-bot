@@ -1518,6 +1518,12 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
                   daily: str | None = None) -> None:
     import time as _time
     job = VIDEO_JOBS[job_id]
+    if os.environ.get("VIDEO_RENDER_ENABLED", "0") != "1":
+        job.update(status="error",
+                   error="رندر الفيديو مش متاح دلوقتي — بننقله لسيرفر أقوى. "
+                         "جرّب تاني بعد شوية.")
+        _log_job("video", topic, "failed", "render disabled on this instance")
+        return
     job.update(status="running", queue_pos=0)
     started = job["started"]
     _log_job("video", topic, "running")
@@ -1652,6 +1658,71 @@ def api_scheduler():
     _kv_json_put(SCHED_FLAG_KEY, {"on": want, "at": int(time.time())})
     log(f"scheduler flag set to {want}")
     return {"ok": True, "on": want}
+
+
+@app.get("/api/tts-bench")
+def api_tts_bench():
+    """يقيس زمن الصوت: edge-tts مقابل Gemini TTS. بيرجّع أرقام بس."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    import asyncio as _asyncio
+    import base64 as _b64
+    import urllib.request as _ur
+    lines = ["في نص الليل الدنيا كلها", "الصبر مش ضعف", "واللي بيستنى بيفرح"]
+    out = {"lines": len(lines), "edge": {}, "gemini": {}}
+
+    ai_mod = _holder.get("ai")
+    loop = _holder.get("loop")
+    for voice in ("ar-EG-ShakirNeural", "ar-EG-SalmaNeural"):
+        t0 = time.time()
+        ok, fails = 0, 0
+        if ai_mod is not None and loop is not None:
+            for line in lines:
+                try:
+                    audio = _asyncio.run_coroutine_threadsafe(
+                        ai_mod.edge_say(line, voice), loop).result(timeout=60)
+                    if audio and len(audio) > 1000:
+                        ok += 1
+                    else:
+                        fails += 1
+                except Exception:  # noqa: BLE001
+                    fails += 1
+        out["edge"][voice] = {"seconds": round(time.time() - t0, 1), "ok": ok, "failed": fails}
+
+    for model in ("gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"):
+        t0 = time.time()
+        ok, fails, bytes_total = 0, 0, 0
+        for line in lines:
+            try:
+                payload = {"contents": [{"parts": [{"text": line}]}],
+                           "generationConfig": {"responseModalities": ["AUDIO"],
+                                                "speechConfig": {"voiceConfig": {
+                                                    "prebuiltVoiceConfig": {"voiceName": "Kore"}}}}}
+                req = _ur.Request(
+                    "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s"
+                    % (model, GOOGLE_KEY),
+                    data=json.dumps(payload).encode(),
+                    headers={"Content-Type": "application/json"})
+                with _ur.urlopen(req, timeout=60) as resp:
+                    data = json.loads(resp.read().decode())
+                parts = data["candidates"][0]["content"]["parts"]
+                audio = b""
+                for part in parts:
+                    inline = part.get("inlineData") or part.get("inline_data")
+                    if inline and inline.get("data"):
+                        audio = _b64.b64decode(inline["data"])
+                        break
+                if len(audio) > 1000:
+                    ok += 1
+                    bytes_total += len(audio)
+                else:
+                    fails += 1
+            except Exception as exc:  # noqa: BLE001
+                fails += 1
+                out["gemini"].setdefault(model + ":error", str(exc)[:120])
+        out["gemini"][model] = {"seconds": round(time.time() - t0, 1), "ok": ok,
+                                "failed": fails, "bytes": bytes_total}
+    return jsonify(out)
 
 
 @app.get("/api/models")
