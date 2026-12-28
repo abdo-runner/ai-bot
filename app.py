@@ -1498,6 +1498,53 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
             except Exception as exc:  # noqa: BLE001
                 log(f"send meta failed: {type(exc).__name__}: {exc}")
             if daily:
+                _kv_json_put(f"approve:{chat_id}", {
+                    "job_id": job_id, "email": daily, "kind": kind or "",
+                    "file": mp4, "caption": meta["caption"],
+                    "description": meta["description"], "hashtags": meta["hashtags"],
+                    "at": int(time.time())})
+                try:
+                    _bot_call(
+                        bot.send_message, chat_id,
+                        "ده فيديو النهاردة لقناتك.\n"
+                        "لو موافق على النشر اكتب: انشر\n"
+                        "ولو مش عايزه اكتب: سيب")
+                except Exception as exc:  # noqa: BLE001
+                    log(f"send approval prompt failed: {type(exc).__name__}: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            log(f"send video to chat failed: {type(exc).__name__}: {exc}")
+            job["send_error"] = str(exc)[:200]
+    if not sent and do_send and bot and admin:
+        try:
+            with open(mp4, "rb") as fh:
+                _bot_call(bot.send_video, int(admin), fh,
+                          caption=f"فيديو جاهز: {topic[:120]}", supports_streaming=True)
+            sent = True
+        except Exception as exc:  # noqa: BLE001
+            log(f"send video failed: {type(exc).__name__}: {exc}")
+            job["send_error"] = str(exc)[:200]
+
+    job["render_seconds"] = round(_time.time() - started, 1)
+    job["status"] = "done"
+    job["sent"] = sent
+    _log_job("video", topic, "done" if sent else "ready",
+             f"{job.get('mb')}MB في {job['render_seconds']}ث، صور: {job.get('image_model')} — "
+             + ("اتبعت لعبدو" if sent else "جاهز بس مبعتناش"))
+
+
+@app.get("/api/models")
+def api_models():
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    if not GOOGLE_KEY:
+        return jsonify(ok=False, error="GOOGLE_API_KEY مش موجود")
+    try:
+        with urllib.request.urlopen(
+                f"https://generativelanguage.googleapis.com/v1beta/models?key={GOOGLE_KEY}",
+                timeout=40) as resp:
+            data = json.loads(resp.read().decode() or "{}")
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
     names = [m.get("name", "").split("/")[-1] for m in data.get("models", [])]
     return jsonify(ok=True, count=len(names), models=names,
                    image=[n for n in names if "image" in n],
