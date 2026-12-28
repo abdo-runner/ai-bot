@@ -1,0 +1,213 @@
+"""رندر فيديو زكاي على GitHub Actions.
+
+بيسحب جوب معلّق من البوت (endpoint محمي بمفتاح)، بيرندر الفيديو على الـrunner،
+وبيرجّع الملف للبوت اللي بيبعته لعبدو في رسالة واحدة بالكابشن.
+"""
+import asyncio
+import json
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+import uuid
+
+import cine
+
+APP_URL = os.environ.get("APP_URL", "").rstrip("/")
+APP_KEY = os.environ.get("APP_KEY", "").strip()
+WORK = os.environ.get("RENDER_WORK", "/tmp/zakai-job")
+STARTED = time.time()
+
+
+def log(*args):
+    print("[%6.1fs]" % (time.time() - STARTED), *args, flush=True)
+
+
+def _call(path, params=None, data=None, headers=None, timeout=180):
+    url = APP_URL + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, data=data, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def get_pending():
+    raw = _call("/api/render/pending", {"key": APP_KEY}, timeout=60)
+    data = json.loads(raw.decode("utf-8"))
+    return data.get("job")
+
+
+def _edge_say(text, voice, rate, path):
+    import edge_tts
+
+    async def _run(v, r):
+        communicate = edge_tts.Communicate(text, v, rate=r)
+        await communicate.save(path)
+
+    for attempt in range(3):
+        name = voice if attempt % 2 == 0 else "ar-EG-SalmaNeural"
+        try:
+            asyncio.run(_run(name, rate))
+            if os.path.exists(path) and os.path.getsize(path) > 1500:
+                log("edge-tts ok:", name)
+                return True
+        except Exception as exc:  # noqa: BLE001
+            log("edge-tts failed:", name, type(exc).__name__, str(exc)[:120])
+            time.sleep(2 + attempt * 2)
+    return False
+
+
+def _gemini_say(text, path):
+    import base64
+
+    key = os.environ.get("GOOGLE_API_KEY", "").strip()
+    if not key:
+        return False
+    for voice in ("Orus", "Kore"):
+        try:
+            payload = {"contents": [{"parts": [{"text": text}]}],
+                       "generationConfig": {"responseModalities": ["AUDIO"],
+                                            "speechConfig": {"voiceConfig": {
+                                                "prebuiltVoiceConfig": {"voiceName": voice}}}}}
+            req = urllib.request.Request(
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                "gemini-2.5-flash-preview-tts:generateContent?key=" + key,
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = json.loads(resp.read().decode())
+            pcm = b""
+            for part in data["candidates"][0]["content"]["parts"]:
+                inline = part.get("inlineData") or part.get("inline_data")
+                if inline and inline.get("data"):
+                    pcm = base64.b64decode(inline["data"])
+                    break
+            if len(pcm) < 2000:
+                continue
+            raw = path + ".pcm"
+            with open(raw, "wb") as fh:
+                fh.write(pcm)
+            run = cine._run([cine.ffmpeg_exe(), "-v", "error", "-y", "-f", "s16le", "-ar", "24000",
+                             "-ac", "1", "-i", raw, "-c:a", "libmp3lame", "-b:a", "128k", path])
+            os.remove(raw)
+            if run.returncode == 0 and os.path.getsize(path) > 2000:
+                log("gemini tts ok:", voice)
+                return True
+        except Exception as exc:  # noqa: BLE001
+            log("gemini tts failed:", voice, type(exc).__name__, str(exc)[:120])
+    return False
+
+
+def say(text, path, voice, rate):
+    if _edge_say(text, voice, rate, path):
+        return True
+    if _gemini_say(text, path):
+        return True
+    try:
+        from gtts import gTTS
+        gTTS(text=text, lang="ar").save(path)
+        if os.path.exists(path) and os.path.getsize(path) > 1500:
+            log("gtts fallback")
+            return True
+    except Exception as exc:  # noqa: BLE001
+        log("gtts failed:", type(exc).__name__, str(exc)[:120])
+    return False
+
+
+def post_result(job_id, status, report=None, error="", mp4=None, caption=""):
+    boundary = "----zakai" + uuid.uuid4().hex
+    body = bytearray()
+    fields = {"id": job_id, "status": status, "error": error[:500],
+              "report": json.dumps(report or {}, ensure_ascii=False), "caption": caption[:1000]}
+    for name, value in fields.items():
+        body += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                 % (boundary, name, value)).encode("utf-8")
+    if mp4 and os.path.exists(mp4):
+        body += ("--%s\r\nContent-Disposition: form-data; name=\"video\"; filename=\"zakai.mp4\"\r\n"
+                 "Content-Type: video/mp4\r\n\r\n" % boundary).encode()
+        with open(mp4, "rb") as fh:
+            body += fh.read()
+        body += b"\r\n"
+    body += ("--%s--\r\n" % boundary).encode()
+    raw = _call("/api/render/result", {"key": APP_KEY}, bytes(body),
+                {"Content-Type": "multipart/form-data; boundary=%s" % boundary}, timeout=300)
+    log("result posted:", raw.decode("utf-8", "replace")[:200])
+
+
+def run_job(job):
+    job_id = job["id"]
+    topic = job.get("topic") or "فكرة سريعة"
+    script = (job.get("script") or "").strip() or topic
+    voice = job.get("voice") or "ar-EG-ShakirNeural"
+    rate = job.get("rate") or "-12%"
+    caption = job.get("caption") or ""
+    os.makedirs(WORK, exist_ok=True)
+    log("job", job_id, "topic:", topic)
+
+    lines = cine.split_script(script)
+    log("lines:", len(lines))
+    if len(lines) < 3:
+        post_result(job_id, "failed", error="السكربت قصير أوي (%d سطر)" % len(lines))
+        return 1
+
+    durations = []
+    for i, line in enumerate(lines):
+        mp3 = os.path.join(WORK, "v%d.mp3" % i)
+        if not say(line, mp3, voice, rate):
+            post_result(job_id, "failed", error="الصوت فشل على السطر %d" % (i + 1))
+            return 1
+        durations.append(cine.media_dur(mp3))
+    log("voice done:", round(time.time() - STARTED, 1), "s")
+
+    catalog = cine.load_catalog()
+    video, scenes = cine.build(script, topic, catalog, WORK, voice_lines=durations,
+                               log=lambda m: log("cine:", m))
+    log("render done:", round(time.time() - STARTED, 1), "s")
+
+    parts = []
+    for s in scenes:
+        wav = os.path.join(WORK, "a%d.wav" % s["i"])
+        cine.fit_audio(os.path.join(WORK, "v%d.mp3" % s["i"]), s["dur"], wav)
+        parts.append(wav)
+    alist = os.path.join(WORK, "alist.txt")
+    with open(alist, "w") as fh:
+        for item in parts:
+            fh.write("file '%s'\n" % item)
+    audio = os.path.join(WORK, "voice.m4a")
+    cine._run([cine.ffmpeg_exe(), "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", alist,
+               "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-ar", "48000", "-ac", "2", audio])
+    mp4 = os.path.join(WORK, "final.mp4")
+    cine.mux(video, audio, mp4)
+
+    ok, problems, metrics = cine.verify(mp4, scenes, WORK, log=lambda m: log("gate:", m))
+    report = {"ok": ok, "problems": problems, "scenes": metrics,
+              "seconds": round(time.time() - STARTED, 1),
+              "mb": round(os.path.getsize(mp4) / 1048576, 2)}
+    log("gate:", json.dumps(report, ensure_ascii=False)[:400])
+    if not ok:
+        post_result(job_id, "failed", report=report,
+                    error="بوابة الجودة راسبة: " + "; ".join(problems[:3]))
+        return 1
+    post_result(job_id, "done", report=report, mp4=mp4, caption=caption)
+    return 0
+
+
+def main():
+    if not APP_URL or not APP_KEY:
+        log("APP_URL/APP_KEY مش مضبوطين")
+        return 2
+    try:
+        job = get_pending()
+    except Exception as exc:  # noqa: BLE001
+        log("pending check failed:", type(exc).__name__, str(exc)[:200])
+        return 2
+    if not job:
+        log("مفيش جوب مستني")
+        return 0
+    return run_job(job)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
