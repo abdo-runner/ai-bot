@@ -32,6 +32,9 @@ MIN_MOTION = 5.0
 MIN_CONTRAST = 4.5
 MAX_SCENES = int(os.environ.get("CINE_MAX_SCENES", "6"))
 
+PREP_DIR = os.environ.get("PREP_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                   "catalog", "prepped"))
+
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
@@ -369,6 +372,9 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None)
             cand = candidates[idx]
             idx += 1
             local = os.path.join(work, "clip_%s.mp4" % cand["id"])
+            prepped = os.path.join(PREP_DIR, "%s.mp4" % cand["id"])
+            if os.path.exists(prepped):
+                local = prepped
             try:
                 if not os.path.exists(local):
                     download_clip(cand["url"], local)
@@ -395,7 +401,7 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None)
         scenes.append({"i": i, "clip": cand["id"], "url": cand["url"], "start": ss,
                        "dur": durations[i], "motion": round(mv, 2), "text": lines[i],
                        "lum": round(lum, 1), "cmp": cmp_path, "raw": raw_path,
-                       "layer": layer_png})
+                       "layer": layer_png, "prepped": local.startswith(PREP_DIR)})
         log("مشهد %d: %s حركة %.2f مدة %.2f" % (i + 1, cand["id"], mv, durations[i]))
 
     grain = os.path.join(work, "grain.png")
@@ -413,14 +419,18 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None)
 
     parts = []
     for i, s_ in enumerate(scenes):
-        parts.append(
-            "[%d:v]fps=%d,scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
-            "zoompan=z='min(1.0+0.0006*on,1.04)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-            ":s=%dx%d:fps=%d,scale=%d:%d,"
-            "eq=contrast=1.07:brightness=-0.015:saturation=0.90:gamma=0.94,"
-            "colorbalance=rs=.03:gs=.005:bs=-.03:rh=.05:gh=.015:bh=-.05,setsar=1[v%d];"
-            "[v%d][%d:v]overlay=0:0[o%d]"
-            % (i, FPS, RW, RH, RW, RH, RW, RH, FPS, W, H, i, i, len(scenes) + i, i))
+        if s_.get("prepped"):
+            parts.append("[%d:v]fps=%d,scale=%d:%d,setsar=1[v%d];[v%d][%d:v]overlay=0:0[o%d]"
+                         % (i, FPS, W, H, i, i, len(scenes) + i, i))
+        else:
+            parts.append(
+                "[%d:v]fps=%d,scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
+                "zoompan=z='min(1.0+0.0006*on,1.04)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                ":s=%dx%d:fps=%d,scale=%d:%d,"
+                "eq=contrast=1.07:brightness=-0.015:saturation=0.90:gamma=0.94,"
+                "colorbalance=rs=.03:gs=.005:bs=-.03:rh=.05:gh=.015:bh=-.05,setsar=1[v%d];"
+                "[v%d][%d:v]overlay=0:0[o%d]"
+                % (i, FPS, RW, RH, RW, RH, RW, RH, FPS, W, H, i, i, len(scenes) + i, i))
     concat_in = "".join("[o%d]" % i for i in range(len(scenes)))
     fc = (";".join(parts)
           + ";%sconcat=n=%d:v=1:a=0[cat];[cat]vignette=PI/4.8[vg];"
