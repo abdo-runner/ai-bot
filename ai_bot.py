@@ -688,12 +688,49 @@ class ChatSetting(Model):
     async def fetch(cls, chat_id: int, key: str, default: str | None = None) -> str | None:
         row = await cls.get(chat_id=chat_id, key=key)
         return row.value if row else default
-MODELS = (User, ChatSession, ChatMessage, ProviderSetting, Usage, KeyValue, ChatSetting)
+class Job(Model):
+    """سجل كل شغل حقيقي (فيديو، نشر، مهام) — عشان البوت يجاوب من الواقع مش من خياله."""
+    table = "jobs"
+    fields = {
+        "id": "INTEGER PRIMARY KEY AUTOINCREMENT",
+        "user_id": "INTEGER",
+        "chat_id": "INTEGER",
+        "kind": "TEXT NOT NULL",
+        "title": "TEXT",
+        "status": "TEXT NOT NULL",
+        "detail": "TEXT",
+        "link": "TEXT",
+        "created_at": "TEXT",
+        "updated_at": "TEXT",
+    }
+    indexes = ("CREATE INDEX IF NOT EXISTS idx_jobs_user ON jobs (user_id, id)",)
+
+    @classmethod
+    async def log(cls, kind: str, title: str, status: str = "queued",
+                  user_id: int | None = None, chat_id: int | None = None,
+                  detail: str | None = None, link: str | None = None) -> "Job":
+        return await cls.create(kind=kind, title=title[:200], status=status,
+                                user_id=user_id, chat_id=chat_id,
+                                detail=(detail or "")[:1000], link=link)
+
+    @classmethod
+    async def recent(cls, user_id: int | None = None, limit: int = 20) -> list["Job"]:
+        if user_id is None:
+            return await cls.filter(order_by="id DESC", limit=limit)
+        return await cls.filter(user_id=user_id, order_by="id DESC", limit=limit)
+
+
+MODELS = (User, ChatSession, ChatMessage, ProviderSetting, Usage, KeyValue, ChatSetting, Job)
 async def _upgrade(db: Database) -> None:
     columns = {row["name"] for row in await db.fetchall("PRAGMA table_info(messages)")}
+    if not columns:
+        return
     if "session_id" not in columns:
         await db.execute("ALTER TABLE messages ADD COLUMN session_id INTEGER")
+        columns.add("session_id")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_messages_session ON messages (session_id, id)")
+    if not {"user_id", "chat_id"} <= columns:
+        return
     rows = await db.fetchall("SELECT DISTINCT user_id, chat_id FROM messages WHERE session_id IS NULL")
     for row in rows:
         user_id = row["user_id"]
@@ -726,6 +763,7 @@ async def setup(path: str) -> Database:
     return db
 __all__ = [
     "ChatMessage",
+    "Job",
     "ChatSession",
     "ChatSetting",
     "Database",
@@ -1790,8 +1828,11 @@ def now_line() -> str:
     month = AR_MONTHS[now.month - 1]
     hour12 = now.hour % 12 or 12
     period = "الصبح" if 4 <= now.hour < 12 else ("بعد الضهر" if 12 <= now.hour < 17 else ("بالليل" if now.hour >= 17 else "بالفجر"))
-    return (f"دلوقتي: {day} {now.day} {month} {now.year} — الساعة {hour12}:{now.minute:02d} {period} "
-            f"(توقيت القاهرة). استخدم الوقت ده لو حد سألك عن التاريخ أو الساعة، ومتخمنش.")
+    return (f"الوقت الحقيقي دلوقتي: {now.isoformat(timespec='minutes')} (توقيت القاهرة، Africa/Cairo) — "
+            f"{day} {now.day} {month} {now.year}، {hour12}:{now.minute:02d} {period}.\n"
+            "استخدم الوقت ده بالظبط لو حد سألك عن التاريخ أو الساعة أو «النهاردة/بكرة»، ومتخمنش أبدًا.\n"
+            "اعرض التاريخ والأرقام بصيغة لغة المستخدم: عربي مصري → أرقام عربية وأيام عربية، "
+            "إنجليزي → أرقام لاتينية وصيغة إنجليزي (Monday 28 December 2026, 1:29 PM).")
 
 
 PERSONA = (
@@ -1809,7 +1850,11 @@ PERSONA = (
     "قاعدة مهمة: ممنوع توعد بحاجة (فيديو، ملف، مهمة) إلا لو المهمة اتعملت فعلاً واتسجلت في السجل وقت الرد. "
     "لو معندكش سجل أو مقدرتش تنفذ، قول الحقيقة بصراحة من غير ما تدّعي. "
     "لو سألك عن حاجة وعدت بيها، دوّر في السجل وارد بالحالة الحقيقية (اتعملت/تحت التنفيذ/فشلت) ومعاها اللينك أو سبب الفشل. "
-    "ممنوع تقول «قصدك إيه؟» أو «مش فاهم» على سؤال واضح — لو مش متأكد اسأل سؤال واحد محدد أو نفّذ الأحسن."
+    "ممنوع تقول «قصدك إيه؟» أو «مش فاهم» على سؤال واضح — لو مش متأكد اسأل سؤال واحد محدد أو نفّذ الأحسن. "
+    "اللغة: اكتشف لغة رسالة المستخدم ورد بنفس لغتها ولّهجتها. عربي مصري → عامية مصرية طبيعية. "
+    "إنجليزي → إنجليزي طبيعي. أي لغة تانية → نفس اللغة بنفس الشخصية، ترجمة طبيعية مش حرفية. "
+    "ممنوع تسأل «عايز تتكلم بأي لغة» — استنتج من رسالته وكمّل. "
+    "لو المستخدم غيّر لغته، غيّر معاه فورًا من غير تعليق."
 )
 DAN_KEY = "dan"
 REGEN = "regen"
@@ -1818,7 +1863,27 @@ async def history_for(user: User, session: ChatSession) -> list[dict[str, str]]:
     if await ChatSetting.fetch(user.id, DAN_KEY) == "1":
         messages.insert(0, {"role": "system", "content": DAN_PROMPT})
     else:
-        messages.insert(0, {"role": "system", "content": PERSONA + "\n\n" + now_line()})
+        context = PERSONA + "\n\n" + now_line()
+        try:
+            jobs = await Job.recent(user_id=user.id, limit=10)
+        except Exception:
+            jobs = []
+        if jobs:
+            lines = []
+            for job in jobs:
+                stamp = (job.created_at or "")[:16].replace("T", " ")
+                item = f"- [{stamp}] {job.kind}: {job.title} — {job.status}"
+                if job.link:
+                    item += f" ({job.link})"
+                lines.append(item)
+            context += ("\n\nالسجل الحقيقي لآخر الشغل (مستخدم من قاعدة البيانات، ده اللي حصل فعلاً):\n"
+                        + "\n".join(lines)
+                        + "\nلو سألك عن شغل قديم أو فيديوهات أو وعود، جاوب من السجل ده بس. "
+                          "لو مش موجود في السجل، قول إنه لسه ما اتعملش — متخترعش.")
+        else:
+            context += ("\n\nالسجل الحقيقي فاضي: مفيش أي مهمة أو فيديو اتسجل لحد دلوقتي. "
+                        "لو سألك عن شغل قديم، قول الحقيقة إن السجل فاضي.")
+        messages.insert(0, {"role": "system", "content": context})
     return messages
 async def prepare_session(bot: AsyncTeleBot, user: User, message: Message, prompt: str, t):
     session = await ChatSession.current(user.id, message.chat.id)
