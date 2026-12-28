@@ -1072,8 +1072,43 @@ def _gen_image(prompt: str, path: str) -> str:
                         fh.write(base64.b64decode(inline["data"]))
                     return model
         except Exception as exc:  # noqa: BLE001
-            log(f"image model {model} failed: {type(exc).__name__}: {str(exc)[:160]}")
+            detail = str(exc)[:160]
+            try:
+                body = exc.read().decode()  # type: ignore[attr-defined]
+                detail = body[:400]
+            except Exception:  # noqa: BLE001
+                pass
+            log(f"image model {model} failed: {type(exc).__name__}: {detail}")
     return ""
+
+
+POLLINATIONS_URL = ("https://image.pollinations.ai/prompt/{prompt}"
+                    "?width=720&height=1280&nologo=true&model=flux&seed={seed}")
+
+
+def _pollinations_image(prompt: str, path: str, seed: int = 7) -> bool:
+    """صورة مولّدة مجانية من Pollinations — بترجع True لو الملف اتكتب صح."""
+    import urllib.parse as _up
+    url = POLLINATIONS_URL.format(prompt=_up.quote(prompt[:400]), seed=seed)
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 zakai"})
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                data = resp.read()
+            if len(data) > 20000 and (data[:3] == b"\xff\xd8\xff" or data[:8].startswith(b"\x89PNG")):
+                with open(path, "wb") as fh:
+                    fh.write(data)
+                return True
+            log(f"pollinations attempt {attempt + 1}: غير صورة ({len(data)} bytes) {data[:120]!r}")
+        except Exception as exc:  # noqa: BLE001
+            detail = str(exc)[:160]
+            try:
+                detail = exc.read().decode()[:200]  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001
+                pass
+            log(f"pollinations attempt {attempt + 1} failed: {type(exc).__name__}: {detail}")
+        time.sleep(3)
+    return False
 
 
 def _pillow_scene(path: str, title: str, index: int, font_path: str) -> None:
@@ -1150,6 +1185,9 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False) -> None:
         used = _gen_image(prompt, path) if GOOGLE_KEY else ""
         if used:
             model_used = used
+            scenes.append(path)
+        elif i == 0 and _pollinations_image(prompt, path, seed=7):
+            model_used = "pollinations"
             scenes.append(path)
         else:
             _pillow_scene(path, script if i == 0 else topic, i, font_path)
