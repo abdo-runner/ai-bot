@@ -992,15 +992,16 @@ def _render_worker(job_id: str, text: str) -> None:
 
 
 
-# ===== بايبلاين الفيديو (job كامل: سكربت → صوت → فيديو → إرسال للمالك) =====
+# ===== بايبلاين الفيديو (سكربت → صور مولّدة → صوت → فيديو → إرسال للمالك) =====
 
 VIDEO_JOBS: dict = {}
 GEMINI_MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 GOOGLE_KEY = os.environ.get("GOOGLE_API_KEY", "").strip()
+IMAGE_MODELS = ("gemini-2.5-flash-image", "gemini-2.5-flash-image-preview",
+                "gemini-3-pro-image-preview", "gemini-2.0-flash-preview-image-generation")
 
 
 def _log_job(kind: str, title: str, status: str, detail: str = "", link: str = "") -> None:
-    """يسجّل الـjob في جدول jobs في Turso عن طريق موديل البوت."""
     ai = _holder.get("ai")
     loop = _holder.get("loop")
     if not ai or not loop:
@@ -1019,25 +1020,77 @@ def _log_job(kind: str, title: str, status: str, detail: str = "", link: str = "
         log(f"job log failed: {type(exc).__name__}: {exc}")
 
 
+def _api_post(url: str, payload: dict, timeout: int = 90) -> dict:
+    body = json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode() or "{}")
+
+
 def _gemini_script(topic: str) -> str:
-    """سكربت قصير بالمصري من Gemini — ولو فشل، بنكمل بموضوع المستخدم نفسه."""
     if not GOOGLE_KEY:
         return topic
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
            f"{GEMINI_MODEL_NAME}:generateContent?key={GOOGLE_KEY}")
     prompt = ("اكتب سكربت فيديو قصير جدًا (٢٠ ثانية كلام، ٣٥ كلمة كتير) بالمصري الطبيعي "
-              "عن الموضوع ده، من غير مقدمات ولا عناوين ولا إيموجي. الكلام بس.\n"
-              "الموضوع: " + topic)
-    body = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode()
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+              "عن الموضوع ده، من غير مقدمات ولا عناوين ولا إيموجي. الكلام بس.\nالموضوع: " + topic)
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.loads(resp.read().decode() or "{}")
+        data = _api_post(url, {"contents": [{"parts": [{"text": prompt}]}]}, timeout=60)
         text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
         return text or topic
     except Exception as exc:  # noqa: BLE001
         log(f"gemini script failed: {type(exc).__name__}: {exc}")
         return topic
+
+
+def _gen_image(prompt: str, path: str) -> str:
+    """صورة مولّدة من Gemini. بترجّع اسم الموديل اللي نجح، أو فاضي لو كلهم فشلوا."""
+    if not GOOGLE_KEY:
+        return ""
+    for model in IMAGE_MODELS:
+        try:
+            url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+                   f"{model}:generateContent?key={GOOGLE_KEY}")
+            data = _api_post(url, {"contents": [{"parts": [{"text": prompt}]}]}, timeout=120)
+            parts = data["candidates"][0]["content"]["parts"]
+            for part in parts:
+                inline = part.get("inlineData") or part.get("inline_data")
+                if inline and inline.get("data"):
+                    with open(path, "wb") as fh:
+                        fh.write(base64.b64decode(inline["data"]))
+                    return model
+        except Exception as exc:  # noqa: BLE001
+            log(f"image model {model} failed: {type(exc).__name__}: {str(exc)[:160]}")
+    return ""
+
+
+def _pillow_scene(path: str, title: str, index: int, font_path: str) -> None:
+    from PIL import Image, ImageDraw, ImageFont
+    import arabic_reshaper
+    from bidi.algorithm import get_display
+    palettes = [((9, 14, 30), (24, 32, 62)), ((12, 22, 40), (30, 26, 70)),
+                ((8, 24, 32), (18, 46, 58)), ((22, 14, 34), (44, 24, 62))]
+    top, bottom = palettes[index % len(palettes)]
+    img = Image.new("RGB", (720, 1280), top)
+    draw = ImageDraw.Draw(img)
+    for y in range(1280):
+        t = y / 1280
+        draw.line([(0, y), (720, y)],
+                  fill=(int(top[0] + (bottom[0] - top[0]) * t),
+                        int(top[1] + (bottom[1] - top[1]) * t),
+                        int(top[2] + (bottom[2] - top[2]) * t)))
+    for i in range(9):
+        r = 60 + i * 34
+        cx = 120 + (i * 97) % 480
+        cy = 200 + (i * 131) % 900
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(70, 90, 150), width=2)
+    shaped = get_display(arabic_reshaper.reshape(title[:220]))
+    try:
+        font = ImageFont.truetype(font_path, 46)
+    except Exception:  # noqa: BLE001
+        font = ImageFont.load_default()
+    draw.multiline_text((60, 900), shaped, font=font, fill=(240, 246, 255), spacing=16)
+    img.save(path)
 
 
 def _video_worker(job_id: str, topic: str) -> None:
@@ -1047,21 +1100,16 @@ def _video_worker(job_id: str, topic: str) -> None:
     started = job["started"]
     _log_job("video", topic, "running")
     try:
-        script = _gemini_script(topic)
-        job["script"] = script
-        text = script
-        from PIL import Image, ImageDraw, ImageFont
-        import arabic_reshaper
-        from bidi.algorithm import get_display
         from gtts import gTTS
         import imageio_ffmpeg
+        from PIL import Image
     except Exception as exc:  # noqa: BLE001
         job.update(status="error", error=f"imports: {type(exc).__name__}: {exc}")
         _log_job("video", topic, "failed", str(exc))
         return
 
-    shaped = get_display(arabic_reshaper.reshape(text[:400]))
-    font_path = os.path.join(str(WORKSPACE), "NotoNaskhArabic.ttf")
+    work = str(WORKSPACE)
+    font_path = os.path.join(work, "NotoNaskhArabic.ttf")
     if not os.path.exists(font_path):
         try:
             urllib.request.urlretrieve(
@@ -1070,34 +1118,45 @@ def _video_worker(job_id: str, topic: str) -> None:
         except Exception as exc:  # noqa: BLE001
             log(f"font download failed: {exc}")
 
-    png = os.path.join(str(WORKSPACE), f"vid-{job_id}.png")
-    mp3 = os.path.join(str(WORKSPACE), f"vid-{job_id}.mp3")
-    mp4 = os.path.join(str(WORKSPACE), f"vid-{job_id}.mp4")
+    script = _gemini_script(topic)
+    job["script"] = script
+
+    scenes = []
+    model_used = ""
+    for i in range(3):
+        prompt = (f"صورة خلفية عمودية سينمائية بسيطة بدون أي كلام أو حروف، عن موضوع: {topic}. "
+                  f"مشهد رقم {i + 1} من ٣، إضاءة هادية وألوان متدرجة، مساحة فاضية للنص في النص.")
+        path = os.path.join(work, f"vid-{job_id}-{i}.png")
+        used = _gen_image(prompt, path) if GOOGLE_KEY else ""
+        if used:
+            model_used = used
+            scenes.append(path)
+        else:
+            _pillow_scene(path, script if i == 0 else topic, i, font_path)
+            scenes.append(path)
+    job["image_model"] = model_used or "pillow"
+
+    mp3 = os.path.join(work, f"vid-{job_id}.mp3")
+    listfile = os.path.join(work, f"vid-{job_id}.txt")
+    mp4 = os.path.join(work, f"vid-{job_id}.mp4")
     try:
-        img = Image.new("RGB", (1080, 1920), (10, 14, 26))
-        draw = ImageDraw.Draw(img)
-        for y in range(0, 1920, 4):
-            shade = int(10 + (y / 1920) * 30)
-            draw.line([(0, y), (1080, y)], fill=(shade, shade + 6, shade + 26))
-        try:
-            font = ImageFont.truetype(font_path, 62)
-        except Exception:  # noqa: BLE001
-            font = ImageFont.load_default()
-        draw.multiline_text((80, 700), shaped, font=font, fill=(240, 246, 255), spacing=20)
-        img.save(png)
-        gTTS(text=text, lang="ar").save(mp3)
-        job["steps"] = "image+tts ok"
+        gTTS(text=script, lang="ar").save(mp3)
+        with open(listfile, "w", encoding="utf-8") as fh:
+            for path in scenes:
+                fh.write(f"file '{path}'\nduration 4\n")
+            fh.write(f"file '{scenes[-1]}'\n")
+        job["steps"] = "audio+scenes ok"
     except Exception as exc:  # noqa: BLE001
-        job.update(status="error", error=f"image/tts: {type(exc).__name__}: {exc}")
+        job.update(status="error", error=f"tts: {type(exc).__name__}: {exc}")
         _log_job("video", topic, "failed", str(exc))
         return
 
     try:
         ff = imageio_ffmpeg.get_ffmpeg_exe()
-        cmd = [ff, "-y", "-loop", "1", "-i", png, "-i", mp3, "-t", "20",
+        cmd = [ff, "-y", "-f", "concat", "-safe", "0", "-i", listfile, "-i", mp3,
                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-               "-r", "25", "-vf", "scale=1080:1920", "-c:a", "aac", "-shortest", mp4]
-        run = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+               "-r", "25", "-vf", "scale=720:1280", "-c:a", "aac", "-shortest", mp4]
+        run = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
         if run.returncode != 0:
             job.update(status="error", error="ffmpeg: " + (run.stderr or "")[-300:])
             _log_job("video", topic, "failed", "ffmpeg error")
@@ -1125,8 +1184,27 @@ def _video_worker(job_id: str, topic: str) -> None:
     job["status"] = "done"
     job["sent"] = sent
     _log_job("video", topic, "done" if sent else "ready",
-             f"{job.get('mb')}MB في {job['render_seconds']}ث — "
-             + ("اتبعت لعبدو على تليجرام" if sent else "جاهز بس مبعتناش"))
+             f"{job.get('mb')}MB في {job['render_seconds']}ث، صور: {job.get('image_model')} — "
+             + ("اتبعت لعبدو" if sent else "جاهز بس مبعتناش"))
+
+
+@app.get("/api/models")
+def api_models():
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    if not GOOGLE_KEY:
+        return jsonify(ok=False, error="GOOGLE_API_KEY مش موجود")
+    try:
+        with urllib.request.urlopen(
+                f"https://generativelanguage.googleapis.com/v1beta/models?key={GOOGLE_KEY}",
+                timeout=40) as resp:
+            data = json.loads(resp.read().decode() or "{}")
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+    names = [m.get("name", "").split("/")[-1] for m in data.get("models", [])]
+    return jsonify(ok=True, count=len(names), models=names,
+                   image=[n for n in names if "image" in n],
+                   tts=[n for n in names if "tts" in n or "speech" in n])
 
 
 @app.get("/api/video/job")
