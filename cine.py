@@ -14,11 +14,15 @@ import subprocess
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
 
-W, H = 1080, 1920
-RW = int(os.environ.get("CINE_RW", "810"))
-RH = int(os.environ.get("CINE_RH", "1440"))   # رندر أصغر وبعدين تكبير (CPU/ذاكرة الخطة المجانية)
-MARGIN = 86                 # 8% of width
-MAXW = W - 2 * MARGIN       # 908
+W = int(os.environ.get("CINE_W", "720"))      # 720×1280 = مقاس قناة عبدو، أخف من النص على الـCPU
+H = int(os.environ.get("CINE_H", "1280"))
+RW = int(os.environ.get("CINE_RW", str(int(W * 0.75))))   # رندر أصغر وبعدين تكبير
+RH = int(os.environ.get("CINE_RH", str(int(H * 0.75))))
+MARGIN = int(W * 0.08)      # ٨٪ من العرض
+MAXW = W - 2 * MARGIN
+HOOK_FONT = int(W * 0.096)
+BODY_FONT = int(W * 0.078)
+MIN_FONT = int(W * 0.045)
 FPS = 24
 TEXT_RGB = (250, 248, 244)
 TEXT_LUM = 0.93
@@ -190,7 +194,7 @@ def _wrap(draw, txt, font):
 def fit_text(draw, txt, start_size):
     size = start_size
     font, lines = None, [txt]
-    while size >= 48:
+    while size >= MIN_FONT:
         font = ImageFont.truetype(font_file(), size)
         lines = _wrap(draw, txt, font)
         widest = 0
@@ -234,7 +238,7 @@ def calm_center(img, block_h):
 
 def text_overlay(img, txt, hook=False):
     draw = ImageDraw.Draw(img)
-    font, size, lines = fit_text(draw, txt, 104 if hook else 84)
+    font, size, lines = fit_text(draw, txt, HOOK_FONT if hook else BODY_FONT)
     line_h = int(size * 1.34)
     block_h = line_h * len(lines)
     cy = calm_center(img, block_h)
