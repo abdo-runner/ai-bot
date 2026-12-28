@@ -273,3 +273,10 @@ def dashboard():
 
 def register(app) -> None:
     app.register_blueprint(site)
+
+    app.add_url_rule("/welcome", "site_welcome", landing)
+
+    @app.before_request
+    def _site_home():
+        if request.method == "GET" and request.path == "/" and request.args.get("chat") != "1":
+            return landing()
