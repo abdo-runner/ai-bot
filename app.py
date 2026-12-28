@@ -990,6 +990,168 @@ def _render_worker(job_id: str, text: str) -> None:
     job["status"] = "done"
 
 
+
+
+# ===== بايبلاين الفيديو (job كامل: سكربت → صوت → فيديو → إرسال للمالك) =====
+
+VIDEO_JOBS: dict = {}
+GEMINI_MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+GOOGLE_KEY = os.environ.get("GOOGLE_API_KEY", "").strip()
+
+
+def _log_job(kind: str, title: str, status: str, detail: str = "", link: str = "") -> None:
+    """يسجّل الـjob في جدول jobs في Turso عن طريق موديل البوت."""
+    ai = _holder.get("ai")
+    loop = _holder.get("loop")
+    if not ai or not loop:
+        return
+    try:
+        admin = int(os.environ.get("ADMIN_ID", "0") or 0)
+    except Exception:  # noqa: BLE001
+        admin = 0
+    try:
+        fut = asyncio.run_coroutine_threadsafe(
+            ai.Job.log(kind=kind, title=title, status=status,
+                       detail=detail[:900], link=link or None, user_id=admin),
+            loop)
+        fut.result(timeout=20)
+    except Exception as exc:  # noqa: BLE001
+        log(f"job log failed: {type(exc).__name__}: {exc}")
+
+
+def _gemini_script(topic: str) -> str:
+    """سكربت قصير بالمصري من Gemini — ولو فشل، بنكمل بموضوع المستخدم نفسه."""
+    if not GOOGLE_KEY:
+        return topic
+    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+           f"{GEMINI_MODEL_NAME}:generateContent?key={GOOGLE_KEY}")
+    prompt = ("اكتب سكربت فيديو قصير جدًا (٢٠ ثانية كلام، ٣٥ كلمة كتير) بالمصري الطبيعي "
+              "عن الموضوع ده، من غير مقدمات ولا عناوين ولا إيموجي. الكلام بس.\n"
+              "الموضوع: " + topic)
+    body = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode()
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read().decode() or "{}")
+        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        return text or topic
+    except Exception as exc:  # noqa: BLE001
+        log(f"gemini script failed: {type(exc).__name__}: {exc}")
+        return topic
+
+
+def _video_worker(job_id: str, topic: str) -> None:
+    import subprocess
+    import time as _time
+    job = VIDEO_JOBS[job_id]
+    started = job["started"]
+    _log_job("video", topic, "running")
+    try:
+        script = _gemini_script(topic)
+        job["script"] = script
+        text = script
+        from PIL import Image, ImageDraw, ImageFont
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+        from gtts import gTTS
+        import imageio_ffmpeg
+    except Exception as exc:  # noqa: BLE001
+        job.update(status="error", error=f"imports: {type(exc).__name__}: {exc}")
+        _log_job("video", topic, "failed", str(exc))
+        return
+
+    shaped = get_display(arabic_reshaper.reshape(text[:400]))
+    font_path = os.path.join(str(WORKSPACE), "NotoNaskhArabic.ttf")
+    if not os.path.exists(font_path):
+        try:
+            urllib.request.urlretrieve(
+                "https://github.com/google/fonts/raw/main/ofl/notonaskharabic/NotoNaskhArabic%5Bwght%5D.ttf",
+                font_path)
+        except Exception as exc:  # noqa: BLE001
+            log(f"font download failed: {exc}")
+
+    png = os.path.join(str(WORKSPACE), f"vid-{job_id}.png")
+    mp3 = os.path.join(str(WORKSPACE), f"vid-{job_id}.mp3")
+    mp4 = os.path.join(str(WORKSPACE), f"vid-{job_id}.mp4")
+    try:
+        img = Image.new("RGB", (1080, 1920), (10, 14, 26))
+        draw = ImageDraw.Draw(img)
+        for y in range(0, 1920, 4):
+            shade = int(10 + (y / 1920) * 30)
+            draw.line([(0, y), (1080, y)], fill=(shade, shade + 6, shade + 26))
+        try:
+            font = ImageFont.truetype(font_path, 62)
+        except Exception:  # noqa: BLE001
+            font = ImageFont.load_default()
+        draw.multiline_text((80, 700), shaped, font=font, fill=(240, 246, 255), spacing=20)
+        img.save(png)
+        gTTS(text=text, lang="ar").save(mp3)
+        job["steps"] = "image+tts ok"
+    except Exception as exc:  # noqa: BLE001
+        job.update(status="error", error=f"image/tts: {type(exc).__name__}: {exc}")
+        _log_job("video", topic, "failed", str(exc))
+        return
+
+    try:
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        cmd = [ff, "-y", "-loop", "1", "-i", png, "-i", mp3, "-t", "20",
+               "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+               "-r", "25", "-vf", "scale=1080:1920", "-c:a", "aac", "-shortest", mp4]
+        run = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        if run.returncode != 0:
+            job.update(status="error", error="ffmpeg: " + (run.stderr or "")[-300:])
+            _log_job("video", topic, "failed", "ffmpeg error")
+            return
+        job["mb"] = round(os.path.getsize(mp4) / 1048576, 2)
+    except Exception as exc:  # noqa: BLE001
+        job.update(status="error", error=f"ffmpeg: {type(exc).__name__}: {exc}")
+        _log_job("video", topic, "failed", str(exc))
+        return
+
+    sent = False
+    bot = _holder.get("bot")
+    admin = os.environ.get("ADMIN_ID", "").strip()
+    if bot and admin:
+        try:
+            with open(mp4, "rb") as fh:
+                bot.send_video(int(admin), fh, caption=f"فيديو جاهز: {topic[:120]}",
+                               supports_streaming=True)
+            sent = True
+        except Exception as exc:  # noqa: BLE001
+            log(f"send video failed: {type(exc).__name__}: {exc}")
+            job["send_error"] = str(exc)[:200]
+
+    job["render_seconds"] = round(_time.time() - started, 1)
+    job["status"] = "done"
+    job["sent"] = sent
+    _log_job("video", topic, "done" if sent else "ready",
+             f"{job.get('mb')}MB في {job['render_seconds']}ث — "
+             + ("اتبعت لعبدو على تليجرام" if sent else "جاهز بس مبعتناش"))
+
+
+@app.get("/api/video/job")
+def api_video_job():
+    """يبدأ job فيديو حقيقي في الخلفية ويرجّع الآيدي."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    topic = (request.args.get("topic") or "فكرة سريعة من زكاي").strip()[:300]
+    job_id = secrets.token_hex(6)
+    VIDEO_JOBS[job_id] = {"status": "running", "topic": topic, "started": time.time()}
+    threading.Thread(target=_video_worker, args=(job_id, topic), daemon=True).start()
+    return jsonify(ok=True, job=job_id, topic=topic)
+
+
+@app.get("/api/video/status")
+def api_video_status():
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    job_id = request.args.get("id", "")
+    job = VIDEO_JOBS.get(job_id)
+    if not job:
+        return jsonify(ok=False, error="مفيش job بالآيدي ده", jobs=list(VIDEO_JOBS.keys())), 404
+    return jsonify(ok=True, job=job)
+
+
 @app.get("/api/render-test")
 def api_render_test():
     """يبدأ اختبار حقيقي في الخلفية (عشان الطلب ميتعلقش)."""
