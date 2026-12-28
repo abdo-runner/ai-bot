@@ -193,6 +193,63 @@ async def _proactive(bot, ai) -> None:
         await asyncio.sleep(300)
 
 
+CRITICAL_ENV = ("BOT_TOKEN", "ADMIN_ID", "WEBHOOK_SECRET", "PUBLIC_URL",
+                "TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN")
+
+
+def env_report() -> dict:
+    return {name: bool(os.environ.get(name, "").strip()) for name in CRITICAL_ENV}
+
+
+def _alert_admin(bot, text: str) -> None:
+    """تنبيه للمالك في تليجرام — بأقصى محاولة واحدة، ومن غير ما يوقف أي حاجة."""
+    admin = os.environ.get("ADMIN_ID", "").strip()
+    if not bot or not admin:
+        return
+    try:
+        bot.send_message(int(admin), text)
+    except Exception as exc:  # noqa: BLE001
+        log("مقدرتش أبعت تنبيه للمالك: " + str(exc))
+
+
+async def _selfcheck_loop(bot) -> None:
+    """فحص ذاتي كل ١٠ دقايق: المتغيرات الحرجة + صحة الويبهوك، وإصلاح تلقائي."""
+    first = True
+    while True:
+        try:
+            missing = [name for name, present in env_report().items() if not present]
+            info = await bot.get_webhook_info()
+            STATE["selfcheck"] = {
+                "at": int(time.time()),
+                "missing_env": missing,
+                "webhook_url": getattr(info, "url", ""),
+                "pending": getattr(info, "pending_update_count", None),
+                "last_error": getattr(info, "last_error_message", None),
+                "last_error_at": getattr(info, "last_error_date", None),
+            }
+            problems = []
+            if missing:
+                problems.append("متغيرات ناقصة: " + ", ".join(missing))
+            expected = f"{PUBLIC_URL}/telegram/{SECRET}" if (PUBLIC_URL and SECRET) else ""
+            if expected and getattr(info, "url", "") != expected:
+                problems.append("عنوان الويبهوك مش مطابق")
+                await bot.set_webhook(url=expected, allowed_updates=[
+                    "message", "edited_message", "callback_query",
+                    "inline_query", "chosen_inline_result"])
+                log("الفحص الذاتي: أعدت تسجيل الويبهوك")
+            err_at = getattr(info, "last_error_date", None) or 0
+            if err_at and time.time() - err_at < 1200:
+                problems.append("آخر خطأ ويبهوك: " + str(getattr(info, "last_error_message", ""))[:200])
+            if problems and (first or STATE.get("selfcheck_last_alert") != problems[0]):
+                STATE["selfcheck_last_alert"] = problems[0]
+                _alert_admin(bot, "فحص ذاتي: " + " | ".join(problems))
+                log("الفحص الذاتي: " + " | ".join(problems))
+            first = False
+        except Exception as exc:  # noqa: BLE001
+            log("الفحص الذاتي وقع: " + str(exc))
+        await asyncio.sleep(600)
+
+
 def _boot() -> None:
     """يتشغّل في thread جوه عملية الخدمة: يعمل loop جديد + بوت + يحمّل الملف الأصلي."""
     loop = asyncio.new_event_loop()
@@ -220,12 +277,24 @@ def _boot() -> None:
         ai.register(bot)
 
         if PUBLIC_URL and SECRET:
-            loop.run_until_complete(bot.set_webhook(
-                url=f"{PUBLIC_URL}/telegram/{SECRET}",
-                allowed_updates=["message", "edited_message", "callback_query",
-                                 "inline_query", "chosen_inline_result"],
-            ))
-            log("webhook مسجّل على " + PUBLIC_URL)
+            ok_hook = False
+            for attempt in range(5):
+                try:
+                    loop.run_until_complete(bot.set_webhook(
+                        url=f"{PUBLIC_URL}/telegram/{SECRET}",
+                        allowed_updates=["message", "edited_message", "callback_query",
+                                         "inline_query", "chosen_inline_result"],
+                    ))
+                    ok_hook = True
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    wait = 2 * (attempt + 1)
+                    log(f"set_webhook فشل (محاولة {attempt + 1}): {exc} — إعادة بعد {wait}ث")
+                    time.sleep(wait)
+            if ok_hook:
+                log("webhook مسجّل على " + PUBLIC_URL)
+            else:
+                log("تحذير: set_webhook مافيش نجح — الويبهوك القديم لسه شغال")
         else:
             log("PUBLIC_URL أو WEBHOOK_SECRET ناقص — الويبهوك مش هيتسجّل")
 
@@ -246,6 +315,7 @@ def _boot() -> None:
 
         loop.create_task(_heartbeat())
         loop.create_task(_proactive(bot, ai))
+        loop.create_task(_selfcheck_loop(bot))
         log("loop.run_forever() starting")
     except Exception as exc:  # noqa: BLE001
         _holder["error"] = f"{type(exc).__name__}: {exc}"
@@ -785,6 +855,15 @@ async def _dump_tasks():
             stack.append(f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno} {frame.f_code.co_name}")
         out.append({"task": str(task)[:120], "done": task.done(), "stack": stack[-6:]})
     return out
+
+
+@app.get("/api/selfcheck")
+def api_selfcheck():
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    return jsonify(ok=True, ready=STATE["ready"], pid=STATE["pid"],
+                   env=env_report(), webhook=STATE.get("selfcheck"),
+                   last_error=STATE.get("last_error"))
 
 
 @app.get("/debug-tasks")
