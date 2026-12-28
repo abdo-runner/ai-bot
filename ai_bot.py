@@ -61,6 +61,7 @@ os.environ["6086711056"] = _adm if _adm.isdigit() else ""
 os.environ.setdefault("DATABASE_PATH", os.path.join(HERE, "bot.db"))
 os.environ.setdefault("DEFAULT_LANGUAGE", "ar")
 import aiohttp
+import urllib.request
 import asyncio
 import base64
 import io
@@ -2634,6 +2635,154 @@ def video_publish_handler(bot: AsyncTeleBot) -> None:
         await bot.send_message(message.chat.id, "\n".join(lines))
 
 
+
+
+# ===== الصوت: تحويل الفويس لنص + رد بصوت مصري طبيعي (edge-tts) =====
+
+VOICE_KEY = "voice"
+DEFAULT_VOICE = "ar-EG-ShakirNeural"
+VOICE_CHOICES = {
+    "شكير": "ar-EG-ShakirNeural",
+    "راجل": "ar-EG-ShakirNeural",
+    "سلمى": "ar-EG-SalmaNeural",
+    "ست": "ar-EG-SalmaNeural",
+}
+
+
+def _chunk_text(text: str, size: int = 160) -> list[str]:
+    parts, buf = [], ""
+    for piece in re.split(r"(?<=[.!؟،\n])\s+", text):
+        if not piece:
+            continue
+        if len(buf) + len(piece) + 1 <= size:
+            buf = f"{buf} {piece}".strip()
+        else:
+            if buf:
+                parts.append(buf)
+            buf = piece[:size]
+    if buf:
+        parts.append(buf)
+    return parts or [text[:size]]
+
+
+async def edge_say(text: str, voice: str) -> bytes:
+    """mp3 من edge-tts — بنقسّم النص لجمل عشان الخدمة بترفض النص الطويل."""
+    import edge_tts  # noqa: PLC0415
+
+    out = b""
+    for chunk in _chunk_text(text):
+        for attempt in range(3):
+            try:
+                buf = io.BytesIO()
+                await edge_tts.Communicate(chunk, voice).stream_to_fp(buf)
+                data = buf.getvalue()
+                if len(data) > 1000:
+                    out += data
+                    break
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"edge-tts chunk failed ({attempt + 1}): {exc}")
+                await asyncio.sleep(1)
+    return out
+
+
+async def transcribe_voice(data: bytes, mime: str = "audio/ogg") -> str:
+    """تحويل الفويس لنص بموديل Gemini (نفس مفتاح Google)."""
+    key = os.environ.get("GOOGLE_API_KEY", "").strip()
+    if not key:
+        return ""
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
+    payload = {
+        "contents": [{"parts": [
+            {"text": "حوّل الصوت ده لنص مكتوب بنفس لغته بالظبط، من غير أي تعليق أو إضافة. "
+                     "لو الصوت مش مفهوم ارجع بسطر فاضي."},
+            {"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode()}},
+        ]}],
+    }
+
+    def run() -> str:
+        req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            body = json.loads(resp.read().decode() or "{}")
+        parts = body["candidates"][0]["content"]["parts"]
+        return " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
+
+    try:
+        return await asyncio.to_thread(run)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"transcribe failed: {type(exc).__name__}: {exc}")
+        return ""
+
+
+
+def voice_chat_handler(bot: AsyncTeleBot) -> None:
+    @bot.message_handler(content_types=["voice", "audio"],
+                         func=lambda m: m.chat.type == "private")
+    async def _(message: Message) -> None:
+        user = await get_user(message.from_user)
+        media = message.voice or message.audio
+        mime = getattr(media, "mime_type", None) or "audio/ogg"
+        try:
+            info = await bot.get_file(media.file_id)
+            data = await bot.download_file(info.file_path)
+        except Exception:  # noqa: BLE001
+            logger.exception("voice download failed")
+            await bot.send_message(message.chat.id, "مقدرتش أنزّل الرسالة، ابعت تاني.")
+            return
+        await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+        text = await transcribe_voice(data, mime)
+        if not text:
+            await bot.send_message(message.chat.id, "مقدرتش أسمع الرسالة بوضوح، ابعت تاني.")
+            return
+        enabled = await ProviderSetting.enabled_for(user.id)
+        if not enabled:
+            await bot.send_message(message.chat.id, "مفيش موديل شغال دلوقتي.")
+            return
+        session = await prepare_session(bot, user, message, text, translate(user))
+        await ChatMessage.create(user_id=user.id, chat_id=message.chat.id,
+                                 session_id=session.id, role="user", content=text)
+        try:
+            result = await manager.chat(await history_for(user, session), enabled=list(enabled))
+            answer = result.text
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("voice reply failed")
+            await bot.send_message(message.chat.id, f"حصلت مشكلة: {type(exc).__name__}")
+            return
+        await ChatMessage.create(user_id=user.id, chat_id=message.chat.id,
+                                 session_id=session.id, role="assistant", content=answer)
+        voice = await ChatSetting.fetch(user.id, VOICE_KEY, DEFAULT_VOICE) or DEFAULT_VOICE
+        audio = await edge_say(answer, voice)
+        if audio:
+            await bot.send_voice(message.chat.id, InputFile(io.BytesIO(audio), "zakai.mp3"))
+        else:
+            await bot.send_message(message.chat.id, answer)
+
+    @bot.message_handler(commands=["voice"])
+    async def _(message: Message) -> None:
+        user = await get_user(message.from_user)
+        arg = extract_arguments(message.text).strip()
+        if not arg:
+            current = await ChatSetting.fetch(user.id, VOICE_KEY, DEFAULT_VOICE)
+            await bot.send_message(message.chat.id,
+                                   f"صوتك الحالي: {current}\nتغيّره بـ /voice شكير أو /voice سلمى")
+            return
+        chosen = None
+        for name, v in VOICE_CHOICES.items():
+            if name in arg:
+                chosen = v
+                break
+        if not chosen:
+            await bot.send_message(message.chat.id, "اختار: شكير (راجل) أو سلمى (ست).")
+            return
+        await ChatSetting.put(user.id, VOICE_KEY, chosen)
+        await bot.send_message(message.chat.id, f"تمام، صوتك بقى {chosen}.")
+        sample = await edge_say("أهلاً بيك، ده صوتي الجديد. قول لي محتاج إيه.", chosen)
+        if sample:
+            await bot.send_voice(message.chat.id, InputFile(io.BytesIO(sample), "voice.mp3"))
+
+
 def register(bot: AsyncTeleBot) -> None:
     video_publish_handler(bot)
     admin_command(bot)
@@ -2652,6 +2801,7 @@ def register(bot: AsyncTeleBot) -> None:
     dan_mode_command(bot)
     chat_command(bot)
     roles_inline(bot)
+    voice_chat_handler(bot)
     web_search_inline(bot)
     @bot.stopped_message_generation_handler()
     async def _(stopped) -> None:
