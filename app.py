@@ -1561,29 +1561,153 @@ def _scene_audio(scenes, work):
 RENDER_QUEUE_KEY = "renderqueue"
 RENDER_QUEUE_FILE = WORKSPACE / "render_queue.json"
 _RENDER_LOCK = threading.Lock()
+_RENDER_TABLE = {"ok": False}
+
+
+def _render_db():
+    """اتصال مباشر بـTurso — الطابور لازم يعيش بعد أي ريستارت أو ديبلوي."""
+    url = os.environ.get("TURSO_DATABASE_URL", "").strip()
+    if not url:
+        return None
+    try:
+        import libsql_experimental as libsql
+        conn = libsql.connect(url, auth_token=os.environ.get("TURSO_AUTH_TOKEN", "").strip())
+    except Exception as exc:  # noqa: BLE001
+        log(f"render queue db connect failed: {type(exc).__name__}: {exc}")
+        return None
+    if not _RENDER_TABLE["ok"]:
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS render_queue ("
+                         "id TEXT PRIMARY KEY, payload TEXT, status TEXT, "
+                         "claimed_at INTEGER, created INTEGER)")
+            conn.commit()
+            _RENDER_TABLE["ok"] = True
+        except Exception as exc:  # noqa: BLE001
+            log(f"render queue table failed: {type(exc).__name__}: {exc}")
+            return None
+    return conn
 
 
 def _render_queue() -> list:
-    with _RENDER_LOCK:
+    """للاستخدام الداخلي/التشخيص بس — القراءة بتاعة الـrunner بتمر على _render_claim."""
+    conn = _render_db()
+    if conn is not None:
         try:
-            if RENDER_QUEUE_FILE.exists():
-                items = json.loads(RENDER_QUEUE_FILE.read_text(encoding="utf-8"))
-                if isinstance(items, list):
-                    return items
+            rows = conn.execute("SELECT payload FROM render_queue ORDER BY created").fetchall()
+            return [json.loads(r[0]) for r in rows]
         except Exception as exc:  # noqa: BLE001
             log(f"render queue read failed: {type(exc).__name__}: {exc}")
+    try:
+        if RENDER_QUEUE_FILE.exists():
+            items = json.loads(RENDER_QUEUE_FILE.read_text(encoding="utf-8"))
+            if isinstance(items, list):
+                return items
+    except Exception as exc:  # noqa: BLE001
+        log(f"render queue file read failed: {type(exc).__name__}: {exc}")
     return []
 
 
-def _render_queue_save(items: list) -> None:
+def _render_enqueue(item: dict) -> None:
+    item = dict(item)
+    item.setdefault("status", "pending")
+    item.setdefault("created", int(time.time()))
+    conn = _render_db()
+    if conn is not None:
+        try:
+            with _RENDER_LOCK:
+                conn.execute("INSERT OR REPLACE INTO render_queue (id, payload, status, claimed_at, created)"
+                             " VALUES (?, ?, ?, ?, ?)",
+                             (item["id"], json.dumps(item, ensure_ascii=False), item["status"],
+                              0, int(item["created"])))
+                conn.commit()
+            return
+        except Exception as exc:  # noqa: BLE001
+            log(f"render queue insert failed: {type(exc).__name__}: {exc}")
     with _RENDER_LOCK:
         try:
+            items = []
+            if RENDER_QUEUE_FILE.exists():
+                items = json.loads(RENDER_QUEUE_FILE.read_text(encoding="utf-8")) or []
+            items = [it for it in items if it.get("id") != item["id"]] + [item]
             tmp = RENDER_QUEUE_FILE.with_suffix(".tmp")
             tmp.write_text(json.dumps(items[-50:], ensure_ascii=False), encoding="utf-8")
             tmp.replace(RENDER_QUEUE_FILE)
         except Exception as exc:  # noqa: BLE001
-            log(f"render queue save failed: {type(exc).__name__}: {exc}")
-    _kv_json_put(RENDER_QUEUE_KEY, {"jobs": items[-50:]})
+            log(f"render queue file save failed: {type(exc).__name__}: {exc}")
+
+
+def _render_claim() -> dict | None:
+    """بيدي أقدم جوب مستني ويعلّمه claimed (وبيرجع اللي اتساب أكتر من ٢٠ دقيقة)."""
+    now = int(time.time())
+    conn = _render_db()
+    if conn is not None:
+        try:
+            with _RENDER_LOCK:
+                rows = conn.execute(
+                    "SELECT id, payload FROM render_queue WHERE status = 'pending'"
+                    " OR (status = 'claimed' AND claimed_at < ?) ORDER BY created LIMIT 1",
+                    (now - 1200,)).fetchall()
+                if not rows:
+                    return None
+                rid, payload = rows[0]
+                conn.execute("UPDATE render_queue SET status = 'claimed', claimed_at = ? WHERE id = ?",
+                             (now, rid))
+                conn.commit()
+            item = json.loads(payload)
+            item.update(status="claimed", claimed_at=now)
+            return item
+        except Exception as exc:  # noqa: BLE001
+            log(f"render queue claim failed: {type(exc).__name__}: {exc}")
+    with _RENDER_LOCK:
+        try:
+            if not RENDER_QUEUE_FILE.exists():
+                return None
+            items = json.loads(RENDER_QUEUE_FILE.read_text(encoding="utf-8")) or []
+            pick = None
+            for it in items:
+                state = it.get("status")
+                if state == "pending" or (state == "claimed" and now - int(it.get("claimed_at") or 0) > 1200):
+                    pick = it
+                    break
+            if not pick:
+                return None
+            pick["status"] = "claimed"
+            pick["claimed_at"] = now
+            RENDER_QUEUE_FILE.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+            return pick
+        except Exception as exc:  # noqa: BLE001
+            log(f"render queue file claim failed: {type(exc).__name__}: {exc}")
+    return None
+
+
+def _render_finish(job_id: str, status: str) -> dict:
+    """بيعلّم الجوب خلص ويرجّع بياناته (chat_id والكابشن) حتى لو الـinstance اتريستارت."""
+    conn = _render_db()
+    item: dict = {}
+    if conn is not None:
+        try:
+            with _RENDER_LOCK:
+                rows = conn.execute("SELECT payload FROM render_queue WHERE id = ?", (job_id,)).fetchall()
+                if rows:
+                    item = json.loads(rows[0][0])
+                conn.execute("UPDATE render_queue SET status = ? WHERE id = ?", (status, job_id))
+                conn.commit()
+            return item
+        except Exception as exc:  # noqa: BLE001
+            log(f"render queue finish failed: {type(exc).__name__}: {exc}")
+    with _RENDER_LOCK:
+        try:
+            if RENDER_QUEUE_FILE.exists():
+                items = json.loads(RENDER_QUEUE_FILE.read_text(encoding="utf-8")) or []
+                for it in items:
+                    if it.get("id") == job_id:
+                        it["status"] = status
+                        it["finished"] = int(time.time())
+                        item = it
+                RENDER_QUEUE_FILE.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            log(f"render queue file finish failed: {type(exc).__name__}: {exc}")
+    return item
 
 
 def _remote_enqueue(job_id: str, topic: str, chat_id: int | None, kind: str | None) -> None:
@@ -1597,13 +1721,11 @@ def _remote_enqueue(job_id: str, topic: str, chat_id: int | None, kind: str | No
     job["script"] = script
     job["meta"] = meta
     job["caption"] = caption
-    items = [it for it in _render_queue() if it.get("id") != job_id]
-    items.append({"id": job_id, "topic": topic, "script": script, "chat_id": chat_id,
-                  "kind": kind or "", "caption": caption,
-                  "voice": spec.get("voice", "ar-EG-ShakirNeural"),
-                  "rate": spec.get("rate", "-12%"),
-                  "status": "pending", "created": int(time.time())})
-    _render_queue_save(items)
+    _render_enqueue({"id": job_id, "topic": topic, "script": script, "chat_id": chat_id,
+                     "kind": kind or "", "caption": caption,
+                     "voice": spec.get("voice", "ar-EG-ShakirNeural"),
+                     "rate": spec.get("rate", "-12%"),
+                     "status": "pending", "created": int(time.time())})
     job["steps"] = "remote"
     _log_job("video", topic, "running", "مستني رندر على GitHub Actions")
 
@@ -2126,19 +2248,9 @@ def api_render_pending():
     """بيدي الـrunner أقدم جوب مستني (محمي بمفتاح الإعداد)."""
     if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
         abort(403)
-    items = _render_queue()
-    now = int(time.time())
-    pick = None
-    for it in items:
-        state = it.get("status")
-        if state == "pending" or (state == "claimed" and now - int(it.get("claimed_at") or 0) > 1200):
-            pick = it
-            break
+    pick = _render_claim()
     if not pick:
         return jsonify(ok=True, job=None)
-    pick["status"] = "claimed"
-    pick["claimed_at"] = now
-    _render_queue_save(items)
     job = VIDEO_JOBS.get(pick["id"]) or {}
     job.update(status="running", steps="remote-render")
     return jsonify(ok=True, job=pick)
@@ -2157,13 +2269,8 @@ def api_render_result():
         report = json.loads(request.form.get("report") or "{}")
     except Exception:  # noqa: BLE001
         report = {}
-    job = VIDEO_JOBS.setdefault(job_id, {"topic": "", "started": time.time()})
-    items = _render_queue()
-    for it in items:
-        if it.get("id") == job_id:
-            it["status"] = "done" if status == "done" else "failed"
-            it["finished"] = int(time.time())
-    _render_queue_save(items)
+    record = _render_finish(job_id, "done" if status == "done" else "failed")
+    job = VIDEO_JOBS.setdefault(job_id, {"topic": record.get("topic", ""), "started": time.time()})
     if status != "done":
         job.update(status="error", error=error or "الرندر فشل")
         _log_job("video", job.get("topic", ""), "failed", error[:200])
@@ -2179,7 +2286,8 @@ def api_render_result():
     job.update(file=mp4, mb=round(os.path.getsize(mp4) / 1048576, 2), gate=report,
                render_seconds=report.get("seconds"), status="done", steps="done")
     sent = False
-    target = job.get("chat_id") or None
+    target = job.get("chat_id") or record.get("chat_id") or None
+    caption = caption or record.get("caption") or job.get("caption") or ""
     bot = _holder.get("bot")
     if target and bot:
         try:
