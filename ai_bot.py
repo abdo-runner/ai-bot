@@ -2762,7 +2762,7 @@ async def edge_say(text: str, voice: str) -> bytes:
         for attempt in range(3):
             path = os.path.join(tempfile.gettempdir(), f"tts-{secrets.token_hex(4)}.mp3")
             try:
-                await edge_tts.Communicate(chunk, voice).save(path)
+                await edge_tts.Communicate(chunk, voice, rate="-12%", pitch="-2Hz").save(path)
                 with open(path, "rb") as fh:
                     data = fh.read()
                 if len(data) > 1000:
