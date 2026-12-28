@@ -1267,7 +1267,7 @@ class Streamer:
         limit: int = 30000,
         reply_markup=None,
         cursor: str = "⋯",
-        placeholder: str = "Hmmmm",
+        placeholder: str | None = None,
         can_stop: bool = True,
         is_rtl: bool = False,
     ) -> None:
@@ -1291,13 +1291,7 @@ class Streamer:
         self.stop_id = draft_id
         self.stop = drafts_register(draft_id) if draft_id else None
     async def run(self, chunks: AsyncIterator[str]) -> str:
-        if self.draft_id:
-            try:
-                await self._draft("")
-            except Exception:
-                self.draft_id = None
-                self.rich_draft = False
-        if self.message_id is None and self.draft_id is None:
+        if self.message_id is None and self.draft_id is None and self.placeholder:
             message = await self.bot.send_message(self.chat_id, self.placeholder)
             self.message_id = message.message_id
         try:
@@ -1322,7 +1316,7 @@ class Streamer:
                 with suppress(Exception):
                     await chunks.aclose()
     async def _draft(self, text: str) -> None:
-        if not self.draft_id:
+        if not self.draft_id or not text:
             return
         if self.rich_draft and text:
             try:
@@ -1344,6 +1338,8 @@ class Streamer:
             keep_on_stop=False,
         )
     async def _preview(self) -> None:
+        if self.message_id is None and not self.draft_id:
+            return
         text = self.buffer
         limit = self.limit if self.draft_id else PREVIEW_LIMIT
         if len(text) > limit:
@@ -1363,7 +1359,7 @@ class Streamer:
         if self.message_id is not None:
             await safe_delete(self.bot, self.chat_id, self.message_id)
             self.message_id = None
-        text = self.buffer.strip() or self.placeholder
+        text = self.buffer.strip() or self.placeholder or "…"
         attachment = file_reply(text)
         if attachment is not None:
             await self._send_file(*attachment)
@@ -1804,11 +1800,8 @@ async def stream_answer(
         draft_id=drafts_new_id() if private else None,
         is_rtl=user.language == "fa",
         reply_markup=markup,
-        placeholder=t("common.thinking"),
+        placeholder=None,
     )
-    if not private:
-        placeholder = await bot.send_message(chat_id, t("common.thinking"))
-        streamer.message_id = placeholder.message_id
     try:
         async with typing_indicator(bot, chat_id):
             return await streamer.run(manager.stream(messages, enabled=enabled))
