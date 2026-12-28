@@ -2292,3 +2292,10 @@ loadProviders();
 </script>
 </body>
 </html>""", 200, {"Content-Type":"text/html; charset=utf-8"}
+
+try:
+    import site_pages
+    site_pages.register(app)
+    log("site pages registered")
+except Exception as exc:  # noqa: BLE001
+    log(f"site pages register failed: {type(exc).__name__}: {exc}")
