@@ -1027,20 +1027,30 @@ def _api_post(url: str, payload: dict, timeout: int = 90) -> dict:
         return json.loads(resp.read().decode() or "{}")
 
 
+SCRIPT_MODELS = (GEMINI_MODEL_NAME, "gemini-3.1-flash-lite", "gemini-2.5-flash-lite",
+                 "gemini-flash-lite-latest", "gemini-3-flash-preview", "gemini-2.5-flash")
+
+
 def _gemini_script(topic: str) -> str:
     if not GOOGLE_KEY:
         return topic
-    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
-           f"{GEMINI_MODEL_NAME}:generateContent?key={GOOGLE_KEY}")
     prompt = ("اكتب سكربت فيديو قصير جدًا (٢٠ ثانية كلام، ٣٥ كلمة كتير) بالمصري الطبيعي "
               "عن الموضوع ده، من غير مقدمات ولا عناوين ولا إيموجي. الكلام بس.\nالموضوع: " + topic)
-    try:
-        data = _api_post(url, {"contents": [{"parts": [{"text": prompt}]}]}, timeout=60)
-        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-        return text or topic
-    except Exception as exc:  # noqa: BLE001
-        log(f"gemini script failed: {type(exc).__name__}: {exc}")
-        return topic
+    for model in SCRIPT_MODELS:
+        if not model:
+            continue
+        url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+               f"{model}:generateContent?key={GOOGLE_KEY}")
+        try:
+            data = _api_post(url, {"contents": [{"parts": [{"text": prompt}]}]}, timeout=60)
+            parts = data["candidates"][0]["content"]["parts"]
+            text = " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
+            if text and len(text) > 15:
+                log(f"script model ok: {model}")
+                return text
+        except Exception as exc:  # noqa: BLE001
+            log(f"script model {model} failed: {type(exc).__name__}: {str(exc)[:120]}")
+    return topic
 
 
 def _gen_image(prompt: str, path: str) -> str:
