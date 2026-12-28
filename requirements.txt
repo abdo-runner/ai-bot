@@ -9,3 +9,4 @@ libsql-experimental>=0.0.55
 pyTelegramBotAPI>=4.20
 aiohttp>=3.9
 python-dotenv>=1.0
+edge-tts>=7.0
