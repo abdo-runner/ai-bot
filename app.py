@@ -1558,16 +1558,48 @@ def _scene_audio(scenes, work):
     return out
 
 
+RENDER_QUEUE_KEY = "renderqueue"
+
+
+def _render_queue() -> list:
+    data = _kv_json_get(RENDER_QUEUE_KEY)
+    items = data.get("jobs")
+    return items if isinstance(items, list) else []
+
+
+def _render_queue_save(items: list) -> None:
+    _kv_json_put(RENDER_QUEUE_KEY, {"jobs": items[-50:]})
+
+
+def _remote_enqueue(job_id: str, topic: str, chat_id: int | None, kind: str | None) -> None:
+    """مفيش رندر على السيرفر ده: بنجهّز السكربت والكابشن ونسيبه في الطابور لـGitHub Actions."""
+    job = VIDEO_JOBS[job_id]
+    job.update(status="remote", steps="script")
+    spec = _content_spec(kind)
+    script = _gemini_script(topic, spec.get("hint", ""))
+    meta = _gemini_meta(topic, script, spec.get("hint", ""))
+    caption = (f"{meta.get('caption', '')}\n\n{meta.get('hashtags', '')}").strip()[:1000]
+    job["script"] = script
+    job["meta"] = meta
+    job["caption"] = caption
+    items = [it for it in _render_queue() if it.get("id") != job_id]
+    items.append({"id": job_id, "topic": topic, "script": script, "chat_id": chat_id,
+                  "kind": kind or "", "caption": caption,
+                  "voice": spec.get("voice", "ar-EG-ShakirNeural"),
+                  "rate": spec.get("rate", "-12%"),
+                  "status": "pending", "created": int(time.time())})
+    _render_queue_save(items)
+    job["steps"] = "remote"
+    _log_job("video", topic, "running", "مستني رندر على GitHub Actions")
+
+
 def _video_worker(job_id: str, topic: str, do_send: bool = False,
                   chat_id: int | None = None, kind: str | None = None,
                   daily: str | None = None) -> None:
     import time as _time
     job = VIDEO_JOBS[job_id]
     if os.environ.get("VIDEO_RENDER_ENABLED", "1") != "1":
-        job.update(status="error",
-                   error="رندر الفيديو مش متاح دلوقتي — بننقله لسيرفر أقوى. "
-                         "جرّب تاني بعد شوية.")
-        _log_job("video", topic, "failed", "render disabled on this instance")
+        _remote_enqueue(job_id, topic, chat_id, kind)
         return
     job.update(status="running", queue_pos=0)
     started = job["started"]
@@ -2072,6 +2104,83 @@ def api_video_status():
     if not job:
         return jsonify(ok=False, error="مفيش job بالآيدي ده", jobs=list(VIDEO_JOBS.keys())), 404
     return jsonify(ok=True, job=job)
+
+
+@app.get("/api/render/pending")
+def api_render_pending():
+    """بيدي الـrunner أقدم جوب مستني (محمي بمفتاح الإعداد)."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    items = _render_queue()
+    now = int(time.time())
+    pick = None
+    for it in items:
+        state = it.get("status")
+        if state == "pending" or (state == "claimed" and now - int(it.get("claimed_at") or 0) > 1200):
+            pick = it
+            break
+    if not pick:
+        return jsonify(ok=True, job=None)
+    pick["status"] = "claimed"
+    pick["claimed_at"] = now
+    _render_queue_save(items)
+    job = VIDEO_JOBS.get(pick["id"]) or {}
+    job.update(status="running", steps="remote-render")
+    return jsonify(ok=True, job=pick)
+
+
+@app.post("/api/render/result")
+def api_render_result():
+    """الـrunner بيرجّع الفيديو هنا، والبوت هو اللي بيبعته في رسالة واحدة بالكابشن."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    job_id = (request.form.get("id") or "").strip()
+    status = (request.form.get("status") or "").strip()
+    error = (request.form.get("error") or "").strip()
+    caption = (request.form.get("caption") or "").strip()
+    try:
+        report = json.loads(request.form.get("report") or "{}")
+    except Exception:  # noqa: BLE001
+        report = {}
+    job = VIDEO_JOBS.setdefault(job_id, {"topic": "", "started": time.time()})
+    items = _render_queue()
+    for it in items:
+        if it.get("id") == job_id:
+            it["status"] = "done" if status == "done" else "failed"
+            it["finished"] = int(time.time())
+    _render_queue_save(items)
+    if status != "done":
+        job.update(status="error", error=error or "الرندر فشل")
+        _log_job("video", job.get("topic", ""), "failed", error[:200])
+        return jsonify(ok=True, sent=False)
+    upload = request.files.get("video")
+    if not upload:
+        job.update(status="error", error="مفيش ملف في النتيجة")
+        return jsonify(ok=False, error="مفيش ملف"), 400
+    work = os.path.join(str(WORKSPACE), f"vid-{job_id}")
+    os.makedirs(work, exist_ok=True)
+    mp4 = os.path.join(work, "final.mp4")
+    upload.save(mp4)
+    job.update(file=mp4, mb=round(os.path.getsize(mp4) / 1048576, 2), gate=report,
+               render_seconds=report.get("seconds"), status="done", steps="done")
+    sent = False
+    target = job.get("chat_id") or None
+    bot = _holder.get("bot")
+    if target and bot:
+        try:
+            with open(mp4, "rb") as fh:
+                _bot_call(bot.send_video, target, fh,
+                          caption=(caption or job.get("caption") or "")[:1000],
+                          supports_streaming=True)
+            sent = True
+            job["sent"] = True
+        except Exception as exc:  # noqa: BLE001
+            job["send_error"] = str(exc)[:200]
+            log(f"send video failed: {type(exc).__name__}: {exc}")
+    _log_job("video", job.get("topic", ""), "done" if sent else "ready",
+             f"{job.get('mb')}MB في {report.get('seconds')}ث، بوابة: نجحت"
+             + (" — اتبعت" if sent else ""))
+    return jsonify(ok=True, sent=sent, mb=job.get("mb"))
 
 
 @app.get("/api/video/file")
