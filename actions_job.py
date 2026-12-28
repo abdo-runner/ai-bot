@@ -101,19 +101,20 @@ def _gemini_say(text, path):
 
 
 def say(text, path, voice, rate):
+    """بيرجّع اسم المحرك اللي نجح (edge / gemini / gtts) أو None."""
     if _edge_say(text, voice, rate, path):
-        return True
+        return "edge"
     if _gemini_say(text, path):
-        return True
+        return "gemini"
     try:
         from gtts import gTTS
         gTTS(text=text, lang="ar").save(path)
         if os.path.exists(path) and os.path.getsize(path) > 1500:
             log("gtts fallback")
-            return True
+            return "gtts"
     except Exception as exc:  # noqa: BLE001
         log("gtts failed:", type(exc).__name__, str(exc)[:120])
-    return False
+    return None
 
 
 def post_result(job_id, status, report=None, error="", mp4=None, caption=""):
@@ -153,13 +154,17 @@ def run_job(job):
         return 1
 
     durations = []
+    engines = set()
     for i, line in enumerate(lines):
         mp3 = os.path.join(WORK, "v%d.mp3" % i)
-        if not say(line, mp3, voice, rate):
+        engine = say(line, mp3, voice, rate)
+        if not engine:
             post_result(job_id, "failed", error="الصوت فشل على السطر %d" % (i + 1))
             return 1
+        engines.add(engine)
         durations.append(cine.media_dur(mp3))
-    log("voice done:", round(time.time() - STARTED, 1), "s")
+    voice_seconds = round(time.time() - STARTED, 1)
+    log("voice done:", voice_seconds, "s via", ",".join(sorted(engines)))
 
     catalog = cine.load_catalog()
     video, scenes = cine.build(script, topic, catalog, WORK, voice_lines=durations,
@@ -183,6 +188,7 @@ def run_job(job):
 
     ok, problems, metrics = cine.verify(mp4, scenes, WORK, log=lambda m: log("gate:", m))
     report = {"ok": ok, "problems": problems, "scenes": metrics,
+              "voice": ",".join(sorted(engines)), "voice_seconds": voice_seconds,
               "seconds": round(time.time() - STARTED, 1),
               "mb": round(os.path.getsize(mp4) / 1048576, 2)}
     log("gate:", json.dumps(report, ensure_ascii=False)[:400])
