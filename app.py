@@ -276,6 +276,11 @@ def _boot() -> None:
 
         loop.run_until_complete(ai.setup(ai.global_config["database"]))
         ai.register(bot)
+        try:
+            ai.VIDEO_HOOK = start_video_job
+            log("video hook attached")
+        except Exception as exc:  # noqa: BLE001
+            log(f"video hook attach failed: {exc}")
 
         if PUBLIC_URL and SECRET:
             ok_hook = False
@@ -1248,7 +1253,8 @@ def _pillow_scene(path: str, title: str, index: int, font_path: str) -> None:
     img.save(path)
 
 
-def _video_worker(job_id: str, topic: str, do_send: bool = False) -> None:
+def _video_worker(job_id: str, topic: str, do_send: bool = False,
+                  chat_id: int | None = None) -> None:
     import subprocess
     import time as _time
     job = VIDEO_JOBS[job_id]
@@ -1329,7 +1335,17 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False) -> None:
     job["file"] = mp4
     bot = _holder.get("bot")
     admin = os.environ.get("ADMIN_ID", "").strip()
-    if do_send and bot and admin:
+    if chat_id and bot:
+        try:
+            with open(mp4, "rb") as fh:
+                bot.send_video(chat_id, fh, caption=f"الفيديو جاهز: {topic[:120]}",
+                               supports_streaming=True)
+            sent = True
+            job["sent_to"] = chat_id
+        except Exception as exc:  # noqa: BLE001
+            log(f"send video to chat failed: {type(exc).__name__}: {exc}")
+            job["send_error"] = str(exc)[:200]
+    if not sent and do_send and bot and admin:
         try:
             with open(mp4, "rb") as fh:
                 bot.send_video(int(admin), fh, caption=f"فيديو جاهز: {topic[:120]}",
@@ -1364,6 +1380,18 @@ def api_models():
     return jsonify(ok=True, count=len(names), models=names,
                    image=[n for n in names if "image" in n],
                    tts=[n for n in names if "tts" in n or "speech" in n])
+
+
+
+
+def start_video_job(topic: str, chat_id: int | None = None) -> str:
+    """يشغّل job فيديو في الخلفية ويرجّع الآيدي (بيتنادى من البوت على تليجرام)."""
+    job_id = secrets.token_hex(6)
+    VIDEO_JOBS[job_id] = {"status": "running", "topic": topic, "started": time.time(),
+                          "chat_id": chat_id}
+    threading.Thread(target=_video_worker, args=(job_id, topic, False, chat_id),
+                     daemon=True).start()
+    return job_id
 
 
 @app.get("/api/video/job")
