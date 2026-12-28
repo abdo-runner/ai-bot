@@ -159,6 +159,8 @@ async def _proactive(bot, ai) -> None:
                     continue
                 key = str(user.id)
                 info = state.get(key) or {}
+                if int(info.get("dead") or 0) >= 2:
+                    continue
                 if time.time() - float(info.get("ts") or 0) < PROACTIVE_EVERY:
                     continue
                 idle_hours = (time.time() - _user_stamp(user)) / 3600 if _user_stamp(user) else 99
@@ -172,6 +174,10 @@ async def _proactive(bot, ai) -> None:
                     changed = True
                 except Exception as exc:  # noqa: BLE001
                     log(f"proactive skipped {user.id}: {type(exc).__name__}")
+                    dead = int(info.get("dead") or 0) + 1
+                    state[key] = {"ts": time.time(), "last_text": info.get("last_text") or "",
+                                  "dead": dead}
+                    changed = True
                 await asyncio.sleep(0.1)
             if changed:
                 value = json.dumps(state, ensure_ascii=False)
