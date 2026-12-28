@@ -1724,14 +1724,14 @@ def session_command(bot: AsyncTeleBot) -> None:
             return
         if action == "title":
             if not rest:
-                await bot.reply_to(message, t("session.usage"))
+                await bot.send_message(message.chat.id, t("session.usage"))
                 return
             session = await ChatSession.current(user.id, chat_id)
             await session.set_title(rest)
             await refresh_pinned(bot, chat_id, session, t)
-            await bot.reply_to(message, t("session.renamed", title=session.title))
+            await bot.send_message(message.chat.id, t("session.renamed", title=session.title))
             return
-        await bot.reply_to(message, t("session.usage"))
+        await bot.send_message(message.chat.id, t("session.usage"))
     @bot.callback_query_handler(func=lambda call: call.data.startswith("session:"))
     async def _(call: CallbackQuery) -> None:
         user = await get_user(call.from_user)
@@ -1840,7 +1840,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
         t = translate(user)
         enabled = await ProviderSetting.enabled_for(user.id)
         if not enabled:
-            await bot.reply_to(message, t("errors.providers_down"))
+            await bot.send_message(message.chat.id, t("errors.providers_down"))
             return
         session = await prepare_session(bot, user, message, prompt, t)
         await ChatMessage.create(
@@ -1875,7 +1875,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
         prompt = extract_arguments(message.text).strip()
         if not prompt:
             user = await get_user(message.from_user)
-            await bot.reply_to(message, translate(user)("chat.usage"))
+            await bot.send_message(message.chat.id, translate(user)("chat.usage"))
             return
         await respond(message, prompt)
     @bot.message_handler(
@@ -1893,7 +1893,7 @@ def dan_mode_command(bot: AsyncTeleBot) -> None:
         session = await ChatSession.current(user.id, message.chat.id)
         await ChatSetting.put(user.id, DAN_KEY, "0" if current == "1" else "1")
         await ChatMessage.delete(session_id=session.id)
-        await bot.reply_to(message, t("chat.dan_off" if current == "1" else "chat.dan_on"))
+        await bot.send_message(message.chat.id, t("chat.dan_off" if current == "1" else "chat.dan_on"))
 def history_menu(sessions: list[ChatSession], t):
     rows = [
         [
@@ -1938,7 +1938,6 @@ async def send_history(
         chat_id,
         document,
         caption=caption_for(session, rows, t),
-        reply_to_message_id=reply_to,
     )
     return True
 async def show_history_menu(
@@ -1989,7 +1988,7 @@ def reset_command(bot: AsyncTeleBot) -> None:
         t = translate(user)
         session = await ChatSession.current(user.id, message.chat.id)
         await ChatMessage.delete(session_id=session.id)
-        await bot.reply_to(message, t("history.cleared"))
+        await bot.send_message(message.chat.id, t("history.cleared"))
 async def provider_menu(user: User, t) -> object:
     rows = []
     for name in manager.names():
@@ -2086,13 +2085,13 @@ def language_command(bot: AsyncTeleBot) -> None:
         code = extract_arguments(message.text).strip().lower()
         if code:
             if code not in i18n.languages:
-                await bot.reply_to(message, t("language.usage"))
+                await bot.send_message(message.chat.id, t("language.usage"))
                 return
             user.language = code
             await user.save()
-            await bot.reply_to(message, translate(user)("language.changed", lang=code.upper()))
+            await bot.send_message(message.chat.id, translate(user)("language.changed", lang=code.upper()))
             return
-        await bot.reply_to(message, t("language.title"), reply_markup=language_menu(t))
+        await bot.send_message(message.chat.id, t("language.title"), reply_markup=language_menu(t))
     @bot.callback_query_handler(func=lambda call: call.data.startswith("lang:"))
     async def _(call: CallbackQuery) -> None:
         if call.message is None:
@@ -2160,19 +2159,18 @@ def image_command(bot: AsyncTeleBot) -> None:
         t = translate(user)
         prompt = extract_arguments(message.text).strip()
         if not prompt:
-            await bot.reply_to(message, t("image.usage"))
+            await bot.send_message(message.chat.id, t("image.usage"))
             return
         await bot.send_chat_action(chat_id=message.chat.id, action="upload_photo")
         try:
             await bot.send_photo(
                 message.chat.id,
                 photo=pollinations.image(prompt),
-                reply_to_message_id=message.message_id,
                 caption=prompt,
             )
         except Exception:
             logger.exception(f"image failed for user {user.id}")
-            await bot.reply_to(message, t("image.error"))
+            await bot.send_message(message.chat.id, t("image.error"))
 def upload_handler(bot: AsyncTeleBot) -> None:
     @bot.message_handler(content_types=["photo", "document"])
     async def _(message: Message) -> None:
@@ -2180,27 +2178,27 @@ def upload_handler(bot: AsyncTeleBot) -> None:
         t = translate(user)
         enabled = await ProviderSetting.enabled_for(user.id)
         if not enabled:
-            await bot.reply_to(message, t("errors.providers_down"))
+            await bot.send_message(message.chat.id, t("errors.providers_down"))
             return
         _, mime, name = upload_target(message)
         photo = bool(message.photo) or mime.startswith("image/")
         text_file = not photo and is_text_upload(name, mime)
         if not photo and not text_file:
-            await bot.reply_to(message, t("media.unsupported"))
+            await bot.send_message(message.chat.id, t("media.unsupported"))
             return
         if photo and not manager.vision_ready(enabled):
-            await bot.reply_to(message, t("media.no_vision"))
+            await bot.send_message(message.chat.id, t("media.no_vision"))
             return
         prompt = (message.caption or "").strip()
         prompt = prompt or t("media.default_image" if photo else "media.default_file")
         try:
             data = await read_upload(bot, message)
         except ValueError:
-            await bot.reply_to(message, t("media.too_large"))
+            await bot.send_message(message.chat.id, t("media.too_large"))
             return
         except Exception:
             logger.exception(f"upload failed for user {user.id}")
-            await bot.reply_to(message, t("media.failed"))
+            await bot.send_message(message.chat.id, t("media.failed"))
             return
         session = await prepare_session(bot, user, message, prompt, t)
         await ChatMessage.create(
@@ -2242,7 +2240,7 @@ def tts_command(bot: AsyncTeleBot) -> None:
         t = translate(user)
         text = extract_arguments(message.text).strip()
         if not text:
-            await bot.reply_to(message, t("tts.usage"))
+            await bot.send_message(message.chat.id, t("tts.usage"))
             return
         try:
             async with typing_indicator(bot, message.chat.id, "record_voice"):
@@ -2251,11 +2249,10 @@ def tts_command(bot: AsyncTeleBot) -> None:
                     message.chat.id,
                     voice=InputFile(io.BytesIO(audio), "voice.mp3"),
                     caption=text[:200],
-                    reply_to_message_id=message.message_id,
-                )
+                    )
         except Exception:
             logger.exception(f"tts failed for user {user.id}")
-            await bot.reply_to(message, t("tts.error"))
+            await bot.send_message(message.chat.id, t("tts.error"))
 def tpdne_command(bot: AsyncTeleBot) -> None:
     @bot.message_handler(commands=["tpdne"])
     async def _(message: Message) -> None:
@@ -2267,12 +2264,11 @@ def tpdne_command(bot: AsyncTeleBot) -> None:
                 message.chat.id,
                 photo="https://thispersondoesnotexist.com",
                 caption=t("media.tpdne"),
-                reply_to_message_id=message.message_id,
                 has_spoiler=True,
             )
         except Exception:
             logger.exception(f"tpdne failed for user {user.id}")
-            await bot.reply_to(message, t("image.error"))
+            await bot.send_message(message.chat.id, t("image.error"))
 CACHE_KEY = "provider:status"
 CACHE_TTL = 60
 def status_text(status: dict[str, bool], t) -> str:
@@ -2292,11 +2288,11 @@ def ping_command(bot: AsyncTeleBot) -> None:
         if cached:
             try:
                 status = json.loads(cached)
-                await bot.reply_to(message, escape(status_text(status, t)), parse_mode="MarkdownV2")
+                await bot.send_message(message.chat.id, escape(status_text(status, t)), parse_mode="MarkdownV2")
                 return
             except ValueError:
                 pass
-        placeholder = await bot.reply_to(message, t("ping.checking"))
+        placeholder = await bot.send_message(message.chat.id, t("ping.checking"))
         async with typing_indicator(bot, message.chat.id):
             status = await manager.ping()
         await KeyValue.put(CACHE_KEY, json.dumps(status), ttl=CACHE_TTL)
@@ -2405,10 +2401,137 @@ def admin_command(bot: AsyncTeleBot) -> None:
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("admin stats failed")
-            await bot.reply_to(message, f"حصلت مشكلة: {type(exc).__name__}")
+            await bot.send_message(message.chat.id, f"حصلت مشكلة: {type(exc).__name__}")
+
+
+YT_CLIENT_ID = os.getenv("YOUTUBE_CLIENT_ID", "").strip()
+YT_CLIENT_SECRET = os.getenv("YOUTUBE_CLIENT_SECRET", "").strip()
+YT_REFRESH_TOKEN = os.getenv("YOUTUBE_REFRESH_TOKEN", "").strip()
+FB_PAGE_ID = os.getenv("FACEBOOK_PAGE_ID", "").strip()
+FB_TOKEN = os.getenv("FACEBOOK_PAGE_ACCESS_TOKEN", "").strip()
+META_VER = os.getenv("META_GRAPH_API_VERSION", "v24.0").strip()
+PUBLISH_LIMIT = 20 * 1024 * 1024
+
+
+async def _yt_token(session) -> str:
+    if not (YT_CLIENT_ID and YT_CLIENT_SECRET and YT_REFRESH_TOKEN):
+        raise RuntimeError("توكن يوتيوب مش مضبوط (YOUTUBE_CLIENT_ID/SECRET/REFRESH_TOKEN)")
+    data = {
+        "client_id": YT_CLIENT_ID,
+        "client_secret": YT_CLIENT_SECRET,
+        "refresh_token": YT_REFRESH_TOKEN,
+        "grant_type": "refresh_token",
+    }
+    async with session.post("https://oauth2.googleapis.com/token", data=data) as resp:
+        body = await resp.json(content_type=None)
+    if not body.get("access_token"):
+        raise RuntimeError("يوتيوب رفض التوكن: " + str(body.get("error_description") or body.get("error")))
+    return body["access_token"]
+
+
+async def upload_youtube(data: bytes, title: str, description: str) -> str:
+    timeout = aiohttp.ClientTimeout(total=600)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        token = await _yt_token(session)
+        meta = {
+            "snippet": {"title": (title or "فيديو")[:100], "description": (description or "")[:4900]},
+            "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False},
+        }
+        headers = {
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": "video/mp4",
+            "X-Upload-Content-Length": str(len(data)),
+        }
+        url = ("https://www.googleapis.com/upload/youtube/v3/videos"
+               "?uploadType=resumable&part=snippet,status")
+        async with session.post(url, json=meta, headers=headers) as resp:
+            if resp.status >= 400:
+                raise RuntimeError(f"يوتيوب رفض بدء الرفع ({resp.status}): {(await resp.text())[:200]}")
+            upload_url = resp.headers.get("Location")
+        if not upload_url:
+            raise RuntimeError("يوتيوب مارجّعش رابط الرفع")
+        async with session.put(upload_url, data=data,
+                               headers={"Content-Type": "video/mp4"}) as resp:
+            body = await resp.json(content_type=None)
+            if resp.status >= 400:
+                raise RuntimeError(f"رفع يوتيوب فشل ({resp.status}): {str(body)[:250]}")
+    video_id = (body or {}).get("id")
+    if not video_id:
+        raise RuntimeError("يوتيوب مارجّعش آيدي الفيديو: " + str(body)[:250])
+    return "https://youtu.be/" + str(video_id)
+
+
+async def upload_facebook(data: bytes, description: str) -> str:
+    if not (FB_PAGE_ID and FB_TOKEN):
+        raise RuntimeError("توكن فيسبوك مش مضبوط (FACEBOOK_PAGE_ID/FACEBOOK_PAGE_ACCESS_TOKEN)")
+    timeout = aiohttp.ClientTimeout(total=600)
+    form = aiohttp.FormData()
+    form.add_field("description", (description or "")[:5000])
+    form.add_field("access_token", FB_TOKEN)
+    form.add_field("source", data, filename="video.mp4", content_type="video/mp4")
+    url = f"https://graph-video.facebook.com/{META_VER}/{FB_PAGE_ID}/videos"
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(url, data=form) as resp:
+            body = await resp.json(content_type=None)
+            if resp.status >= 400 or not (body or {}).get("id"):
+                raise RuntimeError(f"فيسبوك رفض ({resp.status}): {str(body)[:250]}")
+    return f"https://www.facebook.com/{body['id']}"
+
+
+def video_publish_handler(bot: AsyncTeleBot) -> None:
+    @bot.message_handler(content_types=["video", "video_note"],
+                         func=filter_sudo(global_config["admin_id"]))
+    async def _(message: Message) -> None:
+        caption = (message.caption or "").strip()
+        video = message.video or message.video_note
+        size = int(getattr(video, "file_size", 0) or 0)
+        if size > PUBLISH_LIMIT:
+            await bot.send_message(
+                message.chat.id,
+                "الفيديو أكبر من ٢٠ ميجا وتليجرام مش بيسمحلي أنزّله. "
+                "ابعتلي لينك الملف وأنا أنزّله من اللينك.",
+            )
+            return
+        missing = []
+        if not (YT_CLIENT_ID and YT_CLIENT_SECRET and YT_REFRESH_TOKEN):
+            missing.append("يوتيوب")
+        if not (FB_PAGE_ID and FB_TOKEN):
+            missing.append("فيسبوك")
+        if missing:
+            await bot.send_message(
+                message.chat.id,
+                "استلمت الفيديو، بس لسه محتاج إذن على " + " و".join(missing) + " قبل ما ينزل.\n\n"
+                "مش هطلب منك باسورد هنا خالص: الإذن بيتعمل مرة واحدة بلينك موافقة من المتصفح، "
+                "والتوكن بيتحفظ في إعدادات الخادم مش في الشات، وتقدر تلغيه في أي وقت. "
+                "أنا بجهّز الإذن ده دلوقتي وهقولك أول ما يبقى جاهز.",
+            )
+            return
+        await bot.send_chat_action(chat_id=message.chat.id, action="upload_video")
+        try:
+            info = await bot.get_file(video.file_id)
+            data = await bot.download_file(info.file_path)
+        except Exception as exc:  # noqa: BLE001
+            await bot.send_message(message.chat.id, f"مش قادر أنزّل الفيديو: {type(exc).__name__}")
+            return
+        title = caption.splitlines()[0][:95] if caption else "فيديو"
+        lines = []
+        try:
+            link = await upload_youtube(data, title, caption)
+            lines.append("يوتيوب: " + link)
+        except Exception as exc:  # noqa: BLE001
+            lines.append("يوتيوب: فشل — " + str(exc))
+        try:
+            link = await upload_facebook(data, caption)
+            lines.append("فيسبوك: " + link)
+        except Exception as exc:  # noqa: BLE001
+            lines.append("فيسبوك: فشل — " + str(exc))
+        lines.append("تيك توك: لسه مش مربوط (هينزل من وكيل النشر)")
+        await bot.send_message(message.chat.id, "\n".join(lines))
 
 
 def register(bot: AsyncTeleBot) -> None:
+    video_publish_handler(bot)
     admin_command(bot)
     start_command(bot)
     help_command(bot)
