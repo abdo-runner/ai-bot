@@ -1659,22 +1659,10 @@ async def pin_current(
     *,
     replace: bool = False,
 ) -> None:
-    if session.pinned_message_id and not replace:
-        return
-    if replace:
+    # التثبيت اتشال بطلب من صاحب البوت — وبنشيل أي رسالة كانت متثبتة قبل كده
+    if session.pinned_message_id:
         await unpin(bot, chat_id, session)
-    markup = inline([[(t("session.open"), pack("session", "list"), "primary")]])
-    message = await bot.send_message(
-        chat_id,
-        t("session.pinned", title=session.title or t("session.untitled")),
-        reply_markup=markup,
-    )
-    try:
-        await bot.pin_chat_message(chat_id, message.message_id, disable_notification=True)
-    except Exception:
-        pass
-    session.pinned_message_id = message.message_id
-    await session.save()
+    return
 async def refresh_pinned(bot: AsyncTeleBot, chat_id: int, session: ChatSession, t) -> None:
     if not session.pinned_message_id:
         return
@@ -1775,7 +1763,11 @@ PERSONA = (
     "وممنوع تحط إيموجي كتير (إيموجي واحد على الأكثر، وأغلب الوقت من غيره). "
     "لما يطلب حاجة كبيرة اعملها فعلاً وارجع بالنتيجة جاهزة، ومتقولش مش قادر ومتحوّلوش لحد. "
     "لو شفت فرصة تساعد فيها (حاجة وعدت بيها، تذكير، فكرة) اعرضها باختصار من غير إلحاح. "
-    "متقولش كلام كتير ومتطولش ومتكررش نفس الفكرة."
+    "متقولش كلام كتير ومتطولش ومتكررش نفس الفكرة. "
+    "قاعدة مهمة: ممنوع توعد بحاجة (فيديو، ملف، مهمة) إلا لو المهمة اتعملت فعلاً واتسجلت في السجل وقت الرد. "
+    "لو معندكش سجل أو مقدرتش تنفذ، قول الحقيقة بصراحة من غير ما تدّعي. "
+    "لو سألك عن حاجة وعدت بيها، دوّر في السجل وارد بالحالة الحقيقية (اتعملت/تحت التنفيذ/فشلت) ومعاها اللينك أو سبب الفشل. "
+    "ممنوع تقول «قصدك إيه؟» أو «مش فاهم» على سؤال واضح — لو مش متأكد اسأل سؤال واحد محدد أو نفّذ الأحسن."
 )
 DAN_KEY = "dan"
 REGEN = "regen"
