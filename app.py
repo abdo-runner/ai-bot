@@ -830,6 +830,89 @@ def _persist_env(key: str, value: str) -> bool:
         return False
 
 
+@app.get("/api/render-test")
+def api_render_test():
+    """اختبار حقيقي: صورة عربية + TTS عربي + ffmpeg → mp4 عمودي ١٠٨٠×١٩٢٠."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    import subprocess
+    import time as _time
+    out = {"steps": {}}
+    started = _time.time()
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+        from gtts import gTTS
+        import imageio_ffmpeg
+        out["steps"]["imports"] = "ok"
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"imports: {type(exc).__name__}: {exc}"
+        return jsonify(out), 500
+
+    text = "جرب كده فيديو من زكاي على السيرفر"
+    shaped = get_display(arabic_reshaper.reshape(text))
+    font_path = os.path.join(str(WORKSPACE), "NotoNaskhArabic.ttf")
+    if not os.path.exists(font_path):
+        try:
+            urllib.request.urlretrieve(
+                "https://github.com/google/fonts/raw/main/ofl/notonaskharabic/NotoNaskhArabic%5Bwght%5D.ttf",
+                font_path)
+            out["steps"]["font"] = "downloaded"
+        except Exception as exc:  # noqa: BLE001
+            out["steps"]["font"] = f"download failed: {type(exc).__name__}"
+    else:
+        out["steps"]["font"] = "cached"
+
+    png = os.path.join(str(WORKSPACE), "frame.png")
+    mp3 = os.path.join(str(WORKSPACE), "voice.mp3")
+    mp4 = os.path.join(str(WORKSPACE), "test.mp4")
+    try:
+        img = Image.new("RGB", (1080, 1920), (12, 22, 44))
+        draw = ImageDraw.Draw(img)
+        for y in range(1920):
+            shade = int(12 + (y / 1920) * 26)
+            draw.line([(0, y), (1080, y)], fill=(shade, shade + 8, shade + 28))
+        try:
+            font = ImageFont.truetype(font_path, 68)
+        except Exception:  # noqa: BLE001
+            font = ImageFont.load_default()
+        draw.multiline_text((90, 860), shaped, font=font, fill=(240, 246, 255), spacing=18)
+        img.save(png)
+        out["steps"]["image"] = "ok"
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"image: {type(exc).__name__}: {exc}"
+        return jsonify(out), 500
+
+    try:
+        gTTS(text=text, lang="ar").save(mp3)
+        out["steps"]["tts"] = "ok"
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"tts: {type(exc).__name__}: {exc}"
+        return jsonify(out), 500
+
+    try:
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        out["ffmpeg"] = subprocess.run([ff, "-version"], capture_output=True, text=True,
+                                       timeout=30).stdout.splitlines()[0][:120]
+        cmd = [ff, "-y", "-loop", "1", "-i", png, "-i", mp3, "-t", "15",
+               "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", "25",
+               "-vf", "scale=1080:1920", "-c:a", "aac", "-shortest", mp4]
+        run = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if run.returncode != 0:
+            out["error"] = "ffmpeg: " + (run.stderr or "")[-400:]
+            return jsonify(out), 500
+        out["steps"]["video"] = "ok"
+        out["bytes"] = os.path.getsize(mp4)
+        out["mb"] = round(out["bytes"] / 1048576, 2)
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"ffmpeg: {type(exc).__name__}: {exc}"
+        return jsonify(out), 500
+
+    out["render_seconds"] = round(_time.time() - started, 1)
+    return jsonify(out)
+
+
 @app.get("/connect/youtube")
 def connect_youtube():
     if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
