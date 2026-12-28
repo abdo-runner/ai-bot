@@ -1231,38 +1231,87 @@ def _pollinations_image(prompt: str, path: str, seed: int = 7) -> bool:
 
 
 def _pillow_scene(path: str, title: str, index: int, font_path: str) -> None:
-    from PIL import Image, ImageDraw, ImageFont
-    import arabic_reshaper
-    from bidi.algorithm import get_display
-    palettes = [((9, 14, 30), (24, 32, 62)), ((12, 22, 40), (30, 26, 70)),
-                ((8, 24, 32), (18, 46, 58)), ((22, 14, 34), (44, 24, 62))]
-    top, bottom = palettes[index % len(palettes)]
-    img = Image.new("RGB", (720, 1280), top)
-    draw = ImageDraw.Draw(img)
-    for y in range(1280):
-        t = y / 1280
-        draw.line([(0, y), (720, y)],
-                  fill=(int(top[0] + (bottom[0] - top[0]) * t),
-                        int(top[1] + (bottom[1] - top[1]) * t),
-                        int(top[2] + (bottom[2] - top[2]) * t)))
-    for i in range(9):
-        r = 60 + i * 34
-        cx = 120 + (i * 97) % 480
-        cy = 200 + (i * 131) % 900
-        draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(70, 90, 150), width=2)
-    import textwrap
+    """مشهد ليلي مرسوم بالكود: سما متدرجة، نجوم، هلال، ظل جامع أو كثبان، والفينيت والنص."""
+    from PIL import Image, ImageDraw, ImageFont, ImageFilter
+    import math as _m
+    import random as _rnd
+    W, H = 720, 1280
+    skies = [((10, 16, 44), (58, 34, 58), (150, 150)), ((14, 22, 52), (96, 52, 44), (430, 150)),
+             ((8, 10, 26), (28, 22, 52), (140, 140)), ((12, 26, 46), (72, 40, 62), (520, 120))]
+    top, bot, glow = skies[index % len(skies)]
+    img = Image.new("RGB", (W, H), top)
+    d = ImageDraw.Draw(img)
+    for y in range(H):
+        t = y / H
+        d.line([(0, y), (W, y)], fill=tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3)))
+    halo = Image.new("RGB", (W, H), (0, 0, 0))
+    hd = ImageDraw.Draw(halo)
+    for r in range(430, 0, -8):
+        a = int(52 * (1 - r / 430) ** 1.7)
+        hd.ellipse([glow[0] - r, glow[1] - r, glow[0] + r, glow[1] + r],
+                   fill=(int(a * 2.2), int(a * 1.9), int(a * 1.1)))
+    from PIL import ImageChops
+    img = ImageChops.add(img, halo)
+    d = ImageDraw.Draw(img)
+    rnd = _rnd.Random(index * 17 + 5)
+    for _ in range(150):
+        x, y = rnd.randint(0, W), rnd.randint(0, int(H * 0.62))
+        r = rnd.choice([1, 1, 1, 2])
+        d.ellipse([x - r, y - r, x + r, y + r], fill=(255, 255, 255))
+    mr = 68
+    d.ellipse([glow[0] - mr, glow[1] - mr, glow[0] + mr, glow[1] + mr], fill=(250, 246, 226))
+    d.ellipse([glow[0] - mr + int(mr * 0.5), glow[1] - mr - 14,
+               glow[0] + mr + int(mr * 0.9), glow[1] + mr - 14], fill=tuple(int(top[i] * 0.9 + bot[i] * 0.1) for i in range(3)))
+    dark = (6, 8, 16)
+    y0 = int(H * (0.70 + (index % 3) * 0.02))
+    d.rectangle([0, y0, W, H], fill=dark)
+    if index % 2 == 0:
+        for cx, sc in [(170, 1.0), (420, 0.78), (590, 0.6)]:
+            dw, dh = int(128 * sc), int(104 * sc)
+            d.ellipse([cx - dw // 2, y0 - dh, cx + dw // 2, y0 + 12], fill=dark)
+            d.rectangle([cx - 7, y0 - dh - 52, cx + 7, y0], fill=dark)
+            d.ellipse([cx - 11, y0 - dh - 66, cx + 11, y0 - dh - 44], fill=dark)
+        d.rectangle([296, y0 - 210, 310, y0], fill=dark)
+        d.ellipse([290, y0 - 230, 316, y0 - 204], fill=dark)
+    else:
+        pts = [(0, y0)]
+        for x in range(0, W + 40, 40):
+            pts.append((x, y0 - int(46 + 66 * abs(_m.sin(x / 118.0)))))
+        pts += [(W, H), (0, H)]
+        d.polygon(pts, fill=dark)
+    mask = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(mask).ellipse([-W * 0.25, -H * 0.15, W * 1.25, H * 1.15], fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(150))
+    img = Image.composite(img, Image.new("RGB", (W, H), (0, 0, 0)), mask.point(lambda v: int(v * 0.5 + 127)))
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+    for y in range(920, H):
+        od.line([(0, y), (W, y)], fill=(4, 6, 12, int(210 * min(1, (y - 920) / 200))))
+    img = img.convert("RGBA")
+    img.alpha_composite(ov)
+    img = img.convert("RGB")
+    d = ImageDraw.Draw(img)
     try:
-        font = ImageFont.truetype(font_path, 46)
+        font = ImageFont.truetype(font_path, 44)
     except Exception:  # noqa: BLE001
         font = ImageFont.load_default()
-    lines = textwrap.wrap(" ".join(title.split())[:260], 22)[:8]
-    y = 760
-    for chunk in lines:
+    words = " ".join(title.split())[:180].split()
+    lines, cur = [], ""
+    for wd in words:
+        if len(cur) + len(wd) + 1 <= 20:
+            cur = (cur + " " + wd).strip()
+        else:
+            lines.append(cur)
+            cur = wd
+    if cur:
+        lines.append(cur)
+    lines = lines[:5]
+    y = H - 300
+    for ln in lines:
         try:
-            draw.text((664, y), chunk, font=font, fill=(240, 246, 255),
-                      anchor="ra", direction="rtl")
+            d.text((W - 54, y), ln, font=font, fill=(244, 248, 255), anchor="ra", direction="rtl")
         except Exception:  # noqa: BLE001
-            draw.text((56, y), chunk, font=font, fill=(240, 246, 255))
+            d.text((54, y), ln, font=font, fill=(244, 248, 255))
         y += 62
     img.save(path)
 
@@ -1378,6 +1427,9 @@ def _gemini_meta(topic: str, script: str, hint: str = "") -> dict:
     return fallback
 
 
+VIDEO_JOB_LIMIT = 600  # ١٠ دقايق سقف لأي جوب فيديو
+
+
 def _video_worker(job_id: str, topic: str, do_send: bool = False,
                   chat_id: int | None = None, kind: str | None = None,
                   daily: str | None = None) -> None:
@@ -1417,18 +1469,21 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
     scenes = []
     model_used = ""
     total = int(spec.get("scenes", 3))
+    img_ok = bool(GOOGLE_KEY)
     for i in range(total):
+        if _time.time() - started > VIDEO_JOB_LIMIT:
+            job.update(status="error", error="timeout: الفيديو عدّى ١٠ دقايق قبل ما يخلص")
+            _log_job("video", topic, "failed", "timeout in scenes")
+            return
         prompt = (f"صورة خلفية عمودية، {spec.get('style', '')}، عن موضوع: {topic}. "
                   f"مشهد رقم {i + 1} من {total}، مساحة فاضية للنص في النص.")
         path = os.path.join(work, f"vid-{job_id}-{i}.png")
-        used = _gen_image(prompt, path) if GOOGLE_KEY else ""
+        used = _gen_image(prompt, path) if img_ok else ""
         if used:
             model_used = used
             scenes.append(path)
-        elif i == 0 and _pollinations_image(prompt, path, seed=7):
-            model_used = "pollinations"
-            scenes.append(path)
         else:
+            img_ok = False  # مفيش مفتاح صور شغال — كمّل بمشاهد مرسومة بالكود
             _pillow_scene(path, script if i == 0 else topic, i, font_path)
             scenes.append(path)
     job["image_model"] = model_used or "pillow"
@@ -1786,6 +1841,29 @@ def api_video_job():
     VIDEO_JOBS[job_id]["queue_pos"] = queue_position(job_id)
     return jsonify(ok=True, job=job_id, topic=topic, send=do_send,
                    queue_pos=VIDEO_JOBS[job_id]["queue_pos"])
+
+
+@app.get("/api/video/queue/clear")
+def api_video_queue_clear():
+    """يفرّغ الطابور والـjobs المعلقة (لازم مفتاح الإعداد)."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    dropped = []
+    while True:
+        try:
+            item = VIDEO_QUEUE.get_nowait()
+        except Exception:  # noqa: BLE001
+            break
+        dropped.append(item[0])
+        VIDEO_JOBS.pop(item[0], None)
+    for jid in list(VIDEO_JOBS.keys()):
+        VIDEO_JOBS.pop(jid, None)
+    try:
+        _queue_persist()
+    except Exception:  # noqa: BLE001
+        pass
+    log(f"queue cleared: {len(dropped)} dropped")
+    return jsonify(ok=True, dropped=dropped)
 
 
 @app.get("/api/video/status")
