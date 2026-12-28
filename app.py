@@ -41,7 +41,7 @@ SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 
 REQUIRED = [("telebot", "pyTelegramBotAPI==4.38.0"), ("aiohttp", "aiohttp>=3.9"),
-            ("dotenv", "python-dotenv>=1.0")]
+            ("dotenv", "python-dotenv>=1.0"), ("edge_tts", "edge-tts>=7.0")]
 
 STATE = {
     "ready": False, "updates": 0, "owner_messages": 0, "processing": 0,
