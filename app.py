@@ -98,44 +98,93 @@ def _import_bot_module():
     return module
 
 
-DAILY_GREETING_TEXT = "أهلاً بيك 👋 عايز نساعدك في حاجة؟"
-DAILY_GREETING_KEY = "daily_greeting_last"
+PROACTIVE_KEY = "proactive_state"
+QUIET_FROM, QUIET_TO = 1, 9            # مفيش رسايل من ١ بعد نص الليل لحد ٩ الصبح
+PROACTIVE_EVERY = 3 * 3600             # كل ٣ ساعات
+
+PROACTIVE_LINES = [
+    "عامل إيه النهاردة؟",
+    "إيه أخبارك، يومك ماشي إزاي؟",
+    "الدنيا عندك عاملة إيه؟",
+    "في حاجة جديدة حصلت معاك؟",
+    "إيه آخر حاجة عملتها النهاردة؟",
+    "إيه رأيك في يومك؟",
+    "صاحي ولا لسه بتفوق؟",
+]
+ABSENCE_LINES = [
+    "وحشتني والله، إيه أخبارك؟",
+    "بقالك فترة مختفي، كله تمام؟",
+    "فينك يا راجل، عاملة إيه؟",
+]
 
 
-async def _daily_greeting(bot, ai) -> None:
-    """رسالة واحدة كل يوم الساعة ١٠ الصبح بتوقيت القاهرة لكل مستخدم، من غير تكرار."""
+def _user_stamp(user) -> float:
+    raw = getattr(user, "updated_at", None)
+    if not raw:
+        return 0.0
+    try:
+        when = datetime.fromisoformat(str(raw))
+    except Exception:  # noqa: BLE001
+        return 0.0
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.timestamp()
+
+
+async def _proactive(bot, ai) -> None:
+    """رسالة طبيعية كل ٣ ساعات، بأسلوب مختلف، ومن غير إزعاج بالليل."""
+    import json
+    import random
     import zoneinfo
     tz = zoneinfo.ZoneInfo("Africa/Cairo")
-    log("daily greeting task started")
+    log("proactive task started")
     while True:
         try:
             now = datetime.now(tz)
-            if now.hour >= 10:
-                today = now.date().isoformat()
-                row = await ai.KeyValue.get(key=DAILY_GREETING_KEY)
-                if row is None or (row.value or "") != today:
-                    users = await ai.User.filter()
-                    sent = skipped = 0
-                    for user in users:
-                        if getattr(user, "is_banned", 0):
-                            skipped += 1
-                            continue
-                        try:
-                            await bot.send_message(user.id, DAILY_GREETING_TEXT)
-                            sent += 1
-                        except Exception as exc:  # noqa: BLE001
-                            skipped += 1
-                            log(f"daily greeting skipped {user.id}: {type(exc).__name__}")
-                        await asyncio.sleep(0.06)
-                    if row is None:
-                        await ai.KeyValue.create(key=DAILY_GREETING_KEY, value=today)
-                    else:
-                        row.value = today
-                        await row.save()
-                    log(f"daily greeting sent={sent} skipped={skipped} date={today}")
+            if QUIET_FROM <= now.hour < QUIET_TO:
+                await asyncio.sleep(300)
+                continue
+            row = await ai.KeyValue.get(key=PROACTIVE_KEY)
+            state: dict = {}
+            if row is not None and row.value:
+                try:
+                    state = json.loads(row.value)
+                except Exception:  # noqa: BLE001
+                    state = {}
+            users = await ai.User.filter()
+            sent = 0
+            changed = False
+            for user in users:
+                if getattr(user, "is_banned", 0):
+                    continue
+                key = str(user.id)
+                info = state.get(key) or {}
+                if time.time() - float(info.get("ts") or 0) < PROACTIVE_EVERY:
+                    continue
+                idle_hours = (time.time() - _user_stamp(user)) / 3600 if _user_stamp(user) else 99
+                pool = ABSENCE_LINES if idle_hours >= 12 else PROACTIVE_LINES
+                options = [line for line in pool if line != info.get("last_text")] or pool
+                pick = random.choice(options)
+                try:
+                    await bot.send_message(user.id, pick)
+                    sent += 1
+                    state[key] = {"ts": time.time(), "last_text": pick}
+                    changed = True
+                except Exception as exc:  # noqa: BLE001
+                    log(f"proactive skipped {user.id}: {type(exc).__name__}")
+                await asyncio.sleep(0.1)
+            if changed:
+                value = json.dumps(state, ensure_ascii=False)
+                if row is None:
+                    await ai.KeyValue.create(key=PROACTIVE_KEY, value=value)
+                else:
+                    row.value = value
+                    await row.save()
+            if sent:
+                log(f"proactive sent={sent}")
         except Exception as exc:  # noqa: BLE001
-            log("daily greeting error: " + f"{type(exc).__name__}: {exc}")
-        await asyncio.sleep(60)
+            log("proactive error: " + f"{type(exc).__name__}: {exc}")
+        await asyncio.sleep(300)
 
 
 def _boot() -> None:
@@ -190,7 +239,7 @@ def _boot() -> None:
                 await asyncio.sleep(1)
 
         loop.create_task(_heartbeat())
-        loop.create_task(_daily_greeting(bot, ai))
+        loop.create_task(_proactive(bot, ai))
         log("loop.run_forever() starting")
     except Exception as exc:  # noqa: BLE001
         _holder["error"] = f"{type(exc).__name__}: {exc}"
