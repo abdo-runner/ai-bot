@@ -1440,6 +1440,18 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
     job["queue_pos"] = 0
     started = job["started"]
     _log_job("video", topic, "running")
+
+    def _watchdog(job=job, topic=topic):
+        _time.sleep(VIDEO_JOB_LIMIT)
+        if job.get("status") in ("queued", "running"):
+            job.update(status="error", error="timeout: الجوب عدّى ١٠ دقايق من غير نتيجة")
+            _log_job("video", topic, "failed", "watchdog timeout")
+            try:
+                _queue_persist()
+            except Exception:  # noqa: BLE001
+                pass
+
+    threading.Thread(target=_watchdog, daemon=True).start()
     try:
         from gtts import gTTS
         import imageio_ffmpeg
@@ -1508,7 +1520,23 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
             except Exception as exc:  # noqa: BLE001
                 log(f"edge voice in video failed: {type(exc).__name__}: {exc}")
         if not done_voice:
-            gTTS(text=script, lang="ar").save(mp3)
+            box: dict = {}
+
+            def _gt(script=script, mp3=mp3, box=box):
+                try:
+                    gTTS(text=script, lang="ar").save(mp3)
+                    box["ok"] = True
+                except Exception as exc:  # noqa: BLE001
+                    box["err"] = f"{type(exc).__name__}: {exc}"
+
+            th = threading.Thread(target=_gt, daemon=True)
+            th.start()
+            th.join(45)
+            if not box.get("ok"):
+                job.update(status="error",
+                           error="الصوت فشل: edge-tts مرفوض من السيرفر وgTTS مش بيرد")
+                _log_job("video", topic, "failed", "tts failed: " + str(box.get("err", "timeout")))
+                return
         with open(listfile, "w", encoding="utf-8") as fh:
             for path in scenes:
                 fh.write(f"file '{path}'\nduration {int(spec.get('seconds', 4))}\n")
