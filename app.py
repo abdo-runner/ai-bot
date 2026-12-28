@@ -34,7 +34,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from functools import wraps
 
-from flask import Flask, abort, jsonify, request, send_file, redirect, session
+from flask import (Flask, abort, jsonify, request, send_file, redirect, session,
+                   render_template_string)
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
@@ -855,6 +856,105 @@ async def _dump_tasks():
             stack.append(f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno} {frame.f_code.co_name}")
         out.append({"task": str(task)[:120], "done": task.done(), "stack": stack[-6:]})
     return out
+
+
+
+
+# ===== صفحة بيانات القناة (لينك آمن — مفيش باسوردات في الشات) =====
+
+def _data_token(user_id: int) -> str:
+    raw = f"chan:{user_id}".encode()
+    return hmac.new(SETUP_KEY.encode(), raw, "sha256").hexdigest()[:32]
+
+
+def _data_link(user_id: int) -> str:
+    base = PUBLIC_URL or ""
+    return f"{base}/data/{_data_token(user_id)}?u={user_id}"
+
+
+@app.get("/data/<token>")
+def channel_form(token: str):
+    user_id = request.args.get("u", "").strip()
+    if not SETUP_KEY or not user_id.isdigit() or token != _data_token(int(user_id)):
+        return ("<html dir=rtl><meta charset=utf-8><body style='font-family:system-ui;padding:28px'>"
+                "<h3>اللينك ده مش صالح</h3><p>اطلب لينك جديد من البوت.</p></body></html>"), 404
+    return render_template_string(CHANNEL_FORM_HTML, saved=request.args.get("saved") == "1")
+
+
+@app.post("/data/<token>")
+def channel_form_save(token: str):
+    user_id = request.args.get("u", "").strip()
+    if not SETUP_KEY or not user_id.isdigit() or token != _data_token(int(user_id)):
+        abort(404)
+    fields = {k: (request.form.get(k) or "").strip()[:300]
+              for k in ("channel_name", "channel_url", "niche", "notes", "country")}
+    if not fields["channel_name"]:
+        return redirect(request.path + f"?u={user_id}&saved=0")
+    try:
+        ai = _holder.get("ai")
+        loop = _holder.get("loop")
+        if ai and loop:
+            payload = json.dumps(fields, ensure_ascii=False)
+            asyncio.run_coroutine_threadsafe(
+                ai.KeyValue.put(f"channel:{user_id}", payload), loop).result(timeout=15)
+            bot = _holder.get("bot")
+            if bot:
+                try:
+                    bot.send_message(int(user_id),
+                                     "البيانات وصلت ✅\nعايز محتوى إيه بالظبط؟")
+                except Exception as exc:  # noqa: BLE001
+                    log(f"notify after channel form failed: {exc}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"channel form save failed: {type(exc).__name__}: {exc}")
+        return ("<html dir=rtl><meta charset=utf-8><body style='font-family:system-ui;padding:28px'>"
+                "<h3>حصلت مشكلة في الحفظ، جرّب تاني</h3></body></html>"), 502
+    return redirect(request.path + f"?u={user_id}&saved=1")
+
+
+CHANNEL_FORM_HTML = """<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>بيانات القناة — زكاي</title>
+<style>
+:root{--bg:#08090d;--panel:#12151d;--line:#232838;--txt:#eef1f7;--mut:#8b93a7;--acc:#6d5efc;--ok:#31d0aa}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--txt);font-family:"Segoe UI",Tahoma,system-ui,sans-serif;
+ background-image:radial-gradient(700px 400px at 85% -10%,rgba(109,94,252,.22),transparent 60%);min-height:100vh}
+.wrap{max-width:560px;margin:0 auto;padding:36px 20px 60px}
+.badge{display:inline-flex;gap:8px;align-items:center;font-size:13px;color:var(--mut);
+ border:1px solid var(--line);padding:6px 12px;border-radius:999px;background:rgba(255,255,255,.03)}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok)}
+h1{font-size:26px;margin:18px 0 6px}
+p.sub{color:var(--mut);font-size:14px;margin-bottom:22px}
+label{display:block;font-size:13px;color:var(--mut);margin:16px 0 6px}
+input,textarea{width:100%;background:#0d1017;border:1px solid var(--line);border-radius:12px;
+ padding:12px 14px;color:var(--txt);font-family:inherit;font-size:15px}
+textarea{min-height:96px;resize:vertical}
+button{margin-top:24px;width:100%;border:0;border-radius:12px;padding:14px;font-size:16px;font-weight:700;
+ background:linear-gradient(135deg,var(--acc),#8b7bff);color:#fff;cursor:pointer;font-family:inherit}
+.note{margin-top:18px;font-size:12px;color:var(--mut);border-inline-start:2px solid var(--acc);padding-inline-start:10px}
+.ok{margin-top:18px;padding:14px;border-radius:12px;background:rgba(49,208,170,.1);
+ border:1px solid rgba(49,208,170,.35);color:var(--ok);font-size:14px}
+</style></head><body><div class="wrap">
+<span class="badge"><span class="dot"></span> لينك آمن — بياناتك مش بتظهر في تليجرام</span>
+<h1>بيانات قناتك</h1>
+<p class="sub">اكتب بيانات القناة اللي زكاي هيديرها. مفيش باسوردات هنا — الإذن بيتم من لينك جوجل.</p>
+{% if saved %}<div class="ok">البيانات وصلت ✅ — رجع لتليجرام وكمّل مع زكاي.</div>{% endif %}
+<form method="post">
+  <label>اسم القناة</label>
+  <input name="channel_name" required placeholder="مثال: الربح من الإنترنت">
+  <label>لينك القناة</label>
+  <input name="channel_url" placeholder="https://youtube.com/@...">
+  <label>نوع المحتوى</label>
+  <input name="niche" placeholder="مثال: شروحات ربح من الإنترنت، فيديوهات قصيرة">
+  <label>البلد / الجمهور</label>
+  <input name="country" placeholder="مصر">
+  <label>ملاحظات لزكاي</label>
+  <textarea name="notes" placeholder="أسلوب الكلام، طول الفيديو، أي حاجة تحب يراعيها"></textarea>
+  <button type="submit">حفظ البيانات</button>
+</form>
+<div class="note">البيانات بتتخزن في قاعدة بياناتك ومحدش يشوفها غيرك. تقدر تعدّلها في أي وقت من نفس اللينك.</div>
+</div></body></html>"""
 
 
 @app.get("/api/selfcheck")
