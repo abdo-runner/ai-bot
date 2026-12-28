@@ -1795,7 +1795,8 @@ async def stream_answer(
     """ Streams one answer; the old message is replaced so rich text always applies."""
     if old_message_id is not None:
         await safe_delete(bot, chat_id, old_message_id)
-    markup = inline([[(t("common.regenerate"), pack(REGEN, user.id), "primary")]])
+    # زرار «إعادة التوليد» اتشال بطلب من صاحب البوت — الردود من غير كيبورد
+    markup = None
     private = chat_type == "private"
     streamer = Streamer(
         bot,
@@ -1870,49 +1871,6 @@ def chat_command(bot: AsyncTeleBot) -> None:
     )
     async def _(message: Message) -> None:
         await respond(message, (message.text or "").strip())
-    @bot.callback_query_handler(func=lambda call: call.data.startswith(f"{REGEN}:"))
-    async def _(call: CallbackQuery) -> None:
-        user = await get_user(call.from_user)
-        t = translate(user)
-        _, owner = unpack(call.data)
-        if int(owner) != user.id:
-            await bot.answer_callback_query(call.id, t("errors.unauthorized"), show_alert=True)
-            return
-        session = await ChatSession.current(user.id, call.message.chat.id)
-        recent = await ChatMessage.filter(session_id=session.id, order_by="id DESC", limit=2)
-        prompt = next((row for row in recent if row.role == "user"), None)
-        if prompt is None:
-            await bot.answer_callback_query(call.id, t("history.empty"), show_alert=True)
-            return
-        enabled = await ProviderSetting.enabled_for(user.id)
-        if not enabled:
-            await bot.answer_callback_query(call.id, t("errors.providers_down"), show_alert=True)
-            return
-        answer_row = next((row for row in recent if row.role == "assistant"), None)
-        if answer_row is not None:
-            await answer_row.delete_row()
-        await bot.answer_callback_query(call.id)
-        answer = await stream_answer(
-            bot,
-            user,
-            t,
-            call.message.chat.id,
-            call.message.chat.type,
-            await history_for(user, session),
-            enabled,
-            old_message_id=call.message.message_id,
-        )
-        if answer is None:
-            return
-        if answer.strip():
-            await ChatMessage.create(
-                user_id=user.id,
-                chat_id=call.message.chat.id,
-                session_id=session.id,
-                role="assistant",
-                content=answer,
-            )
-        await Usage.bump(user.id)
 def dan_mode_command(bot: AsyncTeleBot) -> None:
     @bot.message_handler(commands=["danmode"])
     async def _(message: Message) -> None:
