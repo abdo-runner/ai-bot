@@ -801,6 +801,89 @@ def debug_tasks():
     return jsonify(ok=True, count=len(out), tasks=out)
 
 
+GOOGLE_OAUTH_CLIENT_ID = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+GOOGLE_OAUTH_CLIENT_SECRET = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+SETUP_KEY = os.environ.get("SETUP_KEY", "").strip()
+RENDER_API_KEY = os.environ.get("RENDER_API_KEY", "").strip()
+RENDER_SERVICE_ID = os.environ.get("RENDER_SERVICE_ID", "").strip()
+YOUTUBE_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
+
+
+def _persist_env(key: str, value: str) -> bool:
+    """يحفظ المتغير في إعدادات الخدمة على Render عشان يفضل بعد أي restart."""
+    if not (RENDER_API_KEY and RENDER_SERVICE_ID):
+        return False
+    url = f"https://api.render.com/v1/services/{RENDER_SERVICE_ID}/env-vars/{key}"
+    body = json.dumps({"value": value}).encode()
+    req = urllib.request.Request(
+        url, data=body, method="PUT",
+        headers={"Authorization": "Bearer " + RENDER_API_KEY,
+                 "Content-Type": "application/json", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            resp.read()
+        log(f"env var {key} saved on Render")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log(f"env var {key} save failed: {type(exc).__name__}: {exc}")
+        return False
+
+
+@app.get("/connect/youtube")
+def connect_youtube():
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    if not (GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET):
+        return ("<html dir=rtl><meta charset=utf-8><body style='font-family:system-ui;padding:24px'>"
+                "<h3>إعداد يوتيوب لسه مش مكتمل على الخادم</h3>"
+                "<p>لازم GOOGLE_OAUTH_CLIENT_ID و GOOGLE_OAUTH_CLIENT_SECRET الأول.</p></body></html>", 400)
+    params = {
+        "client_id": GOOGLE_OAUTH_CLIENT_ID,
+        "redirect_uri": (PUBLIC_URL or request.host_url.rstrip("/")) + "/connect/youtube/callback",
+        "response_type": "code",
+        "scope": YOUTUBE_SCOPE,
+        "access_type": "offline",
+        "prompt": "consent",
+        "include_granted_scopes": "true",
+    }
+    return redirect("https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params))
+
+
+@app.get("/connect/youtube/callback")
+def connect_youtube_callback():
+    error = request.args.get("error")
+    if error:
+        return f"<html dir=rtl><meta charset=utf-8><body style='font-family:system-ui;padding:24px'>تم الإلغاء: {error}</body></html>", 400
+    code = request.args.get("code", "").strip()
+    if not code:
+        return "<html dir=rtl><meta charset=utf-8><body>مفيش كود موافقة.</body></html>", 400
+    payload = urllib.parse.urlencode({
+        "code": code,
+        "client_id": GOOGLE_OAUTH_CLIENT_ID,
+        "client_secret": GOOGLE_OAUTH_CLIENT_SECRET,
+        "redirect_uri": (PUBLIC_URL or request.host_url.rstrip("/")) + "/connect/youtube/callback",
+        "grant_type": "authorization_code",
+    }).encode()
+    req = urllib.request.Request("https://oauth2.googleapis.com/token", data=payload,
+                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            body = json.loads(resp.read().decode() or "{}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"youtube token exchange failed: {type(exc).__name__}: {exc}")
+        return "<html dir=rtl><meta charset=utf-8><body>فشل تبادل الكود مع جوجل.</body></html>", 502
+    refresh = body.get("refresh_token", "")
+    if not refresh:
+        return ("<html dir=rtl><meta charset=utf-8><body>جوجل مارجّعتش refresh token. "
+                "جرّب تاني من اللينك ووافق من جديد.</body></html>", 400)
+    saved = _persist_env("YOUTUBE_REFRESH_TOKEN", refresh)
+    os.environ["YOUTUBE_REFRESH_TOKEN"] = refresh
+    note = "اتحفظ في إعدادات الخدمة." if saved else "اتحفظ مؤقتًا لحد ما نحطه في إعدادات الخدمة."
+    return ("<html dir=rtl><meta charset=utf-8><body style='font-family:system-ui;padding:24px'>"
+            "<h3>تم ربط يوتيوب ✅</h3><p>" + note + " اقفل الصفحة وارجع للبوت.</p></body></html>", 200)
+
+
 @app.get("/stats")
 def stats():
     return jsonify(STATE)
