@@ -1461,15 +1461,60 @@ def _gemini_meta(topic: str, script: str, hint: str = "") -> dict:
 VIDEO_JOB_LIMIT = 900  # ١٥ دقيقة سقف لأي جوب فيديو
 
 
+def _voice_gemini(text: str, path: str) -> bool:
+    """صوت Gemini TTS — أسرع بكتير من edge على السيرفر (قياس: ~٢ ثانية للجملة)."""
+    import base64 as _b64
+    import urllib.request as _ur
+    if not GOOGLE_KEY:
+        return False
+    for voice in ("Orus", "Kore"):
+        try:
+            payload = {"contents": [{"parts": [{"text": text}]}],
+                       "generationConfig": {"responseModalities": ["AUDIO"],
+                                            "speechConfig": {"voiceConfig": {
+                                                "prebuiltVoiceConfig": {"voiceName": voice}}}}}
+            req = _ur.Request(
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                "gemini-2.5-flash-preview-tts:generateContent?key=" + GOOGLE_KEY,
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"})
+            with _ur.urlopen(req, timeout=90) as resp:
+                data = json.loads(resp.read().decode())
+            pcm = b""
+            for part in data["candidates"][0]["content"]["parts"]:
+                inline = part.get("inlineData") or part.get("inline_data")
+                if inline and inline.get("data"):
+                    pcm = _b64.b64decode(inline["data"])
+                    break
+            if len(pcm) < 2000:
+                continue
+            raw = path + ".pcm"
+            with open(raw, "wb") as fh:
+                fh.write(pcm)
+            import imageio_ffmpeg
+            ff = imageio_ffmpeg.get_ffmpeg_exe()
+            run = subprocess.run([ff, "-v", "error", "-y", "-f", "s16le", "-ar", "24000",
+                                  "-ac", "1", "-i", raw, "-c:a", "libmp3lame", "-b:a", "128k", path],
+                                 capture_output=True, text=True)
+            os.remove(raw)
+            if run.returncode == 0 and os.path.getsize(path) > 2000:
+                log(f"voice via gemini tts ({voice})")
+                return True
+        except Exception as exc:  # noqa: BLE001
+            log(f"gemini tts {voice} failed: {type(exc).__name__}: {str(exc)[:120]}")
+    return False
+
+
 def _voice_line(text: str, path: str, voice: str) -> bool:
-    """جملة واحدة بصوت إيدج، بمحاولات كتير وصوت بديل، وآخر حل gTTS. True لو الملف اتكتب."""
+    """الصوت: Gemini TTS الأول، وبعده edge-tts بمحاولات، وآخر حل gTTS."""
     import asyncio as _asyncio
     import random as _random
+    if _voice_gemini(text, path):
+        return True
     ai_mod = _holder.get("ai")
     loop = _holder.get("loop")
     if ai_mod is not None and loop is not None and hasattr(ai_mod, "edge_say"):
-        plan = [voice, voice, voice, voice, "ar-EG-SalmaNeural",
-                "ar-EG-SalmaNeural", "ar-EG-SalmaNeural", voice]
+        plan = [voice, "ar-EG-SalmaNeural", voice, "ar-EG-SalmaNeural"]
         for attempt, name in enumerate(plan):
             try:
                 audio = _asyncio.run_coroutine_threadsafe(
