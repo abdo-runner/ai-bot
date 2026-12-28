@@ -1,26 +1,13 @@
 name: render-video
 
 on:
-  repository_dispatch:
-    types: [render]
+  schedule:
+    - cron: "*/5 * * * *"
   workflow_dispatch:
-    inputs:
-      topic:
-        description: "موضوع الفيديو"
-        required: false
-        default: "الصبر في الليل"
-      script:
-        description: "السكربت (سيبه فاضي عشان سكربت تجريبي)"
-        required: false
-        default: ""
-      chat_id:
-        description: "chat id (سيبه فاضي = مفيش إرسال)"
-        required: false
-        default: ""
-      smoke:
-        description: "تجربة بدون صوت (1 = مفيش TTS ولا إرسال)"
-        required: false
-        default: "1"
+
+concurrency:
+  group: zakai-render
+  cancel-in-progress: false
 
 jobs:
   render:
@@ -37,15 +24,11 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
       - name: deps
-        run: pip install --quiet -r requirements.txt requests
+        run: pip install --quiet -r requirements.txt numpy
 
-      - name: render
+      - name: render pending job
         env:
-          TOPIC: ${{ github.event.client_payload.topic || inputs.topic }}
-          SCRIPT_TEXT: ${{ github.event.client_payload.script || inputs.script }}
-          CHAT_ID: ${{ github.event.client_payload.chat_id || inputs.chat_id }}
-          CAPTION: ${{ github.event.client_payload.caption }}
-          SMOKE: ${{ github.event.client_payload.smoke || inputs.smoke }}
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          APP_URL: ${{ secrets.APP_URL }}
+          APP_KEY: ${{ secrets.ZAKAI_KEY }}
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
-        run: python render_job.py
+        run: python actions_job.py
