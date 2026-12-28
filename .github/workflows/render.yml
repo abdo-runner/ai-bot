@@ -3,6 +3,24 @@ name: render-video
 on:
   repository_dispatch:
     types: [render]
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: "موضوع الفيديو"
+        required: false
+        default: "الصبر في الليل"
+      script:
+        description: "السكربت (سيبه فاضي عشان سكربت تجريبي)"
+        required: false
+        default: ""
+      chat_id:
+        description: "chat id (سيبه فاضي = مفيش إرسال)"
+        required: false
+        default: ""
+      smoke:
+        description: "تجربة بدون صوت (1 = مفيش TTS ولا إرسال)"
+        required: false
+        default: "1"
 
 jobs:
   render:
@@ -16,18 +34,18 @@ jobs:
           python-version: "3.11"
 
       - name: ffmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-noto-core
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
       - name: deps
         run: pip install --quiet -r requirements.txt requests
 
       - name: render
         env:
-          TOPIC: ${{ github.event.client_payload.topic }}
-          SCRIPT_TEXT: ${{ github.event.client_payload.script }}
-          CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          TOPIC: ${{ github.event.client_payload.topic || inputs.topic }}
+          SCRIPT_TEXT: ${{ github.event.client_payload.script || inputs.script }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id || inputs.chat_id }}
           CAPTION: ${{ github.event.client_payload.caption }}
+          SMOKE: ${{ github.event.client_payload.smoke || inputs.smoke }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
-          STATUS_URL: ${{ github.event.client_payload.status_url }}
         run: python render_job.py
