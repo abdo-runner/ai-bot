@@ -5,3 +5,4 @@ Pillow>=10.0
 arabic-reshaper>=3.0
 python-bidi>=0.4
 imageio-ffmpeg>=0.5
+libsql-experimental>=0.0.55
