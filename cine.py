@@ -4,6 +4,7 @@ Real stock footage (Pexels CDN) + cinematic grade + Arabic display text placed i
 measured calm area, plus a post-render quality gate. If footage or the gate fails,
 the job fails loudly; there is no flat-graphics fallback.
 """
+import gc
 import json
 import math
 import os
@@ -14,7 +15,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
 
 W, H = 1080, 1920
-RW, RH = 810, 1440          # render size, then upscale (free-tier CPU)
+RW = int(os.environ.get("CINE_RW", "810"))
+RH = int(os.environ.get("CINE_RH", "1440"))   # رندر أصغر وبعدين تكبير (CPU/ذاكرة الخطة المجانية)
 MARGIN = 86                 # 8% of width
 MAXW = W - 2 * MARGIN       # 908
 FPS = 24
@@ -24,7 +26,7 @@ TEXT_LUM = 0.93
 SCENE_MIN, SCENE_MAX = 3.5, 4.5
 MIN_MOTION = 5.0
 MIN_CONTRAST = 4.5
-MAX_SCENES = 7
+MAX_SCENES = int(os.environ.get("CINE_MAX_SCENES", "6"))
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
@@ -44,6 +46,15 @@ TAG_FALLBACK = ["moody night", "street lamp night", "ocean night waves", "fog fo
 
 def _run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def peak_mb():
+    """أعلى ذاكرة استخدمتها العملية (ميجا) — لقياس الضغط على السيرفر."""
+    try:
+        import resource
+        return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
+    except Exception:  # noqa: BLE001
+        return -1.0
 
 
 def ffmpeg_exe():
@@ -317,6 +328,8 @@ def render_scene(clip, ss, dur, txt, hook, out, work):
     layer.save(png)
     comp = Image.alpha_composite(frame.convert("RGBA"), layer)
     comp.convert("RGB").save(os.path.join(work, "cmp_%s.png" % os.path.basename(out)))
+    del comp, layer, frame
+    gc.collect()
 
     vf = ("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d,"
           "zoompan=z='min(1.0+0.0011*on,1.08)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
@@ -409,13 +422,20 @@ def mux(video, audio, out):
 
 
 # ---------------------------------------------------------------- gate
-def _text_mask(cmp_path, raw_path):
+def _text_mask(cmp_path, raw_path, scale=1.0):
     """قناع الحروف: بكسلات فاتحة في صورة النص، واتغيرت عن الخلفية الأصلية.
 
     كده السكرم المتدرّج مش بيتحسب نص، ومحتوى اللقطة الفاتح مش بيتحسب نص.
     """
-    cmp_arr = np.asarray(Image.open(cmp_path).convert("RGB")).astype(np.float32)
-    raw_arr = np.asarray(Image.open(raw_path).convert("RGB")).astype(np.float32)
+    c_im = Image.open(cmp_path).convert("RGB")
+    r_im = Image.open(raw_path).convert("RGB")
+    if scale != 1.0:
+        size = (int(c_im.width / scale), int(c_im.height / scale))
+        c_im = c_im.resize(size)
+        r_im = r_im.resize(size)
+    cmp_arr = np.asarray(c_im, dtype=np.float32)
+    raw_arr = np.asarray(r_im, dtype=np.float32)
+    del c_im, r_im
     lum = 0.299 * cmp_arr[:, :, 0] + 0.587 * cmp_arr[:, :, 1] + 0.114 * cmp_arr[:, :, 2]
     raw_lum = 0.299 * raw_arr[:, :, 0] + 0.587 * raw_arr[:, :, 1] + 0.114 * raw_arr[:, :, 2]
     # الحروف أفتح بكتير من الخلفية؛ السكرم بيغمّق، فمش هيتحسب نص
@@ -436,8 +456,15 @@ def verify(mp4, scenes, work, log=print):
         frame = os.path.join(work, "gate_%d.png" % s["i"])
         _run([ffmpeg_exe(), "-v", "error", "-y", "-ss", str(mid), "-i", mp4,
               "-frames:v", "1", frame])
-        arr = np.asarray(Image.open(frame).convert("RGB")).astype(np.float32) if os.path.exists(frame) else None
-        mask = (_text_mask(s["cmp"], s["raw"])
+        scale = 3.0
+        if os.path.exists(frame):
+            im_small = Image.open(frame).convert("RGB")
+            im_small = im_small.resize((int(im_small.width / scale), int(im_small.height / scale)))
+            arr = np.asarray(im_small, dtype=np.float32)
+            del im_small
+        else:
+            arr = None
+        mask = (_text_mask(s["cmp"], s["raw"], scale)
                 if s.get("cmp") and s.get("raw") and os.path.exists(s["cmp"]) and os.path.exists(s["raw"])
                 else None)
         row = {"scene": s["i"], "dur": s["dur"], "motion": s["motion"]}
@@ -447,8 +474,9 @@ def verify(mp4, scenes, work, log=print):
             ys, xs = np.where(mask)
             x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
             row.update({"x0": x0, "x1": x1, "y_pct": round(y0 / H * 100, 1)})
-            if x0 < MARGIN - 4 or x1 > W - MARGIN + 4:
-                problems.append("مشهد %d: النص بره الهامش (%d..%d)" % (s["i"] + 1, x0, x1))
+            mx0, mx1 = x0 * scale, x1 * scale
+            if mx0 < MARGIN - 6 or mx1 > W - MARGIN + 6:
+                problems.append("مشهد %d: النص بره الهامش (%d..%d)" % (s["i"] + 1, int(mx0), int(mx1)))
             crop = arr[y0:y1 + 1, x0:x1 + 1]
             sub = mask[y0:y1 + 1, x0:x1 + 1]
             lum = 0.299 * crop[:, :, 0] + 0.587 * crop[:, :, 1] + 0.114 * crop[:, :, 2]
