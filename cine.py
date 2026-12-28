@@ -337,9 +337,10 @@ def render_scene(clip, ss, dur, txt, hook, out, work):
           "eq=contrast=1.07:brightness=-0.015:saturation=0.90:gamma=0.94,"
           "colorbalance=rs=.03:gs=.005:bs=-.03:rh=.05:gh=.015:bh=-.05,setsar=1[v]"
           % (RW, RH, RW, RH, FPS, RW, RH, FPS, W, H))
-    run = _run([ffmpeg_exe(), "-v", "error", "-y", "-ss", str(ss), "-t", str(dur), "-i", clip,
+    run = _run([ffmpeg_exe(), "-v", "error", "-y", "-threads", "1", "-filter_threads", "1",
+                "-ss", str(ss), "-t", str(dur), "-i", clip,
                 "-i", png, "-filter_complex", vf + ";[v][1:v]overlay=0:0", "-an",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", out])
+                "-threads", "1", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", out])
     if run.returncode != 0:
         raise RuntimeError("رندر المشهد فشل: " + run.stderr[-400:])
     return out, os.path.join(work, "cmp_%s.png" % os.path.basename(out)), raw
@@ -404,9 +405,10 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None)
         for s in scenes:
             fh.write("file '%s'\n" % s["file"])
     video = os.path.join(work, "video_only.mp4")
-    run = _run([ffmpeg_exe(), "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst,
+    run = _run([ffmpeg_exe(), "-v", "error", "-y", "-threads", "1", "-filter_threads", "1",
+                "-f", "concat", "-safe", "0", "-i", lst,
                 "-vf", "vignette=PI/4.8,noise=alls=8:allf=t+u,format=yuv420p", "-an",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", video])
+                "-threads", "1", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", video])
     if run.returncode != 0:
         raise RuntimeError("تركيب الفيديو فشل: " + run.stderr[-400:])
     return video, scenes
