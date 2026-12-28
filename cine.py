@@ -410,40 +410,48 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None)
         g = Image.effect_noise((W, H), 22).convert("L").point(lambda v: 128 + (v - 128) // 3)
         g.convert("RGB").save(grain)
 
-    cmd = [ffmpeg_exe(), "-v", "error", "-y", "-threads", "1", "-filter_threads", "1"]
-    for s_ in scenes:
-        cmd += ["-ss", str(s_["start"]), "-t", str(s_["dur"]),
-                "-i", s_.get("src") or os.path.join(work, "clip_%s.mp4" % s_["clip"])]
-    for s_ in scenes:
-        cmd += ["-i", s_["layer"]]
-    cmd += ["-loop", "1", "-i", grain]
-
-    parts = []
+    # كل مشهد بيتعمل في ffmpeg صغير لوحده (ذاكرة قليلة) وبعدين دمج بـ copy
+    chunks = []
     for i, s_ in enumerate(scenes):
+        out_i = os.path.join(work, "scene_%02d.mp4" % i)
         if s_.get("prepped"):
-            parts.append("[%d:v]fps=%d,scale=%d:%d,setsar=1[v%d];[v%d][%d:v]overlay=0:0[o%d]"
-                         % (i, FPS, W, H, i, i, len(scenes) + i, i))
+            fc_i = ("[0:v]fps=%d,scale=%d:%d,setsar=1[v];[v][1:v]overlay=0:0[o];"
+                    "[o]vignette=PI/4.8[vg];"
+                    "[vg][2:v]blend=all_mode=overlay:all_opacity=0.10,format=yuv420p[out]"
+                    % (FPS, W, H))
         else:
-            parts.append(
-                "[%d:v]fps=%d,scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
+            fc_i = (
+                "[0:v]fps=%d,scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
                 "zoompan=z='min(1.0+0.0006*on,1.04)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
                 ":s=%dx%d:fps=%d,scale=%d:%d,"
                 "eq=contrast=1.07:brightness=-0.015:saturation=0.90:gamma=0.94,"
-                "colorbalance=rs=.03:gs=.005:bs=-.03:rh=.05:gh=.015:bh=-.05,setsar=1[v%d];"
-                "[v%d][%d:v]overlay=0:0[o%d]"
-                % (i, FPS, RW, RH, RW, RH, RW, RH, FPS, W, H, i, i, len(scenes) + i, i))
-    concat_in = "".join("[o%d]" % i for i in range(len(scenes)))
-    fc = (";".join(parts)
-          + ";%sconcat=n=%d:v=1:a=0[cat];[cat]vignette=PI/4.8[vg];"
-            "[vg][%d:v]blend=all_mode=overlay:all_opacity=0.10,format=yuv420p[v]"
-          % (concat_in, len(scenes), len(scenes) * 2))
+                "colorbalance=rs=.03:gs=.005:bs=-.03:rh=.05:gh=.015:bh=-.05,setsar=1[v];"
+                "[v][1:v]overlay=0:0[o];[o]vignette=PI/4.8[vg];"
+                "[vg][2:v]blend=all_mode=overlay:all_opacity=0.10,format=yuv420p[out]"
+                % (FPS, RW, RH, RW, RH, RW, RH, FPS, W, H))
+        cmd = [ffmpeg_exe(), "-v", "error", "-y", "-threads", "1", "-filter_threads", "1",
+               "-ss", str(s_["start"]), "-t", str(s_["dur"]),
+               "-i", s_.get("src") or os.path.join(work, "clip_%s.mp4" % s_["clip"]),
+               "-loop", "1", "-i", s_["layer"],
+               "-loop", "1", "-i", grain,
+               "-t", str(s_["dur"]), "-filter_complex", fc_i, "-map", "[out]", "-an",
+               "-threads", "1", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+               "-pix_fmt", "yuv420p", out_i]
+        run = _run(cmd)
+        if run.returncode != 0 or not os.path.exists(out_i):
+            raise RuntimeError("تركيب المشهد %d فشل: %s" % (i + 1, run.stderr[-400:]))
+        chunks.append(out_i)
+        log("مشهد %d اتعمل (%d/%d)" % (i + 1, i + 1, len(scenes)))
+
+    listing = os.path.join(work, "scenes.txt")
+    with open(listing, "w", encoding="utf-8") as fh:
+        for c in chunks:
+            fh.write("file '%s'\n" % c)
     video = os.path.join(work, "video_only.mp4")
-    total = round(sum(s_["dur"] for s_ in scenes), 2)
-    cmd += ["-t", str(total), "-filter_complex", fc, "-map", "[v]", "-an", "-threads", "1",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", video]
-    run = _run(cmd)
-    if run.returncode != 0:
-        raise RuntimeError("تركيب الفيديو فشل: " + run.stderr[-500:])
+    run = _run([ffmpeg_exe(), "-v", "error", "-y", "-f", "concat", "-safe", "0",
+                "-i", listing, "-c", "copy", "-movflags", "+faststart", video])
+    if run.returncode != 0 or not os.path.exists(video):
+        raise RuntimeError("دمج المشاهد فشل: " + run.stderr[-400:])
     return video, scenes
 
 
