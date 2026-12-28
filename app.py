@@ -1631,9 +1631,11 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
 
 
 @app.get("/api/scheduler")
-def api_scheduler(key: str = "", on: str = ""):
+def api_scheduler():
     """مفتاح إيقاف الجدولة. الافتراضي مقفول؛ on=1 يفتح، on=0 يقفل."""
-    if key != SETUP_KEY:
+    key = request.args.get("key", "")
+    on = request.args.get("on", "")
+    if not SETUP_KEY or key != SETUP_KEY:
         return {"ok": False, "error": "unauthorized"}
     if on == "":
         return {"ok": True, "on": bool(_kv_json_get(SCHED_FLAG_KEY).get("on"))}
