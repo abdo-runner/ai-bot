@@ -1462,24 +1462,33 @@ VIDEO_JOB_LIMIT = 900  # ١٥ دقيقة سقف لأي جوب فيديو
 
 
 def _voice_line(text: str, path: str, voice: str) -> bool:
-    """جملة واحدة بصوت إيدج مع إعادة محاولة وصوت بديل. True لو الملف اتكتب."""
+    """جملة واحدة بصوت إيدج، بمحاولات كتير وصوت بديل، وآخر حل gTTS. True لو الملف اتكتب."""
     import asyncio as _asyncio
+    import random as _random
     ai_mod = _holder.get("ai")
     loop = _holder.get("loop")
-    if ai_mod is None or loop is None or not hasattr(ai_mod, "edge_say"):
-        return False
-    plan = [voice, voice, voice, "ar-EG-SalmaNeural", "ar-EG-SalmaNeural"]
-    for attempt, name in enumerate(plan):
-        try:
-            audio = _asyncio.run_coroutine_threadsafe(
-                ai_mod.edge_say(text, name), loop).result(timeout=120)
-            if audio and len(audio) > 1500:
-                with open(path, "wb") as fh:
-                    fh.write(audio)
-                return True
-        except Exception as exc:  # noqa: BLE001
-            log(f"voice line {attempt + 1} failed ({name}): {type(exc).__name__}")
-        time.sleep(1 + attempt)
+    if ai_mod is not None and loop is not None and hasattr(ai_mod, "edge_say"):
+        plan = [voice, voice, voice, voice, "ar-EG-SalmaNeural",
+                "ar-EG-SalmaNeural", "ar-EG-SalmaNeural", voice]
+        for attempt, name in enumerate(plan):
+            try:
+                audio = _asyncio.run_coroutine_threadsafe(
+                    ai_mod.edge_say(text, name), loop).result(timeout=90)
+                if audio and len(audio) > 1500:
+                    with open(path, "wb") as fh:
+                        fh.write(audio)
+                    return True
+            except Exception as exc:  # noqa: BLE001
+                log(f"voice line {attempt + 1} failed ({name}): {type(exc).__name__}")
+            time.sleep(1.5 + attempt + _random.random() * 2)
+    try:
+        from gtts import gTTS
+        gTTS(text=text, lang="ar").save(path)
+        if os.path.exists(path) and os.path.getsize(path) > 1500:
+            log("voice line fell back to gTTS")
+            return True
+    except Exception as exc:  # noqa: BLE001
+        log(f"gTTS fallback failed: {type(exc).__name__}: {exc}")
     return False
 
 
