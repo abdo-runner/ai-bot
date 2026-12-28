@@ -1986,6 +1986,17 @@ def chat_command(bot: AsyncTeleBot) -> None:
     async def _(message: Message) -> None:
         text = (message.text or "").strip()
         low = text.lower()
+        if VIDEO_HOOK and wants_video(text):
+            await bot.send_message(
+                message.chat.id,
+                "تمام، بجهّز الفيديو دلوقتي (سكربت + صوت + مونتاج). "
+                "هبعتهولك هنا نفسه أول ما يخلص — حوالي دقيقة.")
+            try:
+                VIDEO_HOOK(text, message.chat.id)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("video hook failed")
+                await bot.send_message(message.chat.id, f"حصلت مشكلة في تشغيل الفيديو: {type(exc).__name__}")
+            return
         if any(intent in low for intent in CHANNEL_INTENTS):
             user = await get_user(message.from_user)
             link = channel_link(user.id)
@@ -2894,6 +2905,19 @@ def channel_link(user_id: int) -> str:
         return ""
     token = hmac.new(setup.encode(), f"chan:{user_id}".encode(), "sha256").hexdigest()[:32]
     return f"{pub}/data/{token}?u={user_id}"
+
+
+
+
+VIDEO_HOOK = None  # app.py بيربطها بدالة تشغيل الفيديو
+VIDEO_NOUNS = ("فيديو", "فديو", "ريلز", "شورت", "مقطع", "كليب")
+VIDEO_VERBS = ("اعمل", "أعمل", "انشئ", "أنشئ", "انشي", "عايز", "عاوز", "جهز", "جهّز",
+               "سجل", "سجّل", "طلع", "هات", "اعملي", "اعمللي")
+
+
+def wants_video(text: str) -> bool:
+    low = (text or "").lower()
+    return any(noun in low for noun in VIDEO_NOUNS) and any(verb in low for verb in VIDEO_VERBS)
 
 
 def register(bot: AsyncTeleBot) -> None:
