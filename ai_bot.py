@@ -2499,13 +2499,18 @@ def video_publish_handler(bot: AsyncTeleBot) -> None:
         if not (FB_PAGE_ID and FB_TOKEN):
             missing.append("فيسبوك")
         if missing:
-            await bot.send_message(
-                message.chat.id,
-                "استلمت الفيديو، بس لسه محتاج إذن على " + " و".join(missing) + " قبل ما ينزل.\n\n"
-                "مش هطلب منك باسورد هنا خالص: الإذن بيتعمل مرة واحدة بلينك موافقة من المتصفح، "
-                "والتوكن بيتحفظ في إعدادات الخادم مش في الشات، وتقدر تلغيه في أي وقت. "
-                "أنا بجهّز الإذن ده دلوقتي وهقولك أول ما يبقى جاهز.",
+            setup_key = os.getenv("SETUP_KEY", "").strip()
+            base = os.getenv("PUBLIC_URL", "").rstrip("/")
+            link = f"{base}/connect/youtube?key={setup_key}" if (setup_key and base) else ""
+            text = "استلمت الفيديو، بس محتاج إذن على " + " و".join(missing) + " الأول.\n\n"
+            if "يوتيوب" in missing and link:
+                text += "دوس على اللينك ده ووافق من حساب القناة مرة واحدة:\n" + link + "\n\n"
+            text += (
+                "ليه لينك ومش باسورد: أنا مش بطلب باسورد في الشات ولا بكتبه ولا ببعته، "
+                "الموافقة بتتعمل من صفحة جوجل نفسها، والتوكن بيتحفظ في إعدادات الخادم مش في المحادثة. "
+                "وتقدر تلغي الإذن في أي وقت من حساب جوجل ← الأمان ← التطبيقات المرتبطة."
             )
+            await bot.send_message(message.chat.id, text)
             return
         await bot.send_chat_action(chat_id=message.chat.id, action="upload_video")
         try:
