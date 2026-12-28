@@ -1563,7 +1563,7 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
                   daily: str | None = None) -> None:
     import time as _time
     job = VIDEO_JOBS[job_id]
-    if os.environ.get("VIDEO_RENDER_ENABLED", "0") != "1":
+    if os.environ.get("VIDEO_RENDER_ENABLED", "1") != "1":
         job.update(status="error",
                    error="رندر الفيديو مش متاح دلوقتي — بننقله لسيرفر أقوى. "
                          "جرّب تاني بعد شوية.")
