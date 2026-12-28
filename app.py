@@ -1098,14 +1098,18 @@ def _pillow_scene(path: str, title: str, index: int, font_path: str) -> None:
         draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(70, 90, 150), width=2)
     import textwrap
     try:
-        font = ImageFont.truetype(font_path, 44)
+        font = ImageFont.truetype(font_path, 46)
     except Exception:  # noqa: BLE001
         font = ImageFont.load_default()
-    lines = []
-    for chunk in textwrap.wrap(" ".join(title.split())[:260], 20)[:9]:
-        lines.append(get_display(arabic_reshaper.reshape(chunk), base_dir="R"))
-    draw.multiline_text((56, 880), "\n".join(lines), font=font, fill=(240, 246, 255),
-                        spacing=18, align="right")
+    lines = textwrap.wrap(" ".join(title.split())[:260], 22)[:8]
+    y = 760
+    for chunk in lines:
+        try:
+            draw.text((664, y), chunk, font=font, fill=(240, 246, 255),
+                      anchor="ra", direction="rtl")
+        except Exception:  # noqa: BLE001
+            draw.text((56, y), chunk, font=font, fill=(240, 246, 255))
+        y += 62
     img.save(path)
 
 
