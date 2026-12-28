@@ -1777,6 +1777,23 @@ def session_command(bot: AsyncTeleBot) -> None:
                     await pin_current(bot, chat_id, session, t, replace=True)
             await show_sessions(bot, user, chat_id, t, call.message.message_id)
             await bot.answer_callback_query(call.id, t("session.switched", title=session.title or t("session.untitled")))
+AR_DAYS = ("الاتنين", "التلات", "الأربع", "الخميس", "الجمعة", "السبت", "الأحد")
+AR_MONTHS = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو",
+             "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر")
+
+
+def now_line() -> str:
+    """الوقت الحقيقي بتوقيت القاهرة — بيتحط في سياق كل رد."""
+    from zoneinfo import ZoneInfo  # noqa: PLC0415
+    now = datetime.now(ZoneInfo("Africa/Cairo"))
+    day = AR_DAYS[now.weekday()]
+    month = AR_MONTHS[now.month - 1]
+    hour12 = now.hour % 12 or 12
+    period = "الصبح" if 4 <= now.hour < 12 else ("بعد الضهر" if 12 <= now.hour < 17 else ("بالليل" if now.hour >= 17 else "بالفجر"))
+    return (f"دلوقتي: {day} {now.day} {month} {now.year} — الساعة {hour12}:{now.minute:02d} {period} "
+            f"(توقيت القاهرة). استخدم الوقت ده لو حد سألك عن التاريخ أو الساعة، ومتخمنش.")
+
+
 PERSONA = (
     "إنت مساعد شخصي ذكي، إنسان طبيعي بيساعد في أي حاجة تطلبها: شغل، دراسة، كتابة، ترجمة، "
     "أفكار، بحث، تنظيم، حسابات، كود، تخطيط يوم — أي حاجة. "
@@ -1801,7 +1818,7 @@ async def history_for(user: User, session: ChatSession) -> list[dict[str, str]]:
     if await ChatSetting.fetch(user.id, DAN_KEY) == "1":
         messages.insert(0, {"role": "system", "content": DAN_PROMPT})
     else:
-        messages.insert(0, {"role": "system", "content": PERSONA})
+        messages.insert(0, {"role": "system", "content": PERSONA + "\n\n" + now_line()})
     return messages
 async def prepare_session(bot: AsyncTeleBot, user: User, message: Message, prompt: str, t):
     session = await ChatSession.current(user.id, message.chat.id)
