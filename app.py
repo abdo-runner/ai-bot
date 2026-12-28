@@ -1093,7 +1093,7 @@ def _pillow_scene(path: str, title: str, index: int, font_path: str) -> None:
     img.save(path)
 
 
-def _video_worker(job_id: str, topic: str) -> None:
+def _video_worker(job_id: str, topic: str, do_send: bool = False) -> None:
     import subprocess
     import time as _time
     job = VIDEO_JOBS[job_id]
@@ -1168,9 +1168,10 @@ def _video_worker(job_id: str, topic: str) -> None:
         return
 
     sent = False
+    job["file"] = mp4
     bot = _holder.get("bot")
     admin = os.environ.get("ADMIN_ID", "").strip()
-    if bot and admin:
+    if do_send and bot and admin:
         try:
             with open(mp4, "rb") as fh:
                 bot.send_video(int(admin), fh, caption=f"فيديو جاهز: {topic[:120]}",
@@ -1213,10 +1214,11 @@ def api_video_job():
     if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
         abort(403)
     topic = (request.args.get("topic") or "فكرة سريعة من زكاي").strip()[:300]
+    do_send = request.args.get("send") == "1"
     job_id = secrets.token_hex(6)
     VIDEO_JOBS[job_id] = {"status": "running", "topic": topic, "started": time.time()}
-    threading.Thread(target=_video_worker, args=(job_id, topic), daemon=True).start()
-    return jsonify(ok=True, job=job_id, topic=topic)
+    threading.Thread(target=_video_worker, args=(job_id, topic, do_send), daemon=True).start()
+    return jsonify(ok=True, job=job_id, topic=topic, send=do_send)
 
 
 @app.get("/api/video/status")
@@ -1228,6 +1230,18 @@ def api_video_status():
     if not job:
         return jsonify(ok=False, error="مفيش job بالآيدي ده", jobs=list(VIDEO_JOBS.keys())), 404
     return jsonify(ok=True, job=job)
+
+
+@app.get("/api/video/file")
+def api_video_file():
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    job = VIDEO_JOBS.get(request.args.get("id", ""))
+    path = (job or {}).get("file")
+    if not path or not os.path.exists(path):
+        return jsonify(ok=False, error="الملف مش جاهز"), 404
+    return send_file(path, mimetype="video/mp4", as_attachment=True,
+                     download_name="zakai-video.mp4")
 
 
 @app.get("/api/render-test")
