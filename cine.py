@@ -401,7 +401,8 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None)
         scenes.append({"i": i, "clip": cand["id"], "url": cand["url"], "start": ss,
                        "dur": durations[i], "motion": round(mv, 2), "text": lines[i],
                        "lum": round(lum, 1), "cmp": cmp_path, "raw": raw_path,
-                       "layer": layer_png, "prepped": local.startswith(PREP_DIR)})
+                       "layer": layer_png, "prepped": local.startswith(PREP_DIR),
+                       "src": local})
         log("مشهد %d: %s حركة %.2f مدة %.2f" % (i + 1, cand["id"], mv, durations[i]))
 
     grain = os.path.join(work, "grain.png")
@@ -412,7 +413,7 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None)
     cmd = [ffmpeg_exe(), "-v", "error", "-y", "-threads", "1", "-filter_threads", "1"]
     for s_ in scenes:
         cmd += ["-ss", str(s_["start"]), "-t", str(s_["dur"]),
-                "-i", os.path.join(work, "clip_%s.mp4" % s_["clip"])]
+                "-i", s_.get("src") or os.path.join(work, "clip_%s.mp4" % s_["clip"])]
     for s_ in scenes:
         cmd += ["-i", s_["layer"]]
     cmd += ["-loop", "1", "-i", grain]
