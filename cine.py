@@ -319,8 +319,10 @@ def split_script(script, n=None):
 
 
 # ---------------------------------------------------------------- render
-def render_scene(clip, ss, dur, txt, hook, out, work):
-    raw = os.path.join(work, "raw_%s.png" % os.path.basename(out))
+def render_still(clip, ss, dur, txt, hook, work):
+    """فريم مرجعي + طبقة النص — البوابة بتقيس عليهم، والفيديو بيتعمل في تمريرة واحدة."""
+    tag = "%s_%.2f_%d" % (os.path.basename(clip).replace(".mp4", ""), ss, int(dur * 100))
+    raw = os.path.join(work, "raw_%s.png" % tag)
     run = _run([ffmpeg_exe(), "-v", "error", "-y", "-ss", str(ss + dur / 2), "-i", clip,
                 "-frames:v", "1", "-vf",
                 "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d" % (W, H, W, H), raw])
@@ -328,30 +330,22 @@ def render_scene(clip, ss, dur, txt, hook, out, work):
         raise RuntimeError("قراءة اللقطة فشلت: " + run.stderr[-300:])
     frame = Image.open(raw).convert("RGB")
     layer = text_overlay(frame, txt, hook)
-    png = os.path.join(work, "txt_%s.png" % os.path.basename(out))
+    png = os.path.join(work, "txt_%s.png" % tag)
     layer.save(png)
     comp = Image.alpha_composite(frame.convert("RGBA"), layer)
-    comp.convert("RGB").save(os.path.join(work, "cmp_%s.png" % os.path.basename(out)))
+    cmp_path = os.path.join(work, "cmp_%s.png" % tag)
+    comp.convert("RGB").save(cmp_path)
     del comp, layer, frame
     gc.collect()
-
-    vf = ("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d,"
-          "zoompan=z='min(1.0+0.0011*on,1.08)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-          ":s=%dx%d:fps=%d,scale=%d:%d,"
-          "eq=contrast=1.07:brightness=-0.015:saturation=0.90:gamma=0.94,"
-          "colorbalance=rs=.03:gs=.005:bs=-.03:rh=.05:gh=.015:bh=-.05,setsar=1[v]"
-          % (RW, RH, RW, RH, FPS, RW, RH, FPS, W, H))
-    run = _run([ffmpeg_exe(), "-v", "error", "-y", "-threads", "1", "-filter_threads", "1",
-                "-ss", str(ss), "-t", str(dur), "-i", clip,
-                "-i", png, "-filter_complex", vf + ";[v][1:v]overlay=0:0", "-an",
-                "-threads", "1", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", out])
-    if run.returncode != 0:
-        raise RuntimeError("رندر المشهد فشل: " + run.stderr[-400:])
-    return out, os.path.join(work, "cmp_%s.png" % os.path.basename(out)), raw
+    return cmp_path, raw, png
 
 
 def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None):
-    """يبني الفيديو ويرجّع (mp4, scenes_meta). بيرمي استثناء لو مفيش لقطات كفاية."""
+    """يبني الفيديو في تمريرة ffmpeg واحدة (إنكوder واحد بدل ستة) ويرجّع (mp4, scenes).
+
+    كل مشهد: قص + سكيل + Ken Burns + جرّيد + overlay النص، وبعدين concat لكل المشاهد
+    + فينييت + حبيبات، في نفس الأمر — أسرع بكتير على CPU ضعيف.
+    """
     os.makedirs(work, exist_ok=True)
     tags = tags_for(topic, script)
     n_scenes = max(3, min(MAX_SCENES, len(split_script(script))))
@@ -390,31 +384,47 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None)
                 if mv < MIN_MOTION:
                     log("لقطة مرفوضة (حركة %.2f): %s" % (mv, cand["id"]))
                     continue
-                chosen = (cand, local, ss, mv)
+                chosen = (cand, local, ss, mv, lum)
                 break
             except Exception as exc:  # noqa: BLE001
                 log("لقطة فشلت: %s (%s)" % (cand["id"], exc))
         if not chosen:
             raise RuntimeError("مفيش لقطة مقبولة للمشهد %d" % (i + 1))
-        cand, local, ss, mv = chosen
-        out = os.path.join(work, "scene_%d.mp4" % i)
-        out, cmp_png, raw_png = render_scene(local, ss, durations[i], lines[i], i == 0, out, work)
+        cand, local, ss, mv, lum = chosen
+        cmp_path, raw_path, layer_png = render_still(local, ss, durations[i], lines[i], i == 0, work)
         scenes.append({"i": i, "clip": cand["id"], "url": cand["url"], "start": ss,
                        "dur": durations[i], "motion": round(mv, 2), "text": lines[i],
-                       "lum": round(lum, 1), "file": out, "cmp": cmp_png, "raw": raw_png})
+                       "lum": round(lum, 1), "cmp": cmp_path, "raw": raw_path,
+                       "layer": layer_png})
         log("مشهد %d: %s حركة %.2f مدة %.2f" % (i + 1, cand["id"], mv, durations[i]))
 
-    lst = os.path.join(work, "list.txt")
-    with open(lst, "w", encoding="utf-8") as fh:
-        for s in scenes:
-            fh.write("file '%s'\n" % s["file"])
+    cmd = [ffmpeg_exe(), "-v", "error", "-y", "-threads", "1", "-filter_threads", "1"]
+    for s_ in scenes:
+        cmd += ["-ss", str(s_["start"]), "-t", str(s_["dur"]),
+                "-i", os.path.join(work, "clip_%s.mp4" % s_["clip"])]
+    for s_ in scenes:
+        cmd += ["-i", s_["layer"]]
+
+    parts = []
+    for i, s_ in enumerate(scenes):
+        parts.append(
+            "[%d:v]fps=%d,scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
+            "zoompan=z='min(1.0+0.0011*on,1.08)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            ":s=%dx%d:fps=%d,scale=%d:%d,"
+            "eq=contrast=1.07:brightness=-0.015:saturation=0.90:gamma=0.94,"
+            "colorbalance=rs=.03:gs=.005:bs=-.03:rh=.05:gh=.015:bh=-.05,setsar=1[v%d];"
+            "[v%d][%d:v]overlay=0:0[o%d]"
+            % (i, FPS, RW, RH, RW, RH, RW, RH, FPS, W, H, i, i, len(scenes) + i, i))
+    concat_in = "".join("[o%d]" % i for i in range(len(scenes)))
+    fc = ";".join(parts) + ";%sconcat=n=%d:v=1:a=0[cat];[cat]vignette=PI/4.8,noise=alls=8:allf=t+u,format=yuv420p[v]" % (
+        concat_in, len(scenes))
+
     video = os.path.join(work, "video_only.mp4")
-    run = _run([ffmpeg_exe(), "-v", "error", "-y", "-threads", "1", "-filter_threads", "1",
-                "-f", "concat", "-safe", "0", "-i", lst,
-                "-vf", "vignette=PI/4.8,noise=alls=8:allf=t+u,format=yuv420p", "-an",
-                "-threads", "1", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", video])
+    cmd += ["-filter_complex", fc, "-map", "[v]", "-an", "-threads", "1",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", video]
+    run = _run(cmd)
     if run.returncode != 0:
-        raise RuntimeError("تركيب الفيديو فشل: " + run.stderr[-400:])
+        raise RuntimeError("تركيب الفيديو فشل: " + run.stderr[-500:])
     return video, scenes
 
 
