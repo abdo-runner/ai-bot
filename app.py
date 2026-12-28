@@ -98,6 +98,46 @@ def _import_bot_module():
     return module
 
 
+DAILY_GREETING_TEXT = "أهلاً بيك 👋 عايز نساعدك في حاجة؟"
+DAILY_GREETING_KEY = "daily_greeting_last"
+
+
+async def _daily_greeting(bot, ai) -> None:
+    """رسالة واحدة كل يوم الساعة ١٠ الصبح بتوقيت القاهرة لكل مستخدم، من غير تكرار."""
+    import zoneinfo
+    tz = zoneinfo.ZoneInfo("Africa/Cairo")
+    log("daily greeting task started")
+    while True:
+        try:
+            now = datetime.now(tz)
+            if now.hour >= 10:
+                today = now.date().isoformat()
+                row = await ai.KeyValue.get(key=DAILY_GREETING_KEY)
+                if row is None or (row.value or "") != today:
+                    users = await ai.User.filter()
+                    sent = skipped = 0
+                    for user in users:
+                        if getattr(user, "is_banned", 0):
+                            skipped += 1
+                            continue
+                        try:
+                            await bot.send_message(user.id, DAILY_GREETING_TEXT)
+                            sent += 1
+                        except Exception as exc:  # noqa: BLE001
+                            skipped += 1
+                            log(f"daily greeting skipped {user.id}: {type(exc).__name__}")
+                        await asyncio.sleep(0.06)
+                    if row is None:
+                        await ai.KeyValue.create(key=DAILY_GREETING_KEY, value=today)
+                    else:
+                        row.value = today
+                        await row.save()
+                    log(f"daily greeting sent={sent} skipped={skipped} date={today}")
+        except Exception as exc:  # noqa: BLE001
+            log("daily greeting error: " + f"{type(exc).__name__}: {exc}")
+        await asyncio.sleep(60)
+
+
 def _boot() -> None:
     """يتشغّل في thread جوه عملية الخدمة: يعمل loop جديد + بوت + يحمّل الملف الأصلي."""
     loop = asyncio.new_event_loop()
@@ -150,6 +190,7 @@ def _boot() -> None:
                 await asyncio.sleep(1)
 
         loop.create_task(_heartbeat())
+        loop.create_task(_daily_greeting(bot, ai))
         log("loop.run_forever() starting")
     except Exception as exc:  # noqa: BLE001
         _holder["error"] = f"{type(exc).__name__}: {exc}"

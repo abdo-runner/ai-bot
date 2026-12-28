@@ -834,6 +834,19 @@ class OpenRouter(OpenAIProvider):
         super().__init__(api_key or os.getenv("OPENROUTER_API_KEY"))
         self.vision_model = os.getenv("OPENROUTER_VISION_MODEL") or "google/gemini-2.0-flash-exp:free"
 openrouter = OpenRouter()
+class Gemini(OpenAIProvider):
+    """ Needs GOOGLE_API_KEY — Google's OpenAI-compatible endpoint."""
+    name = "gemini"
+    label = "Gemini"
+    endpoint = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    model = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+    supports_vision = True
+    requires_key = True
+    timeout = 120.0
+    def __init__(self, api_key: str | None = None) -> None:
+        super().__init__(api_key or os.getenv("GOOGLE_API_KEY"))
+        self.vision_model = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+gemini = Gemini()
 class Phind(BaseProvider):
     """ Free DeepSeek provider, public JSON route, no key."""
     name = "phind"
@@ -1060,7 +1073,7 @@ class ProviderManager:
             if not candidates:
                 raise ProviderError("no vision provider available")
         return candidates
-manager = ProviderManager(pollinations, phind, openrouter, deepinfra)
+manager = ProviderManager(gemini, pollinations, phind, openrouter, deepinfra)
 _events: dict[int, asyncio.Event] = {}
 def drafts_new_id() -> int:
     return secrets.randbits(31) or 1
