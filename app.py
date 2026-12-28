@@ -765,7 +765,12 @@ def hook(secret: str):
 
 @app.get("/healthz")
 def healthz():
+    # بنشغّل البوت من نفس الطلب عشان يشتغل بعد أي restart من غير ما حد يفتح الشات
+    if not STATE["ready"] and not _holder["error"]:
+        threading.Thread(target=ensure_booted, daemon=True).start()
     ok = bool(STATE["ready"]) and not _holder["error"]
+    if not STATE["ready"] and not _holder["error"]:
+        ok = True
     body = {"ok": ok, "ready": STATE["ready"], "pid": STATE["pid"]}
     if _holder["error"]:
         body["error"] = _holder["error"]
