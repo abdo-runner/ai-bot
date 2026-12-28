@@ -2795,19 +2795,21 @@ async def edge_say(text: str, voice: str) -> bytes:
     import tempfile  # noqa: PLC0415
 
     out = b""
+    fallback = "ar-EG-SalmaNeural" if voice != "ar-EG-SalmaNeural" else "ar-EG-ShakirNeural"
     for chunk in _chunk_text(text):
-        for attempt in range(3):
+        for attempt in range(5):
+            use_voice = voice if attempt < 3 else fallback
             path = os.path.join(tempfile.gettempdir(), f"tts-{secrets.token_hex(4)}.mp3")
             try:
-                await edge_tts.Communicate(chunk, voice, rate="-12%", pitch="-2Hz").save(path)
+                await edge_tts.Communicate(chunk, use_voice, rate="-12%", pitch="-2Hz").save(path)
                 with open(path, "rb") as fh:
                     data = fh.read()
                 if len(data) > 1000:
                     out += data
                     break
             except Exception as exc:  # noqa: BLE001
-                logger.warning(f"edge-tts chunk failed ({attempt + 1}): {exc}")
-                await asyncio.sleep(1)
+                logger.warning(f"edge-tts chunk failed ({attempt + 1}, {use_voice}): {exc}")
+                await asyncio.sleep(min(2 ** attempt, 12))
             finally:
                 with suppress(Exception):
                     os.remove(path)
