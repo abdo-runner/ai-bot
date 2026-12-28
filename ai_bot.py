@@ -61,6 +61,7 @@ os.environ["6086711056"] = _adm if _adm.isdigit() else ""
 os.environ.setdefault("DATABASE_PATH", os.path.join(HERE, "bot.db"))
 os.environ.setdefault("DEFAULT_LANGUAGE", "ar")
 import aiohttp
+import hmac
 import urllib.request
 import asyncio
 import base64
@@ -1983,7 +1984,17 @@ def chat_command(bot: AsyncTeleBot) -> None:
         content_types=["text"],
     )
     async def _(message: Message) -> None:
-        await respond(message, (message.text or "").strip())
+        text = (message.text or "").strip()
+        low = text.lower()
+        if any(intent in low for intent in CHANNEL_INTENTS):
+            user = await get_user(message.from_user)
+            link = channel_link(user.id)
+            if link:
+                await bot.send_message(
+                    message.chat.id,
+                    "تمام. حط بيانات قناتك من اللينك ده — مش محتاج تكتب أي باسورد هنا:\n" + link)
+                return
+        await respond(message, text)
 def dan_mode_command(bot: AsyncTeleBot) -> None:
     @bot.message_handler(commands=["danmode"])
     async def _(message: Message) -> None:
@@ -2641,12 +2652,72 @@ def video_publish_handler(bot: AsyncTeleBot) -> None:
 
 VOICE_KEY = "voice"
 DEFAULT_VOICE = "ar-EG-ShakirNeural"
-VOICE_CHOICES = {
-    "شكير": "ar-EG-ShakirNeural",
-    "راجل": "ar-EG-ShakirNeural",
-    "سلمى": "ar-EG-SalmaNeural",
-    "ست": "ar-EG-SalmaNeural",
+
+# (لغة/بلد) → (صوت راجل، صوت ست)
+VOICE_MAP: dict[str, tuple[str, str]] = {
+    "ar-eg": ("ar-EG-ShakirNeural", "ar-EG-SalmaNeural"),
+    "ar-sa": ("ar-SA-HamedNeural", "ar-SA-ZariyahNeural"),
+    "ar-ae": ("ar-AE-HamdanNeural", "ar-AE-FatimaNeural"),
+    "ar": ("ar-EG-ShakirNeural", "ar-EG-SalmaNeural"),
+    "en-us": ("en-US-GuyNeural", "en-US-AriaNeural"),
+    "en-gb": ("en-GB-RyanNeural", "en-GB-SoniaNeural"),
+    "en": ("en-US-GuyNeural", "en-US-AriaNeural"),
+    "fr": ("fr-FR-HenriNeural", "fr-FR-DeniseNeural"),
+    "de": ("de-DE-ConradNeural", "de-DE-KatjaNeural"),
+    "es": ("es-ES-AlvaroNeural", "es-ES-ElviraNeural"),
+    "tr": ("tr-TR-AhmetNeural", "tr-TR-EmelNeural"),
+    "ur": ("ur-PK-AsadNeural", "ur-PK-UzmaNeural"),
 }
+
+EGY_MARKERS = ("إيه", "ايه", "ازاي", "إزاي", "خالص", "قوي", "دلوقتي", "كده", "علشان",
+               "عايز", "عاوز", "مش", "بتاع", "حاجة", "النهاردة", "بكرة", "لسه")
+GULF_MARKERS = ("وش", "ايش", "إيش", "كيف", "ابغى", "أبغى", "الحين", "شلون", "زين",
+                "عطني", "ياخي", "كذا", "مره", "حلو")
+
+VOICE_CHOICES = {
+    "شكير": "ar-EG-ShakirNeural", "راجل": "ar-EG-ShakirNeural",
+    "سلمى": "ar-EG-SalmaNeural", "ست": "ar-EG-SalmaNeural",
+    "حامد": "ar-SA-HamedNeural", "سعودي": "ar-SA-HamedNeural",
+    "زهرة": "ar-SA-ZariyahNeural",
+    "اماراتي": "ar-AE-HamdanNeural", "فاطمة": "ar-AE-FatimaNeural",
+    "انجليزي": "en-US-GuyNeural", "english": "en-US-GuyNeural",
+    "انجليزي ست": "en-US-AriaNeural",
+}
+
+
+def detect_locale(user: Any, text: str = "") -> str:
+    """يستنتج لغة/بلد المستخدم من نصه أولاً، وبعدها من تيليجرام/الإعدادات."""
+    low = (text or "")
+    egy_hits = sum(1 for marker in EGY_MARKERS if marker in low)
+    gulf_hits = sum(1 for marker in GULF_MARKERS if marker in low)
+    if egy_hits:
+        return "ar-eg"
+    if gulf_hits >= 2:
+        return "ar-sa"
+    lang = ""
+    try:
+        lang = (getattr(user, "language", None) or "").strip().lower()
+    except Exception:  # noqa: BLE001
+        lang = ""
+    if not lang:
+        try:
+            lang = (getattr(user, "language_code", None) or "").strip().lower()
+        except Exception:  # noqa: BLE001
+            lang = ""
+    if not lang:
+        lang = "ar-eg"
+    if lang in VOICE_MAP:
+        return lang
+    base = lang.split("-")[0]
+    return base if base in VOICE_MAP else "ar-eg"
+
+
+def voice_for(user: Any, text: str = "", female: bool = False) -> str:
+    """الاختيار اليدوي أولاً، وإلا صوت حسب لغة/بلد المستخدم."""
+    idx = 1 if female else 0
+    locale = detect_locale(user, text)
+    pair = VOICE_MAP.get(locale) or VOICE_MAP["ar"]
+    return pair[idx]
 
 
 def _chunk_text(text: str, size: int = 160) -> list[str]:
@@ -2700,7 +2771,8 @@ async def transcribe_voice(data: bytes, mime: str = "audio/ogg") -> str:
     key = os.environ.get("GOOGLE_API_KEY", "").strip()
     if not key:
         return ""
-    model = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
+    models = [os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip(),
+              "gemini-2.5-flash", "gemini-flash-latest"]
     payload = {
         "contents": [{"parts": [
             {"text": "حوّل الصوت ده لنص مكتوب بنفس لغته بالظبط، من غير أي تعليق أو إضافة. "
@@ -2710,14 +2782,25 @@ async def transcribe_voice(data: bytes, mime: str = "audio/ogg") -> str:
     }
 
     def run() -> str:
-        req = urllib.request.Request(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}",
-            data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            body = json.loads(resp.read().decode() or "{}")
-        parts = body["candidates"][0]["content"]["parts"]
-        return " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
+        last = ""
+        for model in models:
+            if not model:
+                continue
+            try:
+                req = urllib.request.Request(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}",
+                    data=json.dumps(payload).encode(),
+                    headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=90) as resp:
+                    body = json.loads(resp.read().decode() or "{}")
+                parts = body["candidates"][0]["content"]["parts"]
+                text = " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
+                if text:
+                    return text
+            except Exception as exc:  # noqa: BLE001
+                last = f"{type(exc).__name__}: {exc}"
+                logger.warning(f"transcribe model {model} failed: {last}")
+        return ""
 
     try:
         return await asyncio.to_thread(run)
@@ -2762,7 +2845,8 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
             return
         await ChatMessage.create(user_id=user.id, chat_id=message.chat.id,
                                  session_id=session.id, role="assistant", content=answer)
-        voice = await ChatSetting.fetch(user.id, VOICE_KEY, DEFAULT_VOICE) or DEFAULT_VOICE
+        saved = await ChatSetting.fetch(user.id, VOICE_KEY)
+        voice = saved or voice_for(message.from_user, text)
         audio = await edge_say(answer, voice)
         if audio:
             await bot.send_voice(message.chat.id, InputFile(io.BytesIO(audio), "zakai.mp3"))
@@ -2774,9 +2858,13 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         user = await get_user(message.from_user)
         arg = extract_arguments(message.text).strip()
         if not arg:
-            current = await ChatSetting.fetch(user.id, VOICE_KEY, DEFAULT_VOICE)
-            await bot.send_message(message.chat.id,
-                                   f"صوتك الحالي: {current}\nتغيّره بـ /voice شكير أو /voice سلمى")
+            current = await ChatSetting.fetch(user.id, VOICE_KEY) or voice_for(message.from_user)
+            auto = voice_for(message.from_user)
+            await bot.send_message(
+                message.chat.id,
+                f"صوتك الحالي: {current}\n"
+                f"(الافتراضي حسب لغتك: {auto})\n"
+                "تغيّره بـ /voice شكير أو /voice سلمى أو /voice حامد أو /voice انجليزي")
             return
         chosen = None
         for name, v in VOICE_CHOICES.items():
@@ -2791,6 +2879,21 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         sample = await edge_say("أهلاً بيك، ده صوتي الجديد. قول لي محتاج إيه.", chosen)
         if sample:
             await bot.send_voice(message.chat.id, InputFile(io.BytesIO(sample), "voice.mp3"))
+
+
+
+
+CHANNEL_INTENTS = ("ادير قناتي", "إدارة قناتي", "دير قناتي", "عايزك تدير", "ادير القناة", "دير القناة")
+
+
+def channel_link(user_id: int) -> str:
+    """لينك آمن لصفحة بيانات القناة."""
+    setup = os.environ.get("SETUP_KEY", "").strip()
+    pub = os.environ.get("PUBLIC_URL", "").rstrip("/")
+    if not setup or not pub:
+        return ""
+    token = hmac.new(setup.encode(), f"chan:{user_id}".encode(), "sha256").hexdigest()[:32]
+    return f"{pub}/data/{token}?u={user_id}"
 
 
 def register(bot: AsyncTeleBot) -> None:
