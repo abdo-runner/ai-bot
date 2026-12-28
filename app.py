@@ -1566,6 +1566,7 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
         return
 
     job["steps"] = "voice"
+    job["peak_mb"] = cine.peak_mb()
     durations = []
     for i, line in enumerate(lines):
         mp3 = os.path.join(work, f"v{i}.mp3")
@@ -1575,6 +1576,7 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
             return
         durations.append(cine.media_dur(mp3))
 
+    job["peak_after_voice_mb"] = cine.peak_mb()
     mp4 = os.path.join(work, "final.mp4")
     ok, problems, metrics, scenes = False, [], [], []
     for attempt in (1, 2):
@@ -1591,7 +1593,9 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
             job.update(status="error", error=f"رندر: {exc}")
             _log_job("video", topic, "failed", str(exc)[:200])
             return
+        job["peak_after_render_mb"] = cine.peak_mb()
         ok, problems, metrics = cine.verify(mp4, scenes, work, log=log)
+        job["peak_after_gate_mb"] = cine.peak_mb()
         job["gate"] = {"ok": ok, "problems": problems, "scenes": metrics}
         if ok:
             break
