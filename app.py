@@ -1259,9 +1259,15 @@ def _pillow_scene(path: str, title: str, index: int, font_path: str) -> None:
         r = rnd.choice([1, 1, 1, 2])
         d.ellipse([x - r, y - r, x + r, y + r], fill=(255, 255, 255))
     mr = 68
-    d.ellipse([glow[0] - mr, glow[1] - mr, glow[0] + mr, glow[1] + mr], fill=(250, 246, 226))
-    d.ellipse([glow[0] - mr + int(mr * 0.5), glow[1] - mr - 14,
-               glow[0] + mr + int(mr * 0.9), glow[1] + mr - 14], fill=tuple(int(top[i] * 0.9 + bot[i] * 0.1) for i in range(3)))
+    mask = Image.new("L", (W, H), 0)
+    md = ImageDraw.Draw(mask)
+    md.ellipse([glow[0] - mr, glow[1] - mr, glow[0] + mr, glow[1] + mr], fill=255)
+    md.ellipse([glow[0] - mr + int(mr * 0.52), glow[1] - mr - int(mr * 0.20),
+                glow[0] + mr + int(mr * 0.92), glow[1] + mr - int(mr * 0.20)], fill=0)
+    mask = mask.filter(ImageFilter.GaussianBlur(1.2))
+    moon_layer = Image.new("RGB", (W, H), (250, 246, 226))
+    img = Image.composite(moon_layer, img, mask)
+    d = ImageDraw.Draw(img)
     dark = (6, 8, 16)
     y0 = int(H * (0.70 + (index % 3) * 0.02))
     d.rectangle([0, y0, W, H], fill=dark)
@@ -1291,28 +1297,53 @@ def _pillow_scene(path: str, title: str, index: int, font_path: str) -> None:
     img.alpha_composite(ov)
     img = img.convert("RGB")
     d = ImageDraw.Draw(img)
-    try:
-        font = ImageFont.truetype(font_path, 44)
-    except Exception:  # noqa: BLE001
-        font = ImageFont.load_default()
-    words = " ".join(title.split())[:180].split()
-    lines, cur = [], ""
-    for wd in words:
-        if len(cur) + len(wd) + 1 <= 20:
-            cur = (cur + " " + wd).strip()
-        else:
+    margin = 54
+    max_w = W - margin * 2
+    bottom_safe = H - 90
+    top_safe = 880
+    clean = re.sub(r"[^\u0600-\u06FF\s]", " ", " ".join(title.split()))[:200]
+    clean = " ".join(clean.split())
+    words = clean.split()
+    chosen = None
+    for size in range(46, 23, -2):
+        try:
+            font = ImageFont.truetype(font_path, size)
+        except Exception:  # noqa: BLE001
+            font = ImageFont.load_default()
+        lines, cur = [], ""
+        for wd in words:
+            probe = (cur + " " + wd).strip()
+            try:
+                wid = d.textlength(probe, font=font, direction="rtl")
+            except Exception:  # noqa: BLE001
+                wid = len(probe) * size * 0.55
+            if wid <= max_w:
+                cur = probe
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = wd
+        if cur:
             lines.append(cur)
-            cur = wd
-    if cur:
-        lines.append(cur)
-    lines = lines[:5]
-    y = H - 300
+        lead = int(size * 1.42)
+        block = lead * len(lines)
+        if len(lines) <= 4 and bottom_safe - block >= top_safe:
+            chosen = (font, lines, lead, block)
+            break
+    if chosen is None:
+        try:
+            font = ImageFont.truetype(font_path, 24)
+        except Exception:  # noqa: BLE001
+            font = ImageFont.load_default()
+        chosen = (font, words[:4] or [""], 34, 34 * min(4, max(1, len(words[:4]))))
+    font, lines, lead, block = chosen
+    y = bottom_safe - block
     for ln in lines:
         try:
-            d.text((W - 54, y), ln, font=font, fill=(244, 248, 255), anchor="ra", direction="rtl")
+            d.text((W - margin, y), ln, font=font, fill=(244, 248, 255), anchor="ra", direction="rtl")
         except Exception:  # noqa: BLE001
-            d.text((54, y), ln, font=font, fill=(244, 248, 255))
-        y += 62
+            d.text((margin, y), ln, font=font, fill=(244, 248, 255))
+        y += lead
     img.save(path)
 
 
@@ -1427,49 +1458,75 @@ def _gemini_meta(topic: str, script: str, hint: str = "") -> dict:
     return fallback
 
 
-VIDEO_JOB_LIMIT = 600  # ١٠ دقايق سقف لأي جوب فيديو
+VIDEO_JOB_LIMIT = 900  # ١٥ دقيقة سقف لأي جوب فيديو
+
+
+def _voice_line(text: str, path: str, voice: str) -> bool:
+    """جملة واحدة بصوت إيدج مع إعادة محاولة وصوت بديل. True لو الملف اتكتب."""
+    import asyncio as _asyncio
+    ai_mod = _holder.get("ai")
+    loop = _holder.get("loop")
+    if ai_mod is None or loop is None or not hasattr(ai_mod, "edge_say"):
+        return False
+    plan = [voice, voice, voice, "ar-EG-SalmaNeural", "ar-EG-SalmaNeural"]
+    for attempt, name in enumerate(plan):
+        try:
+            audio = _asyncio.run_coroutine_threadsafe(
+                ai_mod.edge_say(text, name), loop).result(timeout=120)
+            if audio and len(audio) > 1500:
+                with open(path, "wb") as fh:
+                    fh.write(audio)
+                return True
+        except Exception as exc:  # noqa: BLE001
+            log(f"voice line {attempt + 1} failed ({name}): {type(exc).__name__}")
+        time.sleep(1 + attempt)
+    return False
+
+
+def _scene_audio(scenes, work):
+    """صوت واحد: كل جملة مظبوطة على مدة مشهدها، وبعدها loudnorm."""
+    import cine
+    parts = []
+    for s in scenes:
+        wav = os.path.join(work, "a%d.wav" % s["i"])
+        cine.fit_audio(os.path.join(work, "v%d.mp3" % s["i"]), s["dur"], wav)
+        parts.append(wav)
+    alist = os.path.join(work, "alist.txt")
+    with open(alist, "w") as fh:
+        for item in parts:
+            fh.write("file '%s'\n" % item)
+    out = os.path.join(work, "voice.m4a")
+    run = cine._run([cine.ffmpeg_exe(), "-v", "error", "-y", "-f", "concat", "-safe", "0",
+                     "-i", alist, "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-ar", "48000",
+                     "-ac", "2", out])
+    if run.returncode != 0:
+        raise RuntimeError("تجهيز الصوت فشل: " + run.stderr[-300:])
+    return out
 
 
 def _video_worker(job_id: str, topic: str, do_send: bool = False,
                   chat_id: int | None = None, kind: str | None = None,
                   daily: str | None = None) -> None:
-    import subprocess
     import time as _time
     job = VIDEO_JOBS[job_id]
-    job["status"] = "running"
-    job["queue_pos"] = 0
+    job.update(status="running", queue_pos=0)
     started = job["started"]
     _log_job("video", topic, "running")
 
     def _watchdog(job=job, topic=topic):
         _time.sleep(VIDEO_JOB_LIMIT)
         if job.get("status") in ("queued", "running"):
-            job.update(status="error", error="timeout: الجوب عدّى ١٠ دقايق من غير نتيجة")
+            job.update(status="error", error="timeout: الجوب عدّى السقف الزمني")
             _log_job("video", topic, "failed", "watchdog timeout")
-            try:
-                _queue_persist()
-            except Exception:  # noqa: BLE001
-                pass
 
     threading.Thread(target=_watchdog, daemon=True).start()
+
     try:
-        from gtts import gTTS
-        import imageio_ffmpeg
-        from PIL import Image
+        import cine
     except Exception as exc:  # noqa: BLE001
-        job.update(status="error", error=f"imports: {type(exc).__name__}: {exc}")
+        job.update(status="error", error=f"cine: {type(exc).__name__}: {exc}")
         _log_job("video", topic, "failed", str(exc))
         return
-
-    work = str(WORKSPACE)
-    font_path = os.path.join(work, "NotoNaskhArabic.ttf")
-    if not os.path.exists(font_path):
-        try:
-            urllib.request.urlretrieve(
-                "https://github.com/google/fonts/raw/main/ofl/notonaskharabic/NotoNaskhArabic%5Bwght%5D.ttf",
-                font_path)
-        except Exception as exc:  # noqa: BLE001
-            log(f"font download failed: {exc}")
 
     spec = _content_spec(kind)
     job["kind"] = kind or ""
@@ -1478,141 +1535,112 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
     meta = _gemini_meta(topic, script, spec.get("hint", ""))
     job["meta"] = meta
 
-    scenes = []
-    model_used = ""
-    total = int(spec.get("scenes", 3))
-    img_ok = bool(GOOGLE_KEY)
-    for i in range(total):
-        if _time.time() - started > VIDEO_JOB_LIMIT:
-            job.update(status="error", error="timeout: الفيديو عدّى ١٠ دقايق قبل ما يخلص")
-            _log_job("video", topic, "failed", "timeout in scenes")
-            return
-        prompt = (f"صورة خلفية عمودية، {spec.get('style', '')}، عن موضوع: {topic}. "
-                  f"مشهد رقم {i + 1} من {total}، مساحة فاضية للنص في النص.")
-        path = os.path.join(work, f"vid-{job_id}-{i}.png")
-        used = _gen_image(prompt, path) if img_ok else ""
-        if used:
-            model_used = used
-            scenes.append(path)
-        else:
-            img_ok = False  # مفيش مفتاح صور شغال — كمّل بمشاهد مرسومة بالكود
-            _pillow_scene(path, script if i == 0 else topic, i, font_path)
-            scenes.append(path)
-    job["image_model"] = model_used or "pillow"
-
-    mp3 = os.path.join(work, f"vid-{job_id}.mp3")
-    listfile = os.path.join(work, f"vid-{job_id}.txt")
-    mp4 = os.path.join(work, f"vid-{job_id}.mp4")
+    work = os.path.join(str(WORKSPACE), f"vid-{job_id}")
     try:
-        done_voice = False
-        ai_mod = _holder.get("ai")
-        loop = _holder.get("loop")
-        if ai_mod is not None and loop is not None and hasattr(ai_mod, "edge_say"):
-            try:
-                import asyncio as _asyncio
-                audio = _asyncio.run_coroutine_threadsafe(
-                    ai_mod.edge_say(script, spec.get("voice", "ar-EG-ShakirNeural")), loop
-                ).result(timeout=180)
-                if audio and len(audio) > 1000:
-                    with open(mp3, "wb") as fh:
-                        fh.write(audio)
-                    done_voice = True
-            except Exception as exc:  # noqa: BLE001
-                log(f"edge voice in video failed: {type(exc).__name__}: {exc}")
-        if not done_voice:
-            box: dict = {}
-
-            def _gt(script=script, mp3=mp3, box=box):
-                try:
-                    gTTS(text=script, lang="ar").save(mp3)
-                    box["ok"] = True
-                except Exception as exc:  # noqa: BLE001
-                    box["err"] = f"{type(exc).__name__}: {exc}"
-
-            th = threading.Thread(target=_gt, daemon=True)
-            th.start()
-            th.join(45)
-            if not box.get("ok"):
-                job.update(status="error",
-                           error="الصوت فشل: edge-tts مرفوض من السيرفر وgTTS مش بيرد")
-                _log_job("video", topic, "failed", "tts failed: " + str(box.get("err", "timeout")))
-                return
-        with open(listfile, "w", encoding="utf-8") as fh:
-            for path in scenes:
-                fh.write(f"file '{path}'\nduration {int(spec.get('seconds', 4))}\n")
-            fh.write(f"file '{scenes[-1]}'\n")
-        job["steps"] = "audio+scenes ok"
+        os.makedirs(work, exist_ok=True)
+        catalog = cine.load_catalog()
     except Exception as exc:  # noqa: BLE001
-        job.update(status="error", error=f"tts: {type(exc).__name__}: {exc}")
+        job.update(status="error", error=f"كتالوج اللقطات: {exc}")
         _log_job("video", topic, "failed", str(exc))
         return
 
-    try:
-        ff = imageio_ffmpeg.get_ffmpeg_exe()
-        cmd = [ff, "-y", "-f", "concat", "-safe", "0", "-i", listfile, "-i", mp3,
-               "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-               "-r", "25", "-vf", f"scale={spec.get('size', '720:1280')}", "-c:a", "aac", "-shortest", mp4]
-        run = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        if run.returncode != 0:
-            job.update(status="error", error="ffmpeg: " + (run.stderr or "")[-1500:])
-            _log_job("video", topic, "failed", "ffmpeg error")
-            return
-        job["mb"] = round(os.path.getsize(mp4) / 1048576, 2)
-    except Exception as exc:  # noqa: BLE001
-        job.update(status="error", error=f"ffmpeg: {type(exc).__name__}: {exc}")
-        _log_job("video", topic, "failed", str(exc))
+    lines = cine.split_script(script)
+    if len(lines) < 3:
+        job.update(status="error", error="السكربت قصير أوي (أقل من ٣ جمل)")
+        _log_job("video", topic, "failed", "short script")
         return
+
+    job["steps"] = "voice"
+    durations = []
+    for i, line in enumerate(lines):
+        mp3 = os.path.join(work, f"v{i}.mp3")
+        if not _voice_line(line, mp3, spec.get("voice", "ar-EG-ShakirNeural")):
+            job.update(status="error", error=f"الصوت فشل على السطر {i + 1}")
+            _log_job("video", topic, "failed", f"tts line {i + 1}")
+            return
+        durations.append(cine.media_dur(mp3))
+
+    mp4 = os.path.join(work, "final.mp4")
+    ok, problems, metrics, scenes = False, [], [], []
+    for attempt in (1, 2):
+        if _time.time() - started > VIDEO_JOB_LIMIT - 40:
+            problems = problems or ["الوقت خلص قبل ما الرندر يخلص"]
+            break
+        job["steps"] = f"render {attempt}"
+        try:
+            video, scenes = cine.build(script, topic, catalog, work, voice_lines=durations,
+                                       avoid=job.get("gate_clips") or [], log=log)
+            audio = _scene_audio(scenes, work)
+            cine.mux(video, audio, mp4)
+        except Exception as exc:  # noqa: BLE001
+            job.update(status="error", error=f"رندر: {exc}")
+            _log_job("video", topic, "failed", str(exc)[:200])
+            return
+        ok, problems, metrics = cine.verify(mp4, scenes, work, log=log)
+        job["gate"] = {"ok": ok, "problems": problems, "scenes": metrics}
+        if ok:
+            break
+        job["gate_clips"] = [s["clip"] for s in scenes]
+        log("بوابة الجودة راسبة (محاولة %d): %s" % (attempt, "; ".join(problems[:3])))
+
+    if not ok:
+        job.update(status="error",
+                   error="الفيديو مرجّعش معايير الجودة: " + "; ".join(problems[:3]))
+        _log_job("video", topic, "failed", "gate: " + "; ".join(problems[:3]))
+        return
+
+    job["mb"] = round(os.path.getsize(mp4) / 1048576, 2)
+    job["file"] = mp4
+    job["scenes"] = [{"clip": s["clip"], "dur": s["dur"], "motion": s["motion"],
+                      "text": s["text"]} for s in scenes]
+    job["render_seconds"] = round(_time.time() - started, 1)
+    job["image_model"] = "pexels"
+
+    caption = f"{meta['caption']}\n\n{meta['hashtags']}"
+    if daily:
+        caption += "\n\nلو موافق على النشر اكتب: انشر"
+    caption = caption[:1000]
 
     sent = False
-    job["file"] = mp4
     bot = _holder.get("bot")
     admin = os.environ.get("ADMIN_ID", "").strip()
-    if chat_id and bot:
+    target = chat_id
+    if not target and do_send and admin.isdigit():
+        target = int(admin)
+    if target and bot:
         try:
             with open(mp4, "rb") as fh:
-                _bot_call(bot.send_video, chat_id, fh,
-                          caption=f"{meta['caption']}\n\n{meta['hashtags']}"[:1000],
-                          supports_streaming=True)
+                _bot_call(bot.send_video, target, fh, caption=caption, supports_streaming=True)
             sent = True
-            job["sent_to"] = chat_id
-            try:
-                _bot_call(bot.send_message, chat_id,
-                          "الوصف:\n" + meta["description"] + "\n\n" + meta["hashtags"])
-            except Exception as exc:  # noqa: BLE001
-                log(f"send meta failed: {type(exc).__name__}: {exc}")
+            job["sent_to"] = target
             if daily:
-                _kv_json_put(f"approve:{chat_id}", {
+                _kv_json_put(f"approve:{target}", {
                     "job_id": job_id, "email": daily, "kind": kind or "",
                     "file": mp4, "caption": meta["caption"],
                     "description": meta["description"], "hashtags": meta["hashtags"],
                     "at": int(time.time())})
-                try:
-                    _bot_call(
-                        bot.send_message, chat_id,
-                        "ده فيديو النهاردة لقناتك.\n"
-                        "لو موافق على النشر اكتب: انشر\n"
-                        "ولو مش عايزه اكتب: سيب")
-                except Exception as exc:  # noqa: BLE001
-                    log(f"send approval prompt failed: {type(exc).__name__}: {exc}")
-        except Exception as exc:  # noqa: BLE001
-            log(f"send video to chat failed: {type(exc).__name__}: {exc}")
-            job["send_error"] = str(exc)[:200]
-    if not sent and do_send and bot and admin:
-        try:
-            with open(mp4, "rb") as fh:
-                _bot_call(bot.send_video, int(admin), fh,
-                          caption=f"فيديو جاهز: {topic[:120]}", supports_streaming=True)
-            sent = True
         except Exception as exc:  # noqa: BLE001
             log(f"send video failed: {type(exc).__name__}: {exc}")
             job["send_error"] = str(exc)[:200]
 
-    job["render_seconds"] = round(_time.time() - started, 1)
     job["status"] = "done"
     job["sent"] = sent
     _log_job("video", topic, "done" if sent else "ready",
-             f"{job.get('mb')}MB في {job['render_seconds']}ث، صور: {job.get('image_model')} — "
-             + ("اتبعت لعبدو" if sent else "جاهز بس مبعتناش"))
+             f"{job.get('mb')}MB في {job['render_seconds']}ث، بوابة: "
+             + ("نجحت" if ok else "راسبة") + (" — اتبعت" if sent else " — جاهز"))
+
+
+@app.get("/api/scheduler")
+def api_scheduler(key: str = "", on: str = ""):
+    """مفتاح إيقاف الجدولة. الافتراضي مقفول؛ on=1 يفتح، on=0 يقفل."""
+    if key != SETUP_KEY:
+        return {"ok": False, "error": "unauthorized"}
+    if on == "":
+        return {"ok": True, "on": bool(_kv_json_get(SCHED_FLAG_KEY).get("on"))}
+    want = on.strip().lower() in ("1", "true", "yes", "on")
+    _kv_json_put(SCHED_FLAG_KEY, {"on": want, "at": int(time.time())})
+    log(f"scheduler flag set to {want}")
+    return {"ok": True, "on": want}
 
 
 @app.get("/api/models")
@@ -1678,6 +1706,7 @@ def _ensure_dispatcher() -> None:
 
 # ---- جدولة الفيديو اليومي: الحالة في Turso مش في الذاكرة ----
 SCHED_KEY = "sched:last"
+SCHED_FLAG_KEY = "flag:scheduler"      # مفتاح الإيقاف: {"on": true} بس هو اللي بيخلي الجدولة تشتغل
 SCHED_INTERVAL = 240  # ثواني بين كل فحص
 _SCHED = {"thread": None}
 
@@ -1731,6 +1760,8 @@ def _tg_chat_for(email: str) -> int | None:
 def _scheduler_tick() -> int:
     """يبعت job لكل قناة نشطة فات ميعادها النهاردة — مرة واحدة في اليوم."""
     import site_plans  # noqa: PLC0415
+    if not _kv_json_get(SCHED_FLAG_KEY).get("on"):
+        return 0          # الافتراضي مقفول: مفيش أي نشر تلقائي
     now = _cairo_now()
     today = now.strftime("%Y-%m-%d")
     state = _kv_json_get(SCHED_KEY)
