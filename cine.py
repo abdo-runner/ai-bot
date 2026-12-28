@@ -1,0 +1,475 @@
+"""ZakAI cinematic video pipeline — the only render path.
+
+Real stock footage (Pexels CDN) + cinematic grade + Arabic display text placed in a
+measured calm area, plus a post-render quality gate. If footage or the gate fails,
+the job fails loudly; there is no flat-graphics fallback.
+"""
+import json
+import math
+import os
+import re
+import subprocess
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
+
+W, H = 1080, 1920
+RW, RH = 810, 1440          # render size, then upscale (free-tier CPU)
+MARGIN = 86                 # 8% of width
+MAXW = W - 2 * MARGIN       # 908
+FPS = 24
+TEXT_RGB = (250, 248, 244)
+TEXT_LUM = 0.93
+
+SCENE_MIN, SCENE_MAX = 3.5, 4.5
+MIN_MOTION = 5.0
+MIN_CONTRAST = 4.5
+MAX_SCENES = 7
+
+UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
+TAG_HINTS = [
+    (("مطر", "شتا", "شتي", "برد", "مزن"), ["rain window night", "night city rain"]),
+    (("نار", "لهب", "حرق", "حرارة", "دفا"), ["fire flames dark"]),
+    (("بحر", "موج", "مياه", "ماء", "نهر"), ["ocean night waves"]),
+    (("نجوم", "سما", "سماء", "قمر", "ليل", "سكون"), ["desert night stars", "moody night"]),
+    (("جامع", "مسجد", "صلاة", "دعاء", "دين", "ربنا", "الله", "ايمان"), ["mosque night", "misbaha"]),
+    (("مدينة", "شارع", "عربية", "طريق", "سفر", "قهوة"), ["night city rain", "street lamp night"]),
+    (("شجر", "غابة", "ضباب", "طبيعة", "هدوء"), ["fog forest night"]),
+    (("شمعة", "نور", "ضوء", "ذكرى", "حزن"), ["candle dark", "smoke dark background"]),
+]
+TAG_FALLBACK = ["moody night", "street lamp night", "ocean night waves", "fog forest night"]
+
+
+def _run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def ffmpeg_exe():
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001
+        return "ffmpeg"
+
+
+def ffprobe_exe():
+    guess = os.path.join(os.path.dirname(ffmpeg_exe()), "ffprobe")
+    return guess if os.path.exists(guess) else "ffprobe"
+
+
+def media_dur(path):
+    out = _run([ffprobe_exe(), "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=nw=1:nk=1", path]).stdout.strip()
+    try:
+        return float(out)
+    except ValueError:
+        return 0.0
+
+
+# ---------------------------------------------------------------- catalog
+# كتالوج اللقطات مدمج جوه الملف: لقطات Pexels عمودية اتشافت واحدة واحدة،
+# ومفيش فيها لوجو براند ولا رمز ديني غير إسلامي (المستبعد في cine_blocked.json).
+CATALOG_JSON = r'''{"10225518":{"id":"10225518","url":"https://videos.pexels.com/video-files/10225518/10225518-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["street lamp night"]},"10361654":{"id":"10361654","url":"https://videos.pexels.com/video-files/10361654/10361654-hd_1080_1920_25fps.mp4","w":1080,"h":1920,"fps":25,"tags":["moody night","ocean night waves"]},"10516473":{"id":"10516473","url":"https://videos.pexels.com/video-files/10516473/10516473-hd_1078_1918_30fps.mp4","w":1078,"h":1918,"fps":30,"tags":["street lamp night"]},"10967332":{"id":"10967332","url":"https://videos.pexels.com/video-files/10967332/10967332-uhd_2160_3840_25fps.mp4","w":2160,"h":3840,"fps":25,"tags":["moody night"]},"11210464":{"id":"11210464","url":"https://videos.pexels.com/video-files/11210464/11210464-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["fire flames dark"]},"11210468":{"id":"11210468","url":"https://videos.pexels.com/video-files/11210468/11210468-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["fire flames dark"]},"11210470":{"id":"11210470","url":"https://videos.pexels.com/video-files/11210470/11210470-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["fire flames dark"]},"11267669":{"id":"11267669","url":"https://videos.pexels.com/video-files/11267669/11267669-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["candle dark"]},"11888528":{"id":"11888528","url":"https://videos.pexels.com/video-files/11888528/11888528-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["ocean night waves"]},"12107199":{"id":"12107199","url":"https://videos.pexels.com/video-files/12107199/12107199-hd_1080_1920_60fps.mp4","w":1080,"h":1920,"fps":60,"tags":["moody night"]},"16420406":{"id":"16420406","url":"https://videos.pexels.com/video-files/16420406/16420406-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["night city rain"]},"16613695":{"id":"16613695","url":"https://videos.pexels.com/video-files/16613695/16613695-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["fog forest night"]},"16998437":{"id":"16998437","url":"https://videos.pexels.com/video-files/16998437/16998437-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["desert night stars"]},"18586510":{"id":"18586510","url":"https://videos.pexels.com/video-files/18586510/18586510-hd_1080_1920_60fps.mp4","w":1080,"h":1920,"fps":60,"tags":["fog forest night"]},"18586512":{"id":"18586512","url":"https://videos.pexels.com/video-files/18586512/18586512-hd_1080_1920_60fps.mp4","w":1080,"h":1920,"fps":60,"tags":["fog forest night"]},"18729774":{"id":"18729774","url":"https://videos.pexels.com/video-files/18729774/18729774-uhd_2160_3840_24fps.mp4","w":2160,"h":3840,"fps":24,"tags":["rain window night"]},"18953366":{"id":"18953366","url":"https://videos.pexels.com/video-files/18953366/18953366-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["mosque night"]},"19036346":{"id":"19036346","url":"https://videos.pexels.com/video-files/19036346/19036346-uhd_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["smoke dark background"]},"19157961":{"id":"19157961","url":"https://videos.pexels.com/video-files/19157961/19157961-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["fog forest night","moody night","street lamp night"]},"19157962":{"id":"19157962","url":"https://videos.pexels.com/video-files/19157962/19157962-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["fog forest night"]},"19157965":{"id":"19157965","url":"https://videos.pexels.com/video-files/19157965/19157965-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["fog forest night"]},"19752304":{"id":"19752304","url":"https://videos.pexels.com/video-files/19752304/19752304-uhd_2160_3840_60fps.mp4","w":2160,"h":3840,"fps":60,"tags":["fog forest night"]},"19765526":{"id":"19765526","url":"https://videos.pexels.com/video-files/19765526/19765526-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["street lamp night"]},"19997487":{"id":"19997487","url":"https://videos.pexels.com/video-files/19997487/19997487-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["candle dark"]},"20087585":{"id":"20087585","url":"https://videos.pexels.com/video-files/20087585/20087585-uhd_1296_2304_30fps.mp4","w":1296,"h":2304,"fps":30,"tags":["fog forest night"]},"20349619":{"id":"20349619","url":"https://videos.pexels.com/video-files/20349619/20349619-uhd_2160_3840_60fps.mp4","w":2160,"h":3840,"fps":60,"tags":["mosque night"]},"20540594":{"id":"20540594","url":"https://videos.pexels.com/video-files/20540594/20540594-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["moody night","street lamp night"]},"20690004":{"id":"20690004","url":"https://videos.pexels.com/video-files/20690004/20690004-uhd_2160_3840_60fps.mp4","w":2160,"h":3840,"fps":60,"tags":["mosque night"]},"26244192":{"id":"26244192","url":"https://videos.pexels.com/video-files/26244192/11942604_1440_2560_30fps.mp4","w":1440,"h":2560,"fps":30,"tags":["moody night"]},"27109630":{"id":"27109630","url":"https://videos.pexels.com/video-files/27109630/12074968_1080_1920_25fps.mp4","w":1080,"h":1920,"fps":25,"tags":["fire flames dark"]},"27546122":{"id":"27546122","url":"https://videos.pexels.com/video-files/27546122/12164576_2160_3840_60fps.mp4","w":2160,"h":3840,"fps":60,"tags":["fog forest night"]},"28663762":{"id":"28663762","url":"https://videos.pexels.com/video-files/28663762/12445708_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["rain window night"]},"29555838":{"id":"29555838","url":"https://videos.pexels.com/video-files/29555838/12722496_1080_1920_25fps.mp4","w":1080,"h":1920,"fps":25,"tags":["candle dark"]},"30054113":{"id":"30054113","url":"https://videos.pexels.com/video-files/30054113/12891207_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["desert night stars"]},"30169690":{"id":"30169690","url":"https://videos.pexels.com/video-files/30169690/12937121_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["night city rain"]},"30762715":{"id":"30762715","url":"https://videos.pexels.com/video-files/30762715/13158796_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["fog forest night"]},"31059898":{"id":"31059898","url":"https://videos.pexels.com/video-files/31059898/13274118_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["moody night"]},"31135693":{"id":"31135693","url":"https://videos.pexels.com/video-files/31135693/13303511_2160_3840_32fps.mp4","w":2160,"h":3840,"fps":32,"tags":["mosque night"]},"31622655":{"id":"31622655","url":"https://videos.pexels.com/video-files/31622655/13473037_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["rain window night"]},"31987734":{"id":"31987734","url":"https://videos.pexels.com/video-files/31987734/13631446_1080_1920_60fps.mp4","w":1080,"h":1920,"fps":60,"tags":["candle dark"]},"32277681":{"id":"32277681","url":"https://videos.pexels.com/video-files/32277681/13765334_1080_1920_50fps.mp4","w":1080,"h":1920,"fps":50,"tags":["fog forest night"]},"32349013":{"id":"32349013","url":"https://videos.pexels.com/video-files/32349013/13800913_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["desert night stars"]},"33475549":{"id":"33475549","url":"https://videos.pexels.com/video-files/33475549/14241100_1080_1622_30fps.mp4","w":1080,"h":1622,"fps":30,"tags":["desert night stars"]},"33997119":{"id":"33997119","url":"https://videos.pexels.com/video-files/33997119/14422167_1080_1920_60fps.mp4","w":1080,"h":1920,"fps":60,"tags":["candle dark"]},"34493927":{"id":"34493927","url":"https://videos.pexels.com/video-files/34493927/14615306_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["fire flames dark"]},"34625815":{"id":"34625815","url":"https://videos.pexels.com/video-files/34625815/14674512_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["street lamp night"]},"34841857":{"id":"34841857","url":"https://videos.pexels.com/video-files/34841857/14769380_2160_3840_25fps.mp4","w":2160,"h":3840,"fps":25,"tags":["mosque night"]},"34928699":{"id":"34928699","url":"https://videos.pexels.com/video-files/34928699/14795106_2160_3840_25fps.mp4","w":2160,"h":3840,"fps":25,"tags":["mosque night"]},"34969199":{"id":"34969199","url":"https://videos.pexels.com/video-files/34969199/14813142_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["candle dark"]},"35133765":{"id":"35133765","url":"https://videos.pexels.com/video-files/35133765/14883775_1440_2322_25fps.mp4","w":1440,"h":2322,"fps":25,"tags":["candle dark"]},"35150246":{"id":"35150246","url":"https://videos.pexels.com/video-files/35150246/14890800_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["desert night stars"]},"35180823":{"id":"35180823","url":"https://videos.pexels.com/video-files/35180823/14904103_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["night city rain"]},"35181678":{"id":"35181678","url":"https://videos.pexels.com/video-files/35181678/14904577_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["moody night"]},"35213341":{"id":"35213341","url":"https://videos.pexels.com/video-files/35213341/14917259_1440_1920_28fps.mp4","w":1440,"h":1920,"fps":28,"tags":["rain window night"]},"35502214":{"id":"35502214","url":"https://videos.pexels.com/video-files/35502214/15039931_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["street lamp night"]},"35594933":{"id":"35594933","url":"https://videos.pexels.com/video-files/35594933/15084342_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["ocean night waves"]},"35621441":{"id":"35621441","url":"https://videos.pexels.com/video-files/35621441/15095999_1080_1920_60fps.mp4","w":1080,"h":1920,"fps":60,"tags":["rain window night"]},"36095633":{"id":"36095633","url":"https://videos.pexels.com/video-files/36095633/15307786_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["candle dark"]},"36202041":{"id":"36202041","url":"https://videos.pexels.com/video-files/36202041/15352190_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["mosque night"]},"36271445":{"id":"36271445","url":"https://videos.pexels.com/video-files/36271445/15381500_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["mosque night"]},"36359644":{"id":"36359644","url":"https://videos.pexels.com/video-files/36359644/15421556_2160_3840_60fps.mp4","w":2160,"h":3840,"fps":60,"tags":["street lamp night"]},"36562813":{"id":"36562813","url":"https://videos.pexels.com/video-files/36562813/15502134_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["fire flames dark"]},"36620620":{"id":"36620620","url":"https://videos.pexels.com/video-files/36620620/15526223_1440_2560_30fps.mp4","w":1440,"h":2560,"fps":30,"tags":["moody night","night city rain"]},"36637656":{"id":"36637656","url":"https://videos.pexels.com/video-files/36637656/15533127_2160_3840_60fps.mp4","w":2160,"h":3840,"fps":60,"tags":["fog forest night"]},"36747696":{"id":"36747696","url":"https://videos.pexels.com/video-files/36747696/15573794_2160_3840_60fps.mp4","w":2160,"h":3840,"fps":60,"tags":["street lamp night"]},"37700771":{"id":"37700771","url":"https://videos.pexels.com/video-files/37700771/15985586_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["rain window night"]},"38817504":{"id":"38817504","url":"https://videos.pexels.com/video-files/38817504/16499911_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["mosque night"]},"38999378":{"id":"38999378","url":"https://videos.pexels.com/video-files/38999378/16594006_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["desert night stars"]},"39004498":{"id":"39004498","url":"https://videos.pexels.com/video-files/39004498/16596699_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["rain window night"]},"39054455":{"id":"39054455","url":"https://videos.pexels.com/video-files/39054455/16618525_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["desert night stars"]},"39272652":{"id":"39272652","url":"https://videos.pexels.com/video-files/39272652/16711105_2160_3840_25fps.mp4","w":2160,"h":3840,"fps":25,"tags":["desert night stars"]},"39361831":{"id":"39361831","url":"https://videos.pexels.com/video-files/39361831/16755264_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["desert night stars"]},"39571343":{"id":"39571343","url":"https://videos.pexels.com/video-files/39571343/16865615_2160_3840_60fps.mp4","w":2160,"h":3840,"fps":60,"tags":["mosque night"]},"40265344":{"id":"40265344","url":"https://videos.pexels.com/video-files/40265344/17198088_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["desert night stars"]},"40317145":{"id":"40317145","url":"https://videos.pexels.com/video-files/40317145/17222206_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["fire flames dark"]},"40429172":{"id":"40429172","url":"https://videos.pexels.com/video-files/40429172/17275380_1080_1920_60fps.mp4","w":1080,"h":1920,"fps":60,"tags":["candle dark"]},"40732120":{"id":"40732120","url":"https://videos.pexels.com/video-files/40732120/17398865_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["fog forest night"]},"40791745":{"id":"40791745","url":"https://videos.pexels.com/video-files/40791745/17423721_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["moody night","street lamp night"]},"40803904":{"id":"40803904","url":"https://videos.pexels.com/video-files/40803904/17434760_2160_3840_25fps.mp4","w":2160,"h":3840,"fps":25,"tags":["mosque night"]},"41733135":{"id":"41733135","url":"https://videos.pexels.com/video-files/41733135/17878805_1440_2560_30fps.mp4","w":1440,"h":2560,"fps":30,"tags":["desert night stars"]},"41801165":{"id":"41801165","url":"https://videos.pexels.com/video-files/41801165/17911994_1080_1920_24fps.mp4","w":1080,"h":1920,"fps":24,"tags":["candle dark"]},"41909765":{"id":"41909765","url":"https://videos.pexels.com/video-files/41909765/17955341_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["fog forest night"]},"6010701":{"id":"6010701","url":"https://videos.pexels.com/video-files/6010701/6010701-uhd_1440_2560_25fps.mp4","w":1440,"h":2560,"fps":25,"tags":["mosque night"]},"6024557":{"id":"6024557","url":"https://videos.pexels.com/video-files/6024557/6024557-uhd_2160_3840_30fps.mp4","w":2160,"h":3840,"fps":30,"tags":["street lamp night"]},"6440516":{"id":"6440516","url":"https://videos.pexels.com/video-files/6440516/6440516-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["fire flames dark"]},"7311792":{"id":"7311792","url":"https://videos.pexels.com/video-files/7311792/7311792-uhd_2160_3744_30fps.mp4","w":2160,"h":3744,"fps":30,"tags":["smoke dark background"]},"9494245":{"id":"9494245","url":"https://videos.pexels.com/video-files/9494245/9494245-hd_720_1280_30fps.mp4","w":720,"h":1280,"fps":30,"tags":["rain window night"]},"10943542":{"id":"10943542","url":"https://videos.pexels.com/video-files/10943542/10943542-hd_1080_1920_30fps.mp4","w":1080,"h":1920,"fps":30,"tags":["misbaha","hands","moody night"]}}'''
+
+
+def load_catalog(path=None):
+    if path:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    here = os.path.dirname(os.path.abspath(__file__))
+    side = os.path.join(here, "cine_catalog.json")
+    if os.path.exists(side):
+        with open(side, encoding="utf-8") as fh:
+            return json.load(fh)
+    return json.loads(CATALOG_JSON)
+
+
+def tags_for(topic, script=""):
+    text = (topic or "") + " " + (script or "")
+    picked = []
+    for words, tags in TAG_HINTS:
+        if any(w in text for w in words):
+            picked.extend(t for t in tags if t not in picked)
+    return picked or list(TAG_FALLBACK)
+
+
+def pick_clips(catalog, tags, count, used=None):
+    used = set(used or ())
+    scored = []
+    for cid, item in catalog.items():
+        if cid in used:
+            continue
+        hits = sum(1 for t in tags if t in item.get("tags", []))
+        scored.append((hits, item.get("h", 0), cid, item))
+    scored.sort(key=lambda r: (-r[0], -r[1], r[2]))
+    return [row[3] for row in scored[:max(count * 2, count + 3)]]
+
+
+def download_clip(url, path, timeout=120):
+    run = _run(["curl", "-sL", "--max-time", str(timeout), "-A", UA, url, "-o", path])
+    if run.returncode != 0 or not os.path.exists(path) or os.path.getsize(path) < 200000:
+        raise RuntimeError("تحميل اللقطة فشل: %s" % url)
+    return path
+
+
+def frame_lum(clip, t):
+    out = "/tmp/_lum.png"
+    _run([ffmpeg_exe(), "-v", "error", "-y", "-ss", str(t), "-i", clip, "-frames:v", "1",
+          "-vf", "scale=135:240", out])
+    if not os.path.exists(out):
+        return 0.0
+    return float(np.asarray(Image.open(out).convert("L"), dtype=np.float32).mean())
+
+
+def fit_audio(mp3, target, out_wav):
+    """يظبط طول الكلام على مدة المشهد: سكوت لو قصير، تسريع خفيف لو طويل (من غير قص)."""
+    voice = media_dur(mp3)
+    if voice <= 0:
+        raise RuntimeError("صوت فاضي: " + mp3)
+    tempo = voice / max(0.8, target - 0.25)
+    af = "apad=pad_dur=%s" % round(max(0.0, target - voice), 2)
+    if tempo > 1.03:
+        af = "atempo=%s,%s" % (round(min(tempo, 1.35), 3), af)
+    run = _run([ffmpeg_exe(), "-v", "error", "-y", "-i", mp3, "-af", af, out_wav])
+    if run.returncode != 0:
+        raise RuntimeError("تجهيز الصوت فشل: " + run.stderr[-300:])
+    return out_wav
+
+
+def motion_score(clip, ss, dur):
+    frames = []
+    for t in (ss + 0.3, ss + max(0.4, dur - 0.3)):
+        out = "/tmp/_motion_%d.png" % len(frames)
+        _run([ffmpeg_exe(), "-v", "error", "-y", "-ss", str(t), "-i", clip, "-frames:v", "1",
+              "-vf", "scale=270:480", out])
+        if not os.path.exists(out):
+            return 0.0
+        frames.append(np.asarray(Image.open(out).convert("L"), dtype=np.float32))
+    return float(np.abs(frames[0] - frames[1]).mean())
+
+
+# ---------------------------------------------------------------- text
+def _rel_lum(mean255):
+    v = mean255 / 255.0
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+def contrast_against(mean255):
+    return (TEXT_LUM + 0.05) / (_rel_lum(mean255) + 0.05)
+
+
+def _wrap(draw, txt, font):
+    words = txt.split()
+    lines, cur = [], ""
+    for word in words:
+        trial = (cur + " " + word).strip()
+        bb = draw.textbbox((0, 0), trial, font=font, direction="rtl", anchor="la")
+        if bb[2] - bb[0] <= MAXW or not cur:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def fit_text(draw, txt, start_size):
+    size = start_size
+    font, lines = None, [txt]
+    while size >= 48:
+        font = ImageFont.truetype(font_file(), size)
+        lines = _wrap(draw, txt, font)
+        widest = 0
+        for line in lines:
+            bb = draw.textbbox((0, 0), line, font=font, direction="rtl", anchor="la")
+            widest = max(widest, bb[2] - bb[0])
+        if widest <= MAXW and len(lines) <= 3:
+            return font, size, lines
+        size -= 4
+    return font, size, lines
+
+
+FONT_URL = ("https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Bold.ttf")
+
+
+def font_file():
+    """خط عربي حقيقي: نسخة جانب الكود، وإلا تنزيل مرة واحدة وتخزينها."""
+    local = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Amiri-Bold.ttf")
+    if os.path.exists(local):
+        return local
+    cache = os.path.join(os.environ.get("WORKSPACE_PATH", "/tmp"), "Amiri-Bold.ttf")
+    if not (os.path.exists(cache) and os.path.getsize(cache) > 100000):
+        import urllib.request
+        urllib.request.urlretrieve(FONT_URL, cache)
+    return cache
+
+
+def calm_center(img, block_h):
+    g = img.convert("L").resize((W // 6, H // 6))
+    edges = np.asarray(g.filter(ImageFilter.FIND_EDGES), dtype=np.float32)
+    bh = max(6, block_h // 6)
+    best, best_y = 1e9, int(H * 0.5)
+    lo, hi = int(H * 0.34 / 6), int(H * 0.68 / 6) - bh
+    for y in range(lo, max(lo + 1, hi), 2):
+        band = edges[y:y + bh, MARGIN // 6:(W - MARGIN) // 6]
+        score = float(band.mean()) + 0.35 * float(band.max())
+        if score < best:
+            best, best_y = score, y * 6
+    return best_y + block_h // 2
+
+
+def text_overlay(img, txt, hook=False):
+    draw = ImageDraw.Draw(img)
+    font, size, lines = fit_text(draw, txt, 104 if hook else 84)
+    line_h = int(size * 1.34)
+    block_h = line_h * len(lines)
+    cy = calm_center(img, block_h)
+
+    box = (MARGIN, max(0, cy - block_h // 2), W - MARGIN, min(H, cy + block_h // 2))
+    bg_lum = ImageStat.Stat(img.convert("L").crop(box)).mean[0]
+    alpha0 = 150 if bg_lum < 60 else (180 if bg_lum < 95 else 210)
+
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    top, bot = cy - block_h // 2 - 150, cy + block_h // 2 + 150
+    grad = Image.new("L", (1, H), 0)
+    for y in range(H):
+        if y < top or y > bot:
+            v = 0
+        elif y < cy:
+            v = int(alpha0 * (y - top) / max(1, cy - top))
+        else:
+            v = int(alpha0 * (bot - y) / max(1, bot - cy))
+        grad.putpixel((0, y), max(0, min(255, v)))
+    scrim = Image.new("RGBA", (W, H), (0, 0, 0, 255))
+    scrim.putalpha(grad.resize((W, H)).filter(ImageFilter.GaussianBlur(28)))
+    layer.alpha_composite(scrim)
+
+    d = ImageDraw.Draw(layer)
+    y0 = cy - block_h // 2 + line_h // 2
+    for k, line in enumerate(lines):
+        bb = d.textbbox((0, 0), line, font=font, direction="rtl", anchor="la")
+        x = (W - (bb[2] - bb[0])) // 2 - bb[0]
+        y = y0 + k * line_h - bb[1]
+        glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ImageDraw.Draw(glow).text((x, y), line, font=font, fill=(0, 0, 0, 200),
+                                  direction="rtl", anchor="la")
+        layer.alpha_composite(glow.filter(ImageFilter.GaussianBlur(10)))
+        d.text((x, y), line, font=font, fill=TEXT_RGB + (255,), direction="rtl", anchor="la")
+    return layer
+
+
+# ---------------------------------------------------------------- script
+def sentences(script):
+    raw = re.sub(r"\s+", " ", (script or "").strip())
+    parts = [p.strip(" .،,") for p in re.split(r"[.؟!؟\n]+", raw) if p.strip(" .،,")]
+    return parts or [script or ""]
+
+
+MAX_WORDS = 9   # ~4s كلام بالمصري بإيقاع هادي
+
+
+def _cut_long(part, max_words=MAX_WORDS):
+    words = part.split()
+    if len(words) <= max_words:
+        return [part]
+    cut = None
+    for j in range(min(len(words) - 3, max_words), 2, -1):
+        if words[j] in ("و", "لكن", "بس", "علشان", "عشان"):
+            cut = j
+            break
+    if cut is None:
+        cut = max(3, min(max_words, len(words) // 2))
+    left = " ".join(words[:cut]).strip(" و")
+    right = " ".join(words[cut:]).strip()
+    if len(left.split()) < 2 or len(right.split()) < 2:
+        return [part]
+    return [left] + _cut_long(right, max_words)
+
+
+def split_script(script, n=None):
+    """سطر لكل مشهد: جمل طبيعية، مقطوعة بحيث كل سطر يتقال في ٣.٥-٤.٥ ثانية."""
+    parts = []
+    for s in sentences(script):
+        parts.extend(_cut_long(s))
+    limit = MAX_SCENES if n is None else min(n, MAX_SCENES)
+    while len(parts) > limit:                  # لمّ أقصر جملتين مع بعض
+        i = min(range(len(parts) - 1), key=lambda k: len(parts[k]) + len(parts[k + 1]))
+        parts[i:i + 2] = [parts[i] + " " + parts[i + 1]]
+    while len(parts) < 3 and len(parts) < len(sentences(script)):
+        break
+    return [p[:110] for p in parts]
+
+
+# ---------------------------------------------------------------- render
+def render_scene(clip, ss, dur, txt, hook, out, work):
+    raw = os.path.join(work, "raw_%s.png" % os.path.basename(out))
+    run = _run([ffmpeg_exe(), "-v", "error", "-y", "-ss", str(ss + dur / 2), "-i", clip,
+                "-frames:v", "1", "-vf",
+                "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d" % (W, H, W, H), raw])
+    if run.returncode != 0 or not os.path.exists(raw):
+        raise RuntimeError("قراءة اللقطة فشلت: " + run.stderr[-300:])
+    frame = Image.open(raw).convert("RGB")
+    layer = text_overlay(frame, txt, hook)
+    png = os.path.join(work, "txt_%s.png" % os.path.basename(out))
+    layer.save(png)
+    comp = Image.alpha_composite(frame.convert("RGBA"), layer)
+    comp.convert("RGB").save(os.path.join(work, "cmp_%s.png" % os.path.basename(out)))
+
+    vf = ("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d,"
+          "zoompan=z='min(1.0+0.0011*on,1.08)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+          ":s=%dx%d:fps=%d,scale=%d:%d,"
+          "eq=contrast=1.07:brightness=-0.015:saturation=0.90:gamma=0.94,"
+          "colorbalance=rs=.03:gs=.005:bs=-.03:rh=.05:gh=.015:bh=-.05,setsar=1[v]"
+          % (RW, RH, RW, RH, FPS, RW, RH, FPS, W, H))
+    run = _run([ffmpeg_exe(), "-v", "error", "-y", "-ss", str(ss), "-t", str(dur), "-i", clip,
+                "-i", png, "-filter_complex", vf + ";[v][1:v]overlay=0:0", "-an",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", out])
+    if run.returncode != 0:
+        raise RuntimeError("رندر المشهد فشل: " + run.stderr[-400:])
+    return out, os.path.join(work, "cmp_%s.png" % os.path.basename(out)), raw
+
+
+def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None):
+    """يبني الفيديو ويرجّع (mp4, scenes_meta). بيرمي استثناء لو مفيش لقطات كفاية."""
+    os.makedirs(work, exist_ok=True)
+    tags = tags_for(topic, script)
+    n_scenes = max(3, min(MAX_SCENES, len(split_script(script))))
+    lines = split_script(script, n_scenes)
+
+    durations = []
+    for i in range(n_scenes):
+        d = SCENE_MIN
+        if voice_lines and i < len(voice_lines):
+            d = max(SCENE_MIN, min(SCENE_MAX, round(voice_lines[i] + 0.55, 2)))
+        durations.append(d)
+
+    candidates = pick_clips(catalog, tags, n_scenes, used=avoid)
+    if len(candidates) < n_scenes:
+        raise RuntimeError("مفيش لقطات كفاية في الكتالوج (%d من %d)" % (len(candidates), n_scenes))
+
+    scenes, idx = [], 0
+    for i in range(n_scenes):
+        chosen = None
+        while idx < len(candidates):
+            cand = candidates[idx]
+            idx += 1
+            local = os.path.join(work, "clip_%s.mp4" % cand["id"])
+            try:
+                if not os.path.exists(local):
+                    download_clip(cand["url"], local)
+                total = media_dur(local)
+                if total < durations[i] + 0.6:
+                    continue
+                ss = min(1.0, max(0.0, (total - durations[i]) / 2))
+                mv = motion_score(local, ss, durations[i])
+                lum = frame_lum(local, ss + durations[i] / 2)
+                if lum < 18 or lum > 120:
+                    log("لقطة مرفوضة (سطوع %.1f): %s" % (lum, cand["id"]))
+                    continue
+                if mv < MIN_MOTION:
+                    log("لقطة مرفوضة (حركة %.2f): %s" % (mv, cand["id"]))
+                    continue
+                chosen = (cand, local, ss, mv)
+                break
+            except Exception as exc:  # noqa: BLE001
+                log("لقطة فشلت: %s (%s)" % (cand["id"], exc))
+        if not chosen:
+            raise RuntimeError("مفيش لقطة مقبولة للمشهد %d" % (i + 1))
+        cand, local, ss, mv = chosen
+        out = os.path.join(work, "scene_%d.mp4" % i)
+        out, cmp_png, raw_png = render_scene(local, ss, durations[i], lines[i], i == 0, out, work)
+        scenes.append({"i": i, "clip": cand["id"], "url": cand["url"], "start": ss,
+                       "dur": durations[i], "motion": round(mv, 2), "text": lines[i],
+                       "lum": round(lum, 1), "file": out, "cmp": cmp_png, "raw": raw_png})
+        log("مشهد %d: %s حركة %.2f مدة %.2f" % (i + 1, cand["id"], mv, durations[i]))
+
+    lst = os.path.join(work, "list.txt")
+    with open(lst, "w", encoding="utf-8") as fh:
+        for s in scenes:
+            fh.write("file '%s'\n" % s["file"])
+    video = os.path.join(work, "video_only.mp4")
+    run = _run([ffmpeg_exe(), "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst,
+                "-vf", "vignette=PI/4.8,noise=alls=8:allf=t+u,format=yuv420p", "-an",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", video])
+    if run.returncode != 0:
+        raise RuntimeError("تركيب الفيديو فشل: " + run.stderr[-400:])
+    return video, scenes
+
+
+def mux(video, audio, out):
+    run = _run([ffmpeg_exe(), "-v", "error", "-y", "-i", video, "-i", audio,
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest",
+                "-movflags", "+faststart", out])
+    if run.returncode != 0:
+        raise RuntimeError("دمج الصوت فشل: " + run.stderr[-400:])
+    return out
+
+
+# ---------------------------------------------------------------- gate
+def _text_mask(cmp_path, raw_path):
+    """قناع الحروف: بكسلات فاتحة في صورة النص، واتغيرت عن الخلفية الأصلية.
+
+    كده السكرم المتدرّج مش بيتحسب نص، ومحتوى اللقطة الفاتح مش بيتحسب نص.
+    """
+    cmp_arr = np.asarray(Image.open(cmp_path).convert("RGB")).astype(np.float32)
+    raw_arr = np.asarray(Image.open(raw_path).convert("RGB")).astype(np.float32)
+    lum = 0.299 * cmp_arr[:, :, 0] + 0.587 * cmp_arr[:, :, 1] + 0.114 * cmp_arr[:, :, 2]
+    raw_lum = 0.299 * raw_arr[:, :, 0] + 0.587 * raw_arr[:, :, 1] + 0.114 * raw_arr[:, :, 2]
+    # الحروف أفتح بكتير من الخلفية؛ السكرم بيغمّق، فمش هيتحسب نص
+    return (lum > 120) & ((lum - raw_lum) > 45)
+
+
+def verify(mp4, scenes, work, log=print):
+    """بوابة الجودة: قياس على البكسلات النهائية بعد الرندر."""
+    problems, metrics = [], []
+    total = sum(s["dur"] for s in scenes)
+    vid_dur = media_dur(mp4)
+    if abs(vid_dur - total) > 1.2:
+        problems.append("مدة الفيديو %.2f مختلفة عن مجموع المشاهد %.2f" % (vid_dur, total))
+
+    t = 0.0
+    for s in scenes:
+        mid = t + s["dur"] / 2
+        frame = os.path.join(work, "gate_%d.png" % s["i"])
+        _run([ffmpeg_exe(), "-v", "error", "-y", "-ss", str(mid), "-i", mp4,
+              "-frames:v", "1", frame])
+        arr = np.asarray(Image.open(frame).convert("RGB")).astype(np.float32) if os.path.exists(frame) else None
+        mask = (_text_mask(s["cmp"], s["raw"])
+                if s.get("cmp") and s.get("raw") and os.path.exists(s["cmp"]) and os.path.exists(s["raw"])
+                else None)
+        row = {"scene": s["i"], "dur": s["dur"], "motion": s["motion"]}
+        if arr is None or mask is None or mask.sum() < 200:
+            problems.append("مشهد %d: مفيش نص مقاس" % (s["i"] + 1))
+        else:
+            ys, xs = np.where(mask)
+            x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+            row.update({"x0": x0, "x1": x1, "y_pct": round(y0 / H * 100, 1)})
+            if x0 < MARGIN - 4 or x1 > W - MARGIN + 4:
+                problems.append("مشهد %d: النص بره الهامش (%d..%d)" % (s["i"] + 1, x0, x1))
+            crop = arr[y0:y1 + 1, x0:x1 + 1]
+            sub = mask[y0:y1 + 1, x0:x1 + 1]
+            lum = 0.299 * crop[:, :, 0] + 0.587 * crop[:, :, 1] + 0.114 * crop[:, :, 2]
+            bg_pixels = lum[~sub]
+            if bg_pixels.size < 50:
+                problems.append("مشهد %d: مفيش خلفية كفاية تحت النص" % (s["i"] + 1))
+                bg = 0.0
+            else:
+                bg = float(np.percentile(bg_pixels, 30))
+            ratio = contrast_against(bg)
+            row.update({"bg_lum": round(bg, 1), "contrast": round(ratio, 2)})
+            if ratio < MIN_CONTRAST:
+                problems.append("مشهد %d: تباين %.2f أقل من %.1f" % (s["i"] + 1, ratio, MIN_CONTRAST))
+        if s["motion"] < MIN_MOTION:
+            problems.append("مشهد %d: حركة %.2f أقل من %.1f" % (s["i"] + 1, s["motion"], MIN_MOTION))
+        if not (SCENE_MIN - 0.01 <= s["dur"] <= SCENE_MAX + 0.01):
+            problems.append("مشهد %d: مدة %.2f بره المدى" % (s["i"] + 1, s["dur"]))
+        metrics.append(row)
+        t += s["dur"]
+    if len(scenes) < 3:
+        problems.append("عدد المشاهد أقل من ٣")
+    for p in problems:
+        log("بوابة: " + p)
+    return (not problems), problems, metrics
