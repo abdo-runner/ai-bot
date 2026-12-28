@@ -300,19 +300,36 @@ AR_CATALOG = {
 }
 i18n = I18n()
 Params = tuple[Any, ...]
+TURSO_URL = os.getenv("TURSO_DATABASE_URL", "").strip()
+TURSO_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()
+
+
 class Database:
-    """ One async wrapper around sqlite3, safe for the bot event loop."""
+    """ One async wrapper around sqlite3 (or Turso when configured), safe for the bot event loop."""
     def __init__(self, path: str = "bot.db") -> None:
         self.path = path
-        self._conn: sqlite3.Connection | None = None
+        self._conn = None
         self._lock = asyncio.Lock()
+        self._remote = bool(TURSO_URL)
     async def connect(self) -> Database:
         if self._conn is None:
-            self._conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
-            self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA foreign_keys=ON")
+            if self._remote:
+                import libsql_experimental as libsql  # noqa: PLC0415
+                self._conn = libsql.connect(TURSO_URL, auth_token=TURSO_TOKEN)
+            else:
+                self._conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
+                self._conn.row_factory = sqlite3.Row
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.execute("PRAGMA foreign_keys=ON")
         return self
+
+    def _as_dict(self, cursor, row):
+        if row is None:
+            return None
+        if self._remote:
+            cols = [d[0] for d in (cursor.description or [])]
+            return dict(zip(cols, row))
+        return dict(row)
     @property
     def conn(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -327,13 +344,21 @@ class Database:
         self.conn.commit()
         return cursor.lastrowid if cursor.lastrowid is not None else cursor.rowcount
     async def fetchone(self, sql: str, params: Params = ()) -> dict[str, Any] | None:
+        def run():
+            cursor = self.conn.execute(sql, params)
+            return self._as_dict(cursor, cursor.fetchone())
         async with self._lock:
-            row = await asyncio.to_thread(lambda: self.conn.execute(sql, params).fetchone())
-        return dict(row) if row is not None else None
+            return await asyncio.to_thread(run)
     async def fetchall(self, sql: str, params: Params = ()) -> list[dict[str, Any]]:
+        def run():
+            cursor = self.conn.execute(sql, params)
+            rows = cursor.fetchall()
+            if self._remote:
+                cols = [d[0] for d in (cursor.description or [])]
+                return [dict(zip(cols, row)) for row in rows]
+            return [dict(row) for row in rows]
         async with self._lock:
-            rows = await asyncio.to_thread(lambda: self.conn.execute(sql, params).fetchall())
-        return [dict(row) for row in rows]
+            return await asyncio.to_thread(run)
     async def close(self) -> None:
         if self._conn is not None:
             await asyncio.to_thread(self._conn.close)
