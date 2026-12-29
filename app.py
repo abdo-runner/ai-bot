@@ -1742,7 +1742,7 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
                   daily: str | None = None) -> None:
     import time as _time
     job = VIDEO_JOBS[job_id]
-    if os.environ.get("VIDEO_RENDER_ENABLED", "1") != "1":
+    if os.environ.get("VIDEO_RENDER_ENABLED", "1").strip() == "0":
         _remote_enqueue(job_id, topic, chat_id, kind)
         return
     job.update(status="running", queue_pos=0)
