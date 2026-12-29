@@ -285,8 +285,8 @@ def register(app) -> None:
         return send_file(path, mimetype="audio/wav", as_attachment=True,
                          download_name="zakai-voice.wav")
 
-    @app.get("/r/<code>")    def referral_page(code: str):
-        owner = _owner_for_code(code)
+    @app.get("/r/<code>")
+    def referral_page(code: str):        owner = _owner_for_code(code)
         if not owner:
             return BAD % "كود الإحالة مش معروف", 404
         counts = accounts.referral_count(owner)
