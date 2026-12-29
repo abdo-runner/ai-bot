@@ -1998,8 +1998,9 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 (f"تمام، نوع المحتوى: {label}. " if label else "")
                 + "بجهّز الفيديو دلوقتي (سكربت + صوت + مونتاج). "
                 "هبعتهولك هنا نفسه أول ما يخلص — حوالي دقيقة.")
+            opts = video_options(text)
             try:
-                VIDEO_HOOK(text, message.chat.id, kind)
+                VIDEO_HOOK(text, message.chat.id, kind, opts=opts)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("video hook failed")
                 await bot.send_message(message.chat.id, f"حصلت مشكلة في تشغيل الفيديو: {type(exc).__name__}")
@@ -2989,13 +2990,38 @@ def channel_link(user_id: int) -> str:
 VIDEO_HOOK = None  # app.py بيربطها بدالة تشغيل الفيديو
 PUBLISH_APPROVE = None  # app.py بيربطها بدالة النشر بعد موافقة المستخدم
 VIDEO_NOUNS = ("فيديو", "فديو", "ريلز", "شورت", "مقطع", "كليب")
-VIDEO_VERBS = ("اعمل", "أعمل", "انشئ", "أنشئ", "انشي", "عايز", "عاوز", "جهز", "جهّز",
-               "سجل", "سجّل", "طلع", "هات", "اعملي", "اعمللي")
+VIDEO_VERBS = ("اعمل", "أعمل", "انشئ", "أنشئ", "انشي", "انشا", "عايز", "عاوز", "محتاج",
+               "جهز", "جهّز", "حضر", "حضّر", "سجل", "سجّل", "طلع", "هات", "اعملي", "اعمللي",
+               "اصنع", "اصنعي", "اصنعلي", "سوي", "سوّي", "سويلی", "سويلي", "انتج", "أنتج",
+               "ركب", "ابعت", "ابعتلي", "صمم", "صممي")
+
+
+AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+def video_options(text: str) -> dict:
+    """يقرأ من الرسالة: المدة بالثواني، وهل المطلوب مونتاج عالي."""
+    low = (text or "").translate(AR_DIGITS).lower()
+    target = None
+    match = re.search(r"(\d+)\s*(?:ثانية|ثانيه|ثواني|ثوانى|ث|sec|s\b)", low)
+    if match:
+        try:
+            target = max(10, min(90, int(match.group(1))))
+        except ValueError:
+            target = None
+    fast = any(k in low for k in ("مونتاج عالي", "أعلى مونتاج", "اعلى مونتاج", "أعلي مونتاج",
+                                  "اعلي مونتاج", "مونتاج سريع", "مونتاج حماسي", "قطع سريع",
+                                  "مونتاج قوي", "مونتاج احترافي"))
+    return {"target": target, "fast": fast}
 
 
 def wants_video(text: str) -> bool:
     low = (text or "").lower()
-    return any(noun in low for noun in VIDEO_NOUNS) and any(verb in low for verb in VIDEO_VERBS)
+    if not any(noun in low for noun in VIDEO_NOUNS):
+        return False
+    if any(verb in low for verb in VIDEO_VERBS):
+        return True
+    return bool(video_options(low).get("target"))
 
 
 def content_types_command(bot: AsyncTeleBot) -> None:
