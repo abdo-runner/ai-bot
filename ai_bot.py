@@ -3128,7 +3128,26 @@ VOICE_KEY = "voice"
 DEFAULT_VOICE = "ar-EG-ShakirNeural"
 
 # (لغة/بلد) → (صوت راجل، صوت ست)
-FEMALE_VOICE_DEFAULT = "5f5a3310ec564e3690c75e38051faeae"  # Fish Audio: صوت بنت رقيقة مصرية
+FEMALE_VOICE_DEFAULT = "5f5a3310ec564e3690c75e38051faeae"  # Fish Audio: بنت رقيقة مصرية
+MALE_VOICE_DEFAULT = "b4be6cb9d15c4bf49972f3f52f2c6b98"    # Fish Audio: شاب مصري ١
+FISH_TIMEOUT = 4  # ثواني — بعدها نروح edge بنفس الجنس
+
+FEMALE_HINTS = ("انتي", "إنتي", "يا بنت", "حبيبتي", "يا قمر", "بتتكلمي", "عايزة",
+                "قوليلي", "بتعملي", "هتعملي", "خدي", "تعالي")
+MALE_HINTS = ("انت ", "إنت ", "يا اسطى", "يا صاحبي", "عايز ", "بتعمل ", "قولي ",
+              "يا زعيم", "يا معلم")
+
+
+def detect_gender(text: str) -> str:
+    """يحسّد جنس المخاطَب من صيغة الكلام — فاضي لو مش واضح."""
+    low = (text or "").lower()
+    fem = sum(1 for w in FEMALE_HINTS if w in low)
+    male = sum(1 for w in MALE_HINTS if w in low)
+    if fem > male:
+        return "female"
+    if male > fem:
+        return "male"
+    return ""
 FEMALE_EDGE_FALLBACK = "ar-SY-AmanyNeural"
 GENDER_KEY = "voice_gender"
 
@@ -3156,7 +3175,7 @@ def fish_say(text: str, voice: str = FEMALE_VOICE_DEFAULT) -> bytes:
                  "Content-Type": "application/json",
                  "model": "s3-pro-free"})
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with urllib.request.urlopen(req, timeout=FISH_TIMEOUT) as resp:
             blob = resp.read()
     except Exception as exc:  # noqa: BLE001
         logger.warning("fish tts failed: %s: %s", type(exc).__name__, str(exc)[:160])
@@ -3384,14 +3403,22 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         await ChatMessage.create(user_id=user.id, chat_id=message.chat.id,
                                  session_id=session.id, role="assistant", content=answer)
         saved = await ChatSetting.fetch(user.id, VOICE_KEY)
-        gender = (await ChatSetting.fetch(user.id, GENDER_KEY)) or "male"
+        gender = await ChatSetting.fetch(user.id, GENDER_KEY)
+        if not gender:
+            gender = detect_gender(text) or "male"
+            await ChatSetting.put(user.id, GENDER_KEY, gender)
         spoken = _spoken_short(answer)
         locale = detect_locale(message.from_user, text)
+        # النص الأول فورًا، وبعده الصوت — مش نستنى التوليد
+        if spoken.strip() and spoken.strip() != answer.strip():
+            await bot.send_message(message.chat.id, answer)
         audio = b""
-        if gender == "female" and locale.startswith("ar"):
-            audio = await asyncio.to_thread(fish_say, spoken)
+        if locale.startswith("ar"):
+            fish_voice = FEMALE_VOICE_DEFAULT if gender == "female" else MALE_VOICE_DEFAULT
+            audio = await asyncio.to_thread(fish_say, spoken, fish_voice)
             if not audio:
-                audio = await edge_say(spoken, FEMALE_EDGE_FALLBACK)
+                edge_voice = FEMALE_EDGE_FALLBACK if gender == "female" else "ar-EG-ShakirNeural"
+                audio = await edge_say(spoken, edge_voice)
         if not audio:
             voice = saved or voice_for(message.from_user, text, female=(gender == "female"))
             audio = await edge_say(spoken, voice)
@@ -3414,7 +3441,7 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
                 "تغيّره بـ /voice شكير أو /voice سلمى أو /voice حامد أو /voice انجليزي")
             return
         low = arg.lower()
-        if any(w in low for w in ("بنت", "ست", "female", "انثى", "أنثى")):
+        if any(w in low for w in ("بنت", "ست", "female", "انثى", "أنثى", "girl")):
             await ChatSetting.put(user.id, GENDER_KEY, "female")
             await ChatSetting.put(user.id, VOICE_KEY, "")
             await bot.send_message(message.chat.id, "تمام، هتكلم بصوت بنت مصرية.")
@@ -3424,7 +3451,7 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
             if sample:
                 await bot.send_voice(message.chat.id, InputFile(io.BytesIO(sample), "voice.mp3"))
             return
-        if any(w in low for w in ("راجل", "ولد", "male", "شكير", "shakir")):
+        if any(w in low for w in ("راجل", "ولد", "male", "شكير", "shakir", "boy")):
             await ChatSetting.put(user.id, GENDER_KEY, "male")
             await ChatSetting.put(user.id, VOICE_KEY, "")
             await bot.send_message(message.chat.id, "تمام، رجعت لصوت Shakir المصري.")
