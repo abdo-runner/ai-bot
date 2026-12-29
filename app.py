@@ -1622,6 +1622,66 @@ def _voice_gemini_named(text: str, path: str, voice: str) -> tuple[bool, str]:
     return True, ""
 
 
+def _minimax_key() -> str:
+    try:
+        import admin_panel  # noqa: PLC0415
+        return admin_panel.secret_get("tts:minimax")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _minimax_call(path: str, body: dict) -> dict:
+    import urllib.error as _ue
+    key = _minimax_key()
+    if not key:
+        raise RuntimeError("مفتاح MiniMax مش محفوظ")
+    req = urllib.request.Request(
+        "https://api.minimax.io" + path,
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Bearer " + key})
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            return json.loads(resp.read().decode())
+    except _ue.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode()[:300]
+        except Exception:  # noqa: BLE001
+            pass
+        raise RuntimeError("HTTP %s: %s" % (exc.code, detail)) from exc
+
+
+def minimax_voices() -> dict:
+    return _minimax_call("/v1/get_voice", {"voice_type": "all"})
+
+
+def _voice_minimax(text: str, path: str, voice: str) -> tuple[bool, str]:
+    """MiniMax TTS (speech-02)."""
+    try:
+        body = {"model": "speech-02-hd", "text": text, "stream": False,
+                "language_boost": "Arabic",
+                "voice_setting": {"voice_id": voice or "Arabic_Serena", "speed": 1.0,
+                                  "vol": 1.0, "pitch": 0},
+                "audio_setting": {"sample_rate": 32000, "bitrate": 128000,
+                                  "format": "mp3", "channel": 1}}
+        data = _minimax_call("/v1/t2a_v2", body)
+    except Exception as exc:  # noqa: BLE001
+        return False, "%s: %s" % (type(exc).__name__, str(exc)[:300])
+    status = (data.get("base_resp") or {}).get("status_code", 0)
+    if status not in (0, None):
+        return False, "minimax %s: %s" % (status, (data.get("base_resp") or {}).get("status_msg", ""))
+    hexaudio = ((data.get("data") or {}).get("audio") or "")
+    if len(hexaudio) < 1000:
+        return False, "رد صوتي فاضي"
+    raw = bytes.fromhex(hexaudio)
+    with open(path, "wb") as fh:
+        fh.write(raw)
+    if os.path.getsize(path) < 2000:
+        return False, "ملف صغير أوي"
+    return True, ""
+
+
 def _voice_line(text: str, path: str, voice: str) -> bool:
     """الصوت: Gemini TTS الأول، وبعده edge-tts بمحاولات، وآخر حل gTTS."""
     import asyncio as _asyncio
@@ -2422,6 +2482,22 @@ def api_vision():
                    reason=str(verdict.get("reason") or "")[:300])
 
 
+@app.get("/api/tts/voices")
+def api_tts_voices():
+    """قائمة أصوات MiniMax — من غير أي مفتاح في الرد."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    try:
+        data = minimax_voices()
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, str(exc)[:300])), 502
+    out = []
+    for item in (data.get("system_voice") or []) + (data.get("voice_cloning") or []):
+        out.append({"voice_id": item.get("voice_id"), "name": item.get("voice_name"),
+                    "lang": item.get("language") or item.get("description")})
+    return jsonify(ok=True, count=len(out), voices=out[:200])
+
+
 @app.route("/api/tts", methods=["GET", "POST"])
 def api_tts():
     """نص -> wav في نداء واحد بصوت واحد.
@@ -2444,7 +2520,11 @@ def api_tts():
         import tempfile
         work = tempfile.mkdtemp(prefix="tts-")
         mp3 = os.path.join(work, "all.mp3")
-        if engine == "gemini":
+        if engine == "minimax":
+            okm, errm = _voice_minimax(text, mp3, voice)
+            if not okm:
+                return jsonify(ok=False, engine="minimax", voice=voice, error=errm), 502
+        elif engine == "gemini":
             okg, errg = _voice_gemini_named(text, mp3, voice)
             if not okg:
                 return jsonify(ok=False, engine="gemini", voice=voice, error=errg), 502

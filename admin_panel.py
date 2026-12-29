@@ -100,6 +100,41 @@ def _kv_put(key: str, value: str) -> None:
         _exec("INSERT INTO key_values (key, value) VALUES (?,?)", (key, value))
 
 
+_SECRET_SEED = (os.environ.get("WEBHOOK_SECRET") or os.environ.get("ADMIN_PANEL_PASSWORD") or "zakai-local-secret")
+
+
+def _secret_cipher() -> bytes:
+    import hashlib
+    base = _SECRET_SEED.encode()
+    return hashlib.sha256(base).digest()
+
+
+def secret_put(name: str, value: str) -> None:
+    """يخزّن سرّ مشفّر (XOR بستريم من SECRET) — مش بيتعرض في أي واجهة."""
+    raw = value.encode()
+    key = _secret_cipher()
+    blob = bytes(b ^ key[i % len(key)] for i, b in enumerate(raw))
+    import base64 as _b64
+    _kv_put("secret:" + name, _b64.b64encode(blob).decode())
+
+
+def secret_get(name: str) -> str:
+    import base64 as _b64
+    stored = _kv_get("secret:" + name)
+    if not stored:
+        return ""
+    try:
+        blob = _b64.b64decode(stored.encode())
+    except Exception:  # noqa: BLE001
+        return ""
+    key = _secret_cipher()
+    return bytes(b ^ key[i % len(key)] for i, b in enumerate(blob)).decode(errors="ignore")
+
+
+def secret_has(name: str) -> bool:
+    return bool(_kv_get("secret:" + name))
+
+
 def log_action(action: str, detail: str = "") -> None:
     _exec("INSERT INTO admin_log (action, detail, created) VALUES (?,?,?)",
           (action[:80], detail[:500], _now()))
@@ -816,6 +851,57 @@ def register(app) -> None:
                 "cooldown": int(manager.cooling(name)) if manager and hasattr(manager, "cooling") else 0,
             })
         return jsonify(ok=True, providers=out)
+
+    @app.route("/admin/tts-keys", methods=["GET", "POST"])
+    @require_admin
+    def admin_tts_keys_page():
+        msg = ""
+        if request.method == "POST":
+            name = (request.form.get("name") or "").strip().lower()
+            value = (request.form.get("value") or "").strip()
+            if name in ("minimax", "fish", "hume") and value:
+                secret_put("tts:" + name, value)
+                log_action("tts-key", name)
+                msg = "تم حفظ مفتاح " + name
+            else:
+                msg = "اسم المزوّد أو المفتاح مش صح"
+        state = {n: secret_has("tts:" + n) for n in ("minimax", "fish", "hume")}
+        html = [
+            "<!doctype html><meta charset=utf-8><title>TTS keys</title>",
+            "<style>body{font-family:system-ui;background:#0f1115;color:#e7e9ee;padding:24px;max-width:640px}"
+            "input,select,button{font:inherit;padding:8px;margin:6px 0;width:100%;background:#171a21;"
+            "color:#e7e9ee;border:1px solid #2a2f3a;border-radius:8px}</style>",
+            "<h2>مفاتيح مزوّدي الصوت</h2>",
+            "<p>" + (" · ".join(k + ": " + ("محفوظ" if v else "فاضي") for k, v in state.items())) + "</p>",
+        ]
+        if msg:
+            html.append("<p><b>" + msg + "</b></p>")
+        html.append("<form method=post><select name=name>"
+                    "<option value=minimax>MiniMax</option>"
+                    "<option value=fish>Fish Audio</option>"
+                    "<option value=hume>Hume</option></select>"
+                    "<input type=password name=value placeholder='الصق المفتاح هنا' autocomplete=off>"
+                    "<button type=submit>حفظ</button></form>")
+        return "".join(html)
+
+    @app.get("/admin/api/tts-keys")
+    @require_admin
+    def admin_tts_keys():
+        return jsonify(ok=True, minimax=secret_has("tts:minimax"))
+
+    @app.post("/admin/api/tts-keys")
+    @require_admin
+    def admin_tts_keys_save():
+        payload = request.get_json(force=True, silent=True) or {}
+        name = str(payload.get("name") or "").strip().lower()
+        value = str(payload.get("value") or "").strip()
+        if name not in ("minimax", "fish", "hume"):
+            return jsonify(ok=False, error="مزوّد غير معروف"), 400
+        if not value:
+            return jsonify(ok=False, error="مفتاح فاضي"), 400
+        secret_put("tts:" + name, value)
+        log_action("tts-key", name)
+        return jsonify(ok=True, name=name, saved=True)
 
     @app.post("/admin/api/providers")
     @require_admin
