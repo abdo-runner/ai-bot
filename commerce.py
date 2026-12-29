@@ -20,7 +20,7 @@ METHOD_LABELS = {
 # فودافون كاش مفعّل دلوقتي بس. الباقي جاهز ومقفول لحد ما عبدو يفتحه من اللوحة.
 DEFAULT_PAY = {
     "methods": {
-        "vodafone_cash": {"enabled": True, "value": ""},
+        "vodafone_cash": {"enabled": True, "value": "01112913974"},
         "binance": {"enabled": False, "value": ""},
         "paypal": {"enabled": False, "value": ""},
     }
