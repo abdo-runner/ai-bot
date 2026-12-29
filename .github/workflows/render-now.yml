@@ -1,0 +1,49 @@
+name: render-now
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: zakai-render-now
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: deps
+        run: pip install --quiet -r requirements.txt numpy
+
+      - name: render job
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          APP_KEY: ${{ secrets.ZAKAI_KEY }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          MANUAL_JOB_ID: "40a269df6627"
+          MANUAL_TARGET: "30"
+          MANUAL_FAST: "0"
+          MANUAL_VOICE: "ar-EG-ShakirNeural"
+          MANUAL_RATE: "-14%"
+          MANUAL_TOPIC: |-
+            اعمل لي فيديو كرتون مدته 30 ثانيه
+          MANUAL_SCRIPT: |-
+            كان في راجل ماشي في حر الصحراء وتعبان
+            شاف كلب عطشان مش قادر يتحرك من التعب
+            نزل البير وملى جزمته ميه وسقى الكلب ده
+            ربنا غفر له كل ذنوبه بسبب العمل البسيط
+            اوعى تستهون بأي خير بتعمله مهما كان صغير
+          MANUAL_CAPTION: |-
+            فعل بسيط دخل صاحبه الجنة.. اوعى تستهون بالخير!
+            
+            #قصص_دينية #عبرة #عمل_الخير #مصر #حكايات_مصرية #ثواب #إحسان #رحمة
+        run: python actions_job.py
