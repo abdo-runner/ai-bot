@@ -261,7 +261,7 @@ async def _setup_telegram_ui(bot) -> None:
         log(f"telegram types missing: {exc}")
         return
     try:
-        await bot.set_my_commands([
+        await bot.set_my_commands(scope=None, language_code=None, commands=[
             BotCommand("start", "ابدأ من هنا"),
             BotCommand("admin", "لوحة الأدمن"),
             BotCommand("buy", "القناة التانية"),
