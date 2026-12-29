@@ -4,6 +4,31 @@ on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
+    inputs:
+      topic:
+        description: "الموضوع (فاضي = اسحب جوب معلّق من البوت)"
+        required: false
+        default: ""
+      script:
+        description: "السكربت بالكامل (سطر لكل مشهد)"
+        required: false
+        default: ""
+      target:
+        description: "مدة الفيديو بالثواني (مثال 30)"
+        required: false
+        default: ""
+      fast:
+        description: "مونتاج عالي 1 = مشاهد ٢.٨-٣.٢ث"
+        required: false
+        default: "0"
+      job_id:
+        description: "آيدي الجوب (اختياري)"
+        required: false
+        default: ""
+      caption:
+        description: "الكابشن (اختياري)"
+        required: false
+        default: ""
 
 concurrency:
   group: zakai-render
@@ -31,4 +56,10 @@ jobs:
           APP_URL: ${{ secrets.APP_URL }}
           APP_KEY: ${{ secrets.ZAKAI_KEY }}
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          MANUAL_TOPIC: ${{ inputs.topic }}
+          MANUAL_SCRIPT: ${{ inputs.script }}
+          MANUAL_TARGET: ${{ inputs.target }}
+          MANUAL_FAST: ${{ inputs.fast }}
+          MANUAL_JOB_ID: ${{ inputs.job_id }}
+          MANUAL_CAPTION: ${{ inputs.caption }}
         run: python actions_job.py
