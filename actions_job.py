@@ -210,14 +210,27 @@ def run_job(job):
             durations = []
             engines = set()
     if not used_prebuilt:
-        for i, line in enumerate(lines):
-            mp3 = os.path.join(WORK, "v%d.mp3" % i)
-            engine = say(line, mp3, voice, rate)
-            if not engine:
-                post_result(job_id, "failed", error="الصوت فشل على السطر %d" % (i + 1))
-                return 1
-            engines.add(engine)
-            durations.append(cine.media_dur(mp3))
+        # نداء Gemini واحد للفيلم كله + تقسيمه على الصمت؛ لو فشل نرجع للسطر سطر.
+        try:
+            import voice_single  # noqa: PLC0415
+            voice_all = os.path.join(WORK, "voice_all.mp3")
+            if _gemini_say("\n".join(lines), voice_all):
+                durations = voice_single.split_by_silence(voice_all, lines, WORK)
+                engines.add("gemini-single")
+                log("voice: نداء واحد ->", len(durations), "مقطع")
+        except Exception as exc:  # noqa: BLE001
+            log("single-call voice failed:", type(exc).__name__, str(exc)[:150])
+            durations = []
+        if len(durations) != len(lines):
+            durations = []
+            for i, line in enumerate(lines):
+                mp3 = os.path.join(WORK, "v%d.mp3" % i)
+                engine = say(line, mp3, voice, rate)
+                if not engine:
+                    post_result(job_id, "failed", error="الصوت فشل على السطر %d" % (i + 1))
+                    return 1
+                engines.add(engine)
+                durations.append(cine.media_dur(mp3))
     voice_seconds = round(time.time() - STARTED, 1)
     log("voice done:", voice_seconds, "s via", ",".join(sorted(engines)))
 

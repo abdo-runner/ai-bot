@@ -1774,6 +1774,33 @@ def _render_finish(job_id: str, status: str) -> dict:
     return item
 
 
+def _dispatch_render_workflow(job_id: str) -> bool:
+    """يوقّظ render.yml فورًا (workflow_dispatch) بدل ما يستنى cron كل ٥ دقايق."""
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    repo = os.environ.get("GITHUB_REPO", "").strip()
+    if not token or not repo:
+        log("dispatch skipped: GITHUB_TOKEN/GITHUB_REPO مش متظبطين")
+        return False
+    branch = os.environ.get("GITHUB_BRANCH", "main").strip() or "main"
+    url = "https://api.github.com/repos/%s/actions/workflows/render.yml/dispatches" % repo
+    body = json.dumps({"ref": branch, "inputs": {"job_id": job_id}}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={
+        "Accept": "application/vnd.github+json",
+        "Authorization": "Bearer " + token,
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Content-Type": "application/json",
+        "User-Agent": "ai-bot-render-dispatch",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            ok = resp.status in (204, 201, 200)
+        log("dispatch sent for " + job_id)
+        return ok
+    except Exception as exc:  # noqa: BLE001
+        log(f"dispatch failed: {type(exc).__name__}: {exc}")
+        return False
+
+
 def _remote_enqueue(job_id: str, topic: str, chat_id: int | None, kind: str | None) -> None:
     """مفيش رندر على السيرفر ده: بنجهّز السكربت والكابشن ونسيبه في الطابور لـGitHub Actions."""
     job = VIDEO_JOBS[job_id]
@@ -1808,6 +1835,7 @@ def _remote_enqueue(job_id: str, topic: str, chat_id: int | None, kind: str | No
                      "voice_times": (voice_info.get("sentences") if voice_info else []),
                      "voice_secs": (voice_info.get("dur") if voice_info else 0),
                      "status": "pending", "created": int(time.time())})
+    _dispatch_render_workflow(job_id)
     job["steps"] = "remote"
     _log_job("video", topic, "running", "مستني رندر على GitHub Actions",
              user_id=chat_id or 0)
@@ -1864,14 +1892,25 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
 
     job["steps"] = "voice"
     job["peak_mb"] = cine.peak_mb()
+    import voice_single  # noqa: PLC0415
+    voice_all = os.path.join(work, "voice_all.mp3")
     durations = []
-    for i, line in enumerate(lines):
-        mp3 = os.path.join(work, f"v{i}.mp3")
-        if not _voice_line(line, mp3, spec.get("voice", "ar-EG-ShakirNeural")):
-            job.update(status="error", error=f"الصوت فشل على السطر {i + 1}")
-            _log_job("video", topic, "failed", f"tts line {i + 1}")
-            return
-        durations.append(cine.media_dur(mp3))
+    if _voice_line("\n".join(lines), voice_all, spec.get("voice", "ar-EG-ShakirNeural")):
+        try:
+            durations = voice_single.split_by_silence(voice_all, lines, work)
+            log("voice: نداء واحد -> %d مقطع في %.1f ث" % (len(durations), _time.time() - job["started"]))
+        except Exception as exc:  # noqa: BLE001
+            log(f"single-call split failed: {type(exc).__name__}: {exc}")
+            durations = []
+    if len(durations) != len(lines):  # رجوع آمن للطريقة القديمة لو النداء الواحد فشل
+        durations = []
+        for i, line in enumerate(lines):
+            mp3 = os.path.join(work, f"v{i}.mp3")
+            if not _voice_line(line, mp3, spec.get("voice", "ar-EG-ShakirNeural")):
+                job.update(status="error", error=f"الصوت فشل على السطر {i + 1}")
+                _log_job("video", topic, "failed", f"tts line {i + 1}")
+                return
+            durations.append(cine.media_dur(mp3))
 
     job["peak_after_voice_mb"] = cine.peak_mb()
     mp4 = os.path.join(work, "final.mp4")
@@ -2256,6 +2295,9 @@ def queue_position(job_id: str) -> int:
     return 0
 
 
+VIDEO_ETA_TEXT = "تمام، بجهّز الفيديو دلوقتي — بياخد عادة ٢–٤ دقايق وهبعتهولك هنا أول ما يخلص."
+
+
 def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = None,
                     daily: str | None = None, opts: dict | None = None) -> str:
     """يحط job الفيديو في الطابور ويرجّع الآيدي (بيتنادى من البوت على تليجرام)."""
@@ -2271,7 +2313,7 @@ def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = N
     if chat_id and bot:
         try:
             _bot_call(bot.send_message, chat_id,
-                      "تمام، بجهّز الفيديو — هياخد حوالي ٨-١٠ دقايق وهبعتهولك أول ما يخلص.")
+                      VIDEO_ETA_TEXT)
         except Exception as exc:  # noqa: BLE001
             log(f"start notice failed: {type(exc).__name__}: {exc}")
     return job_id

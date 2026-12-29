@@ -2081,6 +2081,15 @@ async def stream_answer(
         else:
             await bot.send_message(chat_id, error)
         return None
+def _video_eta() -> str:
+    """نص واحد للوقت — مصدره app.py عشان ميبقاش في رقمين مختلفين."""
+    try:
+        from app import VIDEO_ETA_TEXT
+        return VIDEO_ETA_TEXT
+    except Exception:  # noqa: BLE001
+        return "تمام، بجهّز الفيديو دلوقتي — بياخد عادة ٢–٤ دقايق وهبعتهولك هنا أول ما يخلص."
+
+
 def chat_command(bot: AsyncTeleBot) -> None:
     async def respond(message: Message, prompt: str) -> None:
         # خط أحمر: في الشات الخاص، المحادثة لازم تكون بين صاحبها والبوت بس.
@@ -2146,8 +2155,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
             await bot.send_message(
                 message.chat.id,
                 (f"تمام، نوع المحتوى: {label}. " if label else "")
-                + "بجهّز الفيديو دلوقتي (سكربت + صوت + مونتاج). "
-                "هبعتهولك هنا نفسه أول ما يخلص — حوالي دقيقة.")
+                + _video_eta())
             opts = video_options(text)
             try:
                 VIDEO_HOOK(text, message.chat.id, kind, opts=opts)
