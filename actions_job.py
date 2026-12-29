@@ -33,6 +33,29 @@ def _call(path, params=None, data=None, headers=None, timeout=180):
         return resp.read()
 
 
+def manual_job():
+    """جوب بيتشغّل بإيد من الـworkflow (workflow_dispatch) — للعينات والتجارب."""
+    topic = os.environ.get("MANUAL_TOPIC", "").strip()
+    script = os.environ.get("MANUAL_SCRIPT", "").strip()
+    if not topic and not script:
+        return None
+    try:
+        target = float(os.environ.get("MANUAL_TARGET") or 0)
+    except ValueError:
+        target = 0
+    return {
+        "id": os.environ.get("MANUAL_JOB_ID", "").strip() or ("m" + uuid.uuid4().hex[:10]),
+        "topic": topic or "فكرة",
+        "script": script or topic,
+        "voice": os.environ.get("MANUAL_VOICE", "").strip() or "ar-EG-ShakirNeural",
+        "rate": os.environ.get("MANUAL_RATE", "").strip() or "-12%",
+        "caption": os.environ.get("MANUAL_CAPTION", "").strip(),
+        "chat_id": None,
+        "target": target or None,
+        "fast": os.environ.get("MANUAL_FAST", "") == "1",
+    }
+
+
 def get_pending():
     raw = _call("/api/render/pending", {"key": APP_KEY}, timeout=60)
     data = json.loads(raw.decode("utf-8"))
@@ -168,7 +191,9 @@ def run_job(job):
 
     catalog = cine.load_catalog()
     video, scenes = cine.build(script, topic, catalog, WORK, voice_lines=durations,
-                               log=lambda m: log("cine:", m))
+                               log=lambda m: log("cine:", m),
+                               target=job.get("target") or None,
+                               fast=bool(job.get("fast")))
     log("render done:", round(time.time() - STARTED, 1), "s")
 
     parts = []
@@ -204,6 +229,10 @@ def main():
     if not APP_URL or not APP_KEY:
         log("APP_URL/APP_KEY مش مضبوطين")
         return 2
+    manual = manual_job()
+    if manual:
+        log("manual job:", manual["id"], "target:", manual.get("target"), "fast:", manual.get("fast"))
+        return run_job(manual)
     try:
         job = get_pending()
     except Exception as exc:  # noqa: BLE001
