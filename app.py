@@ -2320,7 +2320,7 @@ def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = N
     return job_id
 
 
-@app.get("/api/tts")
+@app.route("/api/tts", methods=["GET", "POST"])
 def api_tts():
     """نص -> wav في نداء واحد بصوت واحد.
 
@@ -2329,12 +2329,13 @@ def api_tts():
     """
     if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
         abort(403)
-    text = (request.args.get("text") or "").strip()
+    payload = request.get_json(force=True, silent=True) or {}
+    text = (request.args.get("text") or payload.get("text") or "").strip()
     if not text:
         return jsonify(ok=False, error="text فاضي"), 400
     if len(text) > 4000:
         return jsonify(ok=False, error="النص طويل أوي (أقصى 4000 حرف)"), 400
-    voice = (request.args.get("voice") or "ar-EG-SalmaNeural").strip()
+    voice = (request.args.get("voice") or payload.get("voice") or "ar-EG-SalmaNeural").strip()
     started = time.time()
     try:
         import tempfile
