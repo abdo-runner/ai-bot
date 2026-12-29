@@ -295,6 +295,10 @@ def _boot() -> None:
     try:
         _holder["ai"] = _import_bot_module()
         ai = _holder["ai"]
+        try:
+            _apply_voice_config()
+        except Exception:  # noqa: BLE001
+            pass
         bot = ai.initialize()
         _holder["bot"] = bot
 
@@ -1726,6 +1730,102 @@ def _provider_key(name: str) -> str:
         return ""
 
 
+# ===== Cartesia (Sonic) + Groq (Orpheus) — مزوّدين صوت سريعين =====
+CARTESIA_VERSION = "2025-04-16"
+CARTESIA_MODEL = "sonic-3.6"
+LAST_TTS_META: dict = {}
+
+
+def _cartesia_request(path: str, body=None, method: str = "POST"):
+    import urllib.error as _ue
+    key = _provider_key("cartesia")
+    if not key:
+        raise RuntimeError("مفتاح Cartesia مش محفوظ")
+    headers = {"Authorization": "Bearer " + key,
+               "Cartesia-Version": CARTESIA_VERSION,
+               "Content-Type": "application/json"}
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request("https://api.cartesia.ai" + path, data=data,
+                                 headers=headers, method=method)
+    try:
+        return urllib.request.urlopen(req, timeout=30)
+    except _ue.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode()[:300]
+        except Exception:  # noqa: BLE001
+            pass
+        raise RuntimeError("HTTP %s: %s" % (exc.code, detail)) from exc
+
+
+def cartesia_voices(language: str = "ar") -> list:
+    with _cartesia_request("/voices?language=" + urllib.parse.quote(language), method="GET") as resp:
+        data = json.loads(resp.read().decode())
+    items = data.get("data") if isinstance(data, dict) else data
+    return items or []
+
+
+def _voice_cartesia(text: str, path: str, voice: str, language: str = "ar") -> tuple[bool, str]:
+    """Cartesia Sonic — بيرجّع mp3. بيقيس أول بايت (TTFB) والزمن الكلي."""
+    t0 = time.time()
+    try:
+        body = {"model_id": CARTESIA_MODEL, "transcript": text, "voice": voice,
+                "language": language,
+                "output_format": {"container": "mp3", "sample_rate": 44100, "bit_rate": 128000}}
+        resp = _cartesia_request("/tts/bytes", body)
+        with resp:
+            head = resp.read(1)
+            ttfb = int((time.time() - t0) * 1000)
+            blob = head + resp.read()
+        LAST_TTS_META.clear()
+        LAST_TTS_META.update(engine="cartesia", voice=voice, ttfb_ms=ttfb,
+                             total_ms=int((time.time() - t0) * 1000), bytes=len(blob))
+        if len(blob) < 2000:
+            return False, "رد صوتي صغير أوي (%d بايت)" % len(blob)
+        with open(path, "wb") as fh:
+            fh.write(blob)
+        return True, ""
+    except Exception as exc:  # noqa: BLE001
+        return False, "%s: %s" % (type(exc).__name__, str(exc)[:300])
+
+
+def _voice_groq(text: str, path: str, voice: str) -> tuple[bool, str]:
+    """Groq Orpheus (عربي سعودي) — للمقارنة بس."""
+    import urllib.error as _ue
+    key = _provider_key("groq")
+    if not key:
+        return False, "مفتاح Groq مش محفوظ"
+    body = {"model": "canopylabs/orpheus-arabic-saudi", "input": text,
+            "voice": voice or "lulwa", "response_format": "wav"}
+    req = urllib.request.Request("https://api.groq.com/openai/v1/audio/speech",
+                                 data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json",
+                                          "Authorization": "Bearer " + key})
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            head = resp.read(1)
+            ttfb = int((time.time() - t0) * 1000)
+            blob = head + resp.read()
+    except _ue.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode()[:300]
+        except Exception:  # noqa: BLE001
+            pass
+        return False, "HTTP %s: %s" % (exc.code, detail)
+    except Exception as exc:  # noqa: BLE001
+        return False, "%s: %s" % (type(exc).__name__, str(exc)[:200])
+    LAST_TTS_META.clear()
+    LAST_TTS_META.update(engine="groq", voice=voice, ttfb_ms=ttfb,
+                         total_ms=int((time.time() - t0) * 1000), bytes=len(blob))
+    if len(blob) < 2000:
+        return False, "رد صوتي صغير أوي"
+    with open(path, "wb") as fh:
+        fh.write(blob)
+    return True, ""
+
+
 def _fish_call(path: str, body=None, raw: bool = False):
     import urllib.error as _ue
     key = _provider_key("fish")
@@ -2582,7 +2682,7 @@ def api_tts_key_save():
     payload = request.get_json(force=True, silent=True) or {}
     name = str(payload.get("name") or "minimax").strip().lower()
     value = str(payload.get("value") or "").strip()
-    if name not in ("minimax", "fish", "hume"):
+    if name not in ("minimax", "fish", "hume", "cartesia", "groq", "camb"):
         return jsonify(ok=False, error="مزوّد غير معروف"), 400
     if len(value) < 8:
         return jsonify(ok=False, error="مفتاح قصير"), 400
@@ -2729,6 +2829,17 @@ def api_tts_voices():
     engine = (request.args.get("engine") or "minimax").strip().lower()
     lang = (request.args.get("lang") or "ar").strip()
     try:
+        if engine == "cartesia":
+            items = cartesia_voices(lang)
+            out = []
+            for item in items:
+                out.append({"voice_id": item.get("id"),
+                            "name": item.get("name"),
+                            "gender": item.get("gender"),
+                            "language": item.get("language"),
+                            "description": (item.get("description") or "")[:120],
+                            "is_public": item.get("is_public")})
+            return jsonify(ok=True, engine="cartesia", count=len(out), voices=out[:200])
         if engine == "fish":
             data = fish_voices(lang, (request.args.get("q") or "").strip())
             items = data.get("items") or data.get("models") or []
@@ -2747,6 +2858,53 @@ def api_tts_voices():
         out.append({"voice_id": item.get("voice_id"), "name": item.get("voice_name"),
                     "lang": item.get("language") or item.get("description")})
     return jsonify(ok=True, engine="minimax", count=len(out), voices=out[:200])
+
+
+VOICE_CONFIG_KEY = "voice:config"
+
+
+def _apply_voice_config() -> dict:
+    """يقرا إعدادات الصوت المحفوظة ويلزّقها على موديول البوت (من غير ديبلوي)."""
+    ai = _holder.get("ai")
+    cfg = {}
+    try:
+        cfg = _kv_json_get(VOICE_CONFIG_KEY) or {}
+    except Exception:  # noqa: BLE001
+        cfg = {}
+    if ai is not None and cfg:
+        try:
+            if cfg.get("engine"):
+                ai.VOICE_ENGINE = str(cfg["engine"]).lower()
+            if cfg.get("female"):
+                ai.CARTESIA_FEMALE_DEFAULT = str(cfg["female"])
+            if cfg.get("male"):
+                ai.CARTESIA_MALE_DEFAULT = str(cfg["male"])
+        except Exception:  # noqa: BLE001
+            pass
+    return cfg
+
+
+@app.route("/api/voice/config", methods=["GET", "POST"])
+def api_voice_config():
+    """قراءة/تغيير محرّك الصوت والصوت المختار من غير ديبلوي."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    cfg = _apply_voice_config()
+    if request.method == "POST":
+        payload = request.get_json(force=True, silent=True) or {}
+        for field in ("engine", "female", "male"):
+            val = str(payload.get(field) or "").strip()
+            if val:
+                cfg[field] = val
+        _kv_json_put(VOICE_CONFIG_KEY, cfg)
+        _apply_voice_config()
+    ai = _holder.get("ai")
+    out = dict(cfg)
+    if ai is not None:
+        out["live"] = {"engine": getattr(ai, "VOICE_ENGINE", ""),
+                       "female": getattr(ai, "CARTESIA_FEMALE_DEFAULT", ""),
+                       "male": getattr(ai, "CARTESIA_MALE_DEFAULT", "")}
+    return jsonify(ok=True, **out)
 
 
 @app.route("/api/tts", methods=["GET", "POST"])
@@ -2779,6 +2937,15 @@ def api_tts():
             okm, errm = _voice_minimax(text, mp3, voice)
             if not okm:
                 return jsonify(ok=False, engine="minimax", voice=voice, error=errm), 502
+        elif engine == "cartesia":
+            okc, errc = _voice_cartesia(text, mp3, voice,
+                                        (request.args.get("lang") or payload.get("lang") or "ar").strip())
+            if not okc:
+                return jsonify(ok=False, engine="cartesia", voice=voice, error=errc), 502
+        elif engine == "groq":
+            okq, errq = _voice_groq(text, mp3, voice)
+            if not okq:
+                return jsonify(ok=False, engine="groq", voice=voice, error=errq), 502
         elif engine == "gemini":
             okg, errg = _voice_gemini_named(text, mp3, voice)
             if not okg:
@@ -2790,7 +2957,12 @@ def api_tts():
         if not os.path.exists(wav):
             return jsonify(ok=False, error="convert failed"), 502
         log("tts ok: %d chars in %ss voice=%s" % (len(text), round(time.time() - started, 1), voice))
-        return send_file(wav, mimetype="audio/wav", as_attachment=False)
+        out = send_file(wav, mimetype="audio/wav", as_attachment=False)
+        try:
+            out.headers["X-TTS-Meta"] = json.dumps(LAST_TTS_META)
+        except Exception:  # noqa: BLE001
+            pass
+        return out
     except Exception as exc:
         log("tts failed: %s: %s" % (type(exc).__name__, exc))
         return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 502

@@ -3254,6 +3254,53 @@ DEFAULT_VOICE = "ar-EG-ShakirNeural"
 # (لغة/بلد) → (صوت راجل، صوت ست)
 FEMALE_VOICE_DEFAULT = "5f5a3310ec564e3690c75e38051faeae"  # Fish Audio: بنت رقيقة مصرية
 MALE_VOICE_DEFAULT = "b4be6cb9d15c4bf49972f3f52f2c6b98"    # Fish Audio: شاب مصري ١
+
+# ===== Cartesia (Sonic) — المزوّد السريع الأساسي =====
+VOICE_ENGINE = (os.environ.get("VOICE_ENGINE") or "cartesia").strip().lower()
+CARTESIA_MODEL = "sonic-3.6"
+CARTESIA_VERSION = "2025-04-16"
+CARTESIA_FEMALE_DEFAULT = os.environ.get("CARTESIA_FEMALE_VOICE", "")
+CARTESIA_MALE_DEFAULT = os.environ.get("CARTESIA_MALE_VOICE", "")
+CARTESIA_TIMEOUT = 8
+
+
+def _cartesia_tts_key() -> str:
+    try:
+        import admin_panel  # noqa: PLC0415
+        return admin_panel.secret_get("tts:cartesia")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def cartesia_say(text: str, voice: str, language: str = "ar") -> bytes:
+    """mp3 من Cartesia Sonic. بيرجع b"" لو فشل — المتصل يعمل fallback."""
+    key = _cartesia_tts_key()
+    if not key or not voice or not (text or "").strip():
+        return b""
+    import urllib.error as _ue
+    body = {"model_id": CARTESIA_MODEL, "transcript": text, "voice": voice,
+            "language": language,
+            "output_format": {"container": "mp3", "sample_rate": 44100, "bit_rate": 128000}}
+    req = urllib.request.Request("https://api.cartesia.ai/tts/bytes",
+                                 data=json.dumps(body).encode(),
+                                 headers={"Authorization": "Bearer " + key,
+                                          "Cartesia-Version": CARTESIA_VERSION,
+                                          "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=CARTESIA_TIMEOUT) as resp:
+            blob = resp.read()
+    except _ue.HTTPError as exc:
+        try:
+            logger.warning("cartesia HTTP %s: %s", exc.code, exc.read().decode()[:200])
+        except Exception:  # noqa: BLE001
+            pass
+        return b""
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("cartesia error: %s", type(exc).__name__)
+        return b""
+    if len(blob) < 2000:
+        return b""
+    return blob
 FISH_TIMEOUT = 20  # سقف نداء Fish نفسه
 FISH_BUDGET = 7   # لو Fish ما خلصش في المدة دي، نبعت edge فورًا (Fish يكمل في الخلفية للكاش)
 
@@ -3295,8 +3342,12 @@ VOICE_LOG: list[dict] = []
 
 
 def pick_voice(gender: str) -> tuple[str, str]:
-    """المكان الوحيد اللي بيختار الصوت: (engine, voice_id) — Fish دايمًا الأول."""
+    """المكان الوحيد اللي بيختار الصوت: (engine, voice_id)."""
     g = gender if gender in ("male", "female") else "male"
+    if VOICE_ENGINE == "cartesia" and _cartesia_tts_key():
+        cid = CARTESIA_FEMALE_DEFAULT if g == "female" else CARTESIA_MALE_DEFAULT
+        if cid:
+            return "cartesia", cid
     return "fish", (FEMALE_VOICE_DEFAULT if g == "female" else MALE_VOICE_DEFAULT)
 
 
@@ -3382,6 +3433,8 @@ def start_warmer() -> None:
     """يسخّن كاش Fish بهدوء: سطر كل ٣٠ ثانية، من غير ما نضرب الـthrottle."""
     if _WARMER_STARTED["on"] or os.environ.get("VOICE_WARM", "1") != "1":
         return
+    if VOICE_ENGINE == "cartesia" and _cartesia_tts_key():
+        return  # مش محتاجين نسخّن Fish طول ما Cartesia شغّال
     _WARMER_STARTED["on"] = True
 
     def _loop():
@@ -3417,14 +3470,42 @@ def start_warmer() -> None:
 
 
 async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
-    """edge فورًا بنفس الجنس، وFish في الخلفية يملا الكاش (hybrid)."""
-    engine, fish_voice = pick_voice(gender)
-    edge_voice = edge_voice_for(gender)
+    """Cartesia الأول (سريع) → Fish → edge، بنفس الجنس دايماً."""
+    engine, voice = pick_voice(gender)
     t0 = time.time()
-    cached = _cache_get((fish_voice, text))
+    cached = _cache_get((voice, text))
     if cached:
-        _voice_event("fish-cache", fish_voice, 0, text[:40])
-        return "fish-cache", fish_voice, cached
+        _voice_event(engine + "-cache", voice, 0, text[:40])
+        return engine + "-cache", voice, cached
+    if engine == "cartesia":
+        audio = b""
+        try:
+            audio = await asyncio.wait_for(asyncio.to_thread(cartesia_say, text, voice),
+                                           timeout=CARTESIA_TIMEOUT + 2)
+        except Exception:  # noqa: BLE001
+            audio = b""
+        if audio:
+            ms = int((time.time() - t0) * 1000)
+            _voice_event("cartesia", voice, ms, text[:40])
+            if len(text) <= 80:
+                _cache_put((voice, text), audio)
+            return "cartesia", voice, audio
+        logger.warning("cartesia فشل — بنروح على fish/edge")
+        fish_voice = FEMALE_VOICE_DEFAULT if gender == "female" else MALE_VOICE_DEFAULT
+        if _fish_healthy():
+            audio = await asyncio.to_thread(fish_say, text, fish_voice)
+            if audio:
+                ms = int((time.time() - t0) * 1000)
+                _voice_event("fish", fish_voice, ms, text[:40])
+                if len(text) <= 80:
+                    _cache_put((fish_voice, text), audio)
+                return "fish", fish_voice, audio
+        edge_voice = edge_voice_for(gender)
+        audio = await edge_say(text, edge_voice)
+        _voice_event("edge", edge_voice, int((time.time() - t0) * 1000), "cartesia+fish فشلوا")
+        return "edge", edge_voice, audio
+    fish_voice = voice
+    edge_voice = edge_voice_for(gender)
     if _fish_healthy():
         audio = await asyncio.to_thread(fish_say, text, fish_voice)
         if audio:

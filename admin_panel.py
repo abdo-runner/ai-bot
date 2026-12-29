@@ -882,13 +882,13 @@ def register(app) -> None:
         if request.method == "POST":
             name = (request.form.get("name") or "").strip().lower()
             value = (request.form.get("value") or "").strip()
-            if name in ("minimax", "fish", "hume") and value:
+            if name in ("minimax", "fish", "hume", "cartesia", "groq", "camb") and value:
                 secret_put("tts:" + name, value)
                 log_action("tts-key", name)
                 msg = "تم حفظ مفتاح " + name
             else:
                 msg = "اسم المزوّد أو المفتاح مش صح"
-        state = {n: secret_has("tts:" + n) for n in ("minimax", "fish", "hume")}
+        state = {n: secret_has("tts:" + n) for n in ("minimax", "fish", "cartesia", "groq", "camb")}
         html = [
             "<!doctype html><meta charset=utf-8><title>TTS keys</title>",
             "<style>body{font-family:system-ui;background:#0f1115;color:#e7e9ee;padding:24px;max-width:640px}"
@@ -902,7 +902,10 @@ def register(app) -> None:
         html.append("<form method=post><select name=name>"
                     "<option value=minimax>MiniMax</option>"
                     "<option value=fish>Fish Audio</option>"
-                    "<option value=hume>Hume</option></select>"
+                    "<option value=hume>Hume</option>"
+                    "<option value=cartesia>Cartesia</option>"
+                    "<option value=groq>Groq</option>"
+                    "<option value=camb>Camb.ai</option></select>"
                     "<input type=password name=value placeholder='الصق المفتاح هنا' autocomplete=off>"
                     "<button type=submit>حفظ</button></form>")
         return "".join(html)
@@ -918,7 +921,7 @@ def register(app) -> None:
         payload = request.get_json(force=True, silent=True) or {}
         name = str(payload.get("name") or "").strip().lower()
         value = str(payload.get("value") or "").strip()
-        if name not in ("minimax", "fish", "hume"):
+        if name not in ("minimax", "fish", "hume", "cartesia", "groq", "camb"):
             return jsonify(ok=False, error="مزوّد غير معروف"), 400
         if not value:
             return jsonify(ok=False, error="مفتاح فاضي"), 400
