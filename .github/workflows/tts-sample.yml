@@ -18,25 +18,21 @@ jobs:
           python-version: "3.11"
 
       - name: deps
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-          pip install --quiet edge-tts
+        run: pip install --quiet edge-tts
 
       - name: tts one call
-        run: |
-          python tts_one.py
-          ffmpeg -y -v error -i voice_one.mp3 -ar 24000 -ac 1 samples/voice_one.wav
-          cat voice_times.json
+        run: python tts_one.py
 
       - name: publish sample
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p samples
-          git config user.name "zakai-tts"
-          git config user.email "zakai-tts@users.noreply.github.com"
+          git config user.name zakai-tts
+          git config user.email zakai-tts@users.noreply.github.com
+          cp voice_one.mp3 samples/voice_one.mp3
           cp voice_times.json samples/voice_times.json
           git add -f samples
-          git commit -m "tts: continuous voice sample" || echo nothing
-          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git commit -m tts-sample || echo nothing
+          git remote set-url origin https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git
           GIT_TERMINAL_PROMPT=0 git push origin HEAD:main
