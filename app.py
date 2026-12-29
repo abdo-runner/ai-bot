@@ -1818,7 +1818,8 @@ def _remote_enqueue(job_id: str, topic: str, chat_id: int | None, kind: str | No
     voice_info = None
     try:
         import voice as _voice_mod  # noqa: PLC0415
-        voice_info = _voice_mod.synthesize(script)
+        voice_dir = str(WORKSPACE / ("voice-" + job_id))
+        voice_info = _voice_mod.synthesize(script, workdir=voice_dir)
         _voice_mod.REGISTRY[job_id] = voice_info
         job["voice_secs"] = voice_info["dur"]
         log("voice ok: %ss, %d sentences" % (voice_info["dur"], len(voice_info["sentences"])))
@@ -2317,6 +2318,30 @@ def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = N
         except Exception as exc:  # noqa: BLE001
             log(f"start notice failed: {type(exc).__name__}: {exc}")
     return job_id
+
+
+@app.get("/api/render/voice")
+def api_render_voice():
+    """بيدي الـrunner ملف الصوت الجاهز (نداء Gemini واحد) بدل ما يعمل TTS بنفسه."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    job_id = request.args.get("id", "")
+    info = None
+    try:
+        import voice as _voice_mod  # noqa: PLC0415
+        info = _voice_mod.REGISTRY.get(job_id)
+    except Exception as exc:  # noqa: BLE001
+        log(f"voice registry failed: {type(exc).__name__}: {exc}")
+        info = None
+    path = (info or {}).get("wav_path") or ""
+    if not path or not os.path.exists(path):
+        # لو الخدمة اتعملها restart والذاكرة ضاعت، بنلاقي الملف على القرص.
+        fallback = str(WORKSPACE / ("voice-" + job_id) / "voice.wav")
+        path = fallback if os.path.exists(fallback) else ""
+    if not path:
+        log(f"voice file missing for job {job_id}")
+        abort(404)
+    return send_file(path, mimetype="audio/wav", as_attachment=False)
 
 
 @app.get("/api/video/job")

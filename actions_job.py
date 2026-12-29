@@ -222,15 +222,11 @@ def run_job(job):
             log("single-call voice failed:", type(exc).__name__, str(exc)[:150])
             durations = []
         if len(durations) != len(lines):
-            durations = []
-            for i, line in enumerate(lines):
-                mp3 = os.path.join(WORK, "v%d.mp3" % i)
-                engine = say(line, mp3, voice, rate)
-                if not engine:
-                    post_result(job_id, "failed", error="الصوت فشل على السطر %d" % (i + 1))
-                    return 1
-                engines.add(engine)
-                durations.append(cine.media_dur(mp3))
+            # قاعدة صارمة: مفيش فيديو بصوت مختلط. لو نداء الصوت الواحد فشل،
+            # الجوب يفشل ويتعاد بدل ما يتبعت صوت بيغيّر بين السطور.
+            post_result(job_id, "failed",
+                        error="الصوت: نداء واحد فشل — الجوب هيتعاد ومش هتبعت نسخة بصوت مختلط")
+            return 1
     voice_seconds = round(time.time() - STARTED, 1)
     log("voice done:", voice_seconds, "s via", ",".join(sorted(engines)))
 
