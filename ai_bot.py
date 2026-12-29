@@ -2192,6 +2192,73 @@ def brief_keyboard(brief: dict):
     return kb
 
 
+
+DOC_KEY = "doc_extract"
+
+DOC_PROMPT = (
+    "اقرأ الصورة/الملف ده واستخرج المحتوى. رجّع JSON بس بالشكل ده:\n"
+    '{"kind":"story|invoice|list|general","title":"عنوان قصير","text":"النص المستخرج كامل",'
+    '"draft":["سطر","سطر"],"missing":["سؤال واحد أو اتنين بالكتير عن الناقص"]}\n'
+    "لو المستند كامل ومفيهوش ناقص، سيب missing فاضية. ممنوع أي كلام برّه الـJSON.\n"
+    "لو المستخدم كتب تلميح عن نوع المستند، استخدمه: %s"
+)
+
+
+def _gemini_vision(data: bytes, mime: str, hint: str) -> dict:
+    import base64 as _b64
+    if not GOOGLE_KEY:
+        return {}
+    body = {
+        "contents": [{"parts": [
+            {"inline_data": {"mime_type": mime, "data": _b64.b64encode(data).decode()}},
+            {"text": DOC_PROMPT % (hint or "لا يوجد")},
+        ]}],
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4000},
+    }
+    req = urllib.request.Request(
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        "gemini-2.5-flash:generateContent?key=" + GOOGLE_KEY,
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            raw = json.loads(resp.read().decode())
+        text = "".join(p.get("text", "") for p in
+                       raw.get("candidates", [{}])[0].get("content", {}).get("parts", []))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("vision extract failed: %s", type(exc).__name__)
+        return {"error": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        return json.loads(text)
+    except Exception:  # noqa: BLE001
+        start, end = text.find("{"), text.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                return json.loads(text[start:end + 1])
+            except Exception:  # noqa: BLE001
+                pass
+    return {"kind": "general", "title": "مستند", "text": text[:3000], "draft": [], "missing": []}
+
+
+def doc_render(doc: dict) -> str:
+    kind = doc.get("kind") or "general"
+    title = doc.get("title") or "مستند"
+    lines = doc.get("draft") or []
+    label = {"story": "📖 حكاية", "invoice": "🧾 فاتورة", "list": "📋 قايمة"}.get(kind, "📄 مستند")
+    out = ["%s — %s" % (label, title), ""]
+    if lines:
+        out.extend(str(x) for x in lines[:25])
+    text = (doc.get("text") or "").strip()
+    if text:
+        out.append("")
+        out.append("النص المستخرج:")
+        out.append(text[:1200] + ("…" if len(text) > 1200 else ""))
+    return "\n".join(out)
+
 def brief_summary(brief: dict) -> str:
     intent = {"video": "فيديو", "image": "صورة", "text": "كتابة", "audio": "صوت"}.get(
         brief.get("intent") or "", brief.get("intent") or "")
@@ -2320,6 +2387,25 @@ def chat_command(bot: AsyncTeleBot) -> None:
             intent = brief.get("intent") or "video"
             await brief_clear(uid)
             await bot.answer_callback_query(call.id, "تمام، بدأت")
+            if intent == "doc":
+                stored = await ChatSetting.fetch(uid, DOC_KEY)
+                try:
+                    doc = json.loads(stored) if stored else {}
+                except Exception:  # noqa: BLE001
+                    doc = {}
+                if not doc:
+                    await bot.send_message(chat_id, "مفيش مستند محفوظ — ابعته تاني.")
+                    return
+                body = doc_render(doc)
+                await bot.send_message(chat_id, "تمام، نفّذت المسودة ✅")
+                try:
+                    name = re.sub(r"[^\w\u0600-\u06FF]+", "_", (doc.get("title") or "doc"))[:40]
+                    await bot.send_document(
+                        chat_id, InputFile(io.BytesIO(body.encode("utf-8")), name + ".txt"),
+                        visible_file_name=name + ".txt")
+                except Exception:  # noqa: BLE001
+                    logger.exception("doc send failed")
+                return
             if intent == "video" and VIDEO_HOOK and topic:
                 opts = video_options(topic)
                 opts.update({"style": values.get("style"), "duration": values.get("duration"),
@@ -3599,6 +3685,46 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
             await bot.send_voice(message.chat.id, InputFile(io.BytesIO(audio), "zakai.mp3"))
         else:
             await bot.send_message(message.chat.id, answer)
+
+    @bot.message_handler(content_types=["photo", "document"],
+                         func=lambda m: m.chat.type == "private")
+    async def _(message: Message) -> None:
+        user = await get_user(message.from_user)
+        hint = (message.caption or "").strip()
+        try:
+            if message.photo:
+                info = await bot.get_file(message.photo[-1].file_id)
+                mime = "image/jpeg"
+            else:
+                doc = message.document
+                if not doc:
+                    return
+                mime = doc.mime_type or "application/octet-stream"
+                if not (mime.startswith("image/") or mime == "application/pdf"):
+                    await bot.send_message(message.chat.id, "ابعت صورة أو PDF بس.")
+                    return
+                info = await bot.get_file(doc.file_id)
+            data = await bot.download_file(info.file_path)
+        except Exception:  # noqa: BLE001
+            logger.exception("doc download failed")
+            await bot.send_message(message.chat.id, "مقدرتش أنزّل الملف، ابعت تاني.")
+            return
+        await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+        doc = _gemini_vision(data, mime, hint)
+        if doc.get("error"):
+            await bot.send_message(message.chat.id, "مقدرتش أقرا الملف: " + str(doc["error"])[:120])
+            return
+        await ChatSetting.put(user.id, DOC_KEY, json.dumps(doc, ensure_ascii=False))
+        draft = doc_render(doc)
+        await bot.send_message(message.chat.id, draft[:3500])
+        missing = [q for q in (doc.get("missing") or []) if str(q).strip()][:2]
+        brief = {"intent": "doc", "kind": doc.get("kind") or "general",
+                 "values": {"topic": (doc.get("title") or "مستند")[:120]}}
+        await brief_put(user.id, brief)
+        if missing:
+            await bot.send_message(message.chat.id, "محتاج منك حاجتين بس:\n• " + "\n• ".join(missing))
+        await bot.send_message(message.chat.id, "أبدأ أنفّذ المسودة دي؟",
+                               reply_markup=brief_keyboard(brief))
 
     @bot.message_handler(commands=["voice"])
     async def _(message: Message) -> None:

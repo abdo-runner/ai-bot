@@ -2595,6 +2595,33 @@ def api_tts_key_save():
     return jsonify(ok=True, name=name, saved=True, has=bool(_minimax_key()))
 
 
+@app.post("/api/doc/extract")
+def api_doc_extract():
+    """استخراج من صورة/PDF (base64) — نفس مسار البوت، للاختبار."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    payload = request.get_json(force=True, silent=True) or {}
+    b64 = str(payload.get("image_b64") or "")
+    mime = str(payload.get("mime") or "image/jpeg")
+    hint = str(payload.get("hint") or "")
+    if not b64:
+        return jsonify(ok=False, error="image_b64 مطلوب"), 400
+    import base64 as _b64
+    try:
+        data = _b64.b64decode(b64)
+    except Exception:  # noqa: BLE001
+        return jsonify(ok=False, error="base64 غلط"), 400
+    ai = _holder.get("ai")
+    if ai is None:
+        return jsonify(ok=False, error="البوت لسه مش جاهز"), 503
+    doc = ai._gemini_vision(data, mime, hint)
+    if doc.get("error"):
+        return jsonify(ok=False, error=doc["error"]), 502
+    return jsonify(ok=True, kind=doc.get("kind"), title=doc.get("title"),
+                   text=doc.get("text"), draft=doc.get("draft"),
+                   missing=doc.get("missing"), rendered=ai.doc_render(doc))
+
+
 @app.get("/api/voice/simulate")
 def api_voice_simulate():
     """يشغّل مسار الرد الصوتي الحقيقي (speak) ويقول الـengine/الصوت + الـhash."""
