@@ -1569,6 +1569,59 @@ def _voice_gemini(text: str, path: str) -> bool:
     return False
 
 
+def _voice_gemini_named(text: str, path: str, voice: str) -> tuple[bool, str]:
+    """Gemini TTS بصوت محدد. بيرجع (نجح؟, آخر خطأ)."""
+    import base64 as _b64
+    import urllib.error as _ue
+    import urllib.request as _ur
+    if not GOOGLE_KEY:
+        return False, "GOOGLE_API_KEY مش مضبوط"
+    payload = {"contents": [{"parts": [{"text": text}]}],
+               "generationConfig": {"responseModalities": ["AUDIO"],
+                                    "speechConfig": {"voiceConfig": {
+                                        "prebuiltVoiceConfig": {"voiceName": voice}}}}}
+    req = _ur.Request(
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        "gemini-2.5-flash-preview-tts:generateContent?key=" + GOOGLE_KEY,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"})
+    try:
+        with _ur.urlopen(req, timeout=90) as resp:
+            data = json.loads(resp.read().decode())
+    except _ue.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode()[:300]
+        except Exception:  # noqa: BLE001
+            pass
+        return False, "HTTP %s: %s" % (exc.code, body)
+    except Exception as exc:  # noqa: BLE001
+        return False, "%s: %s" % (type(exc).__name__, str(exc)[:200])
+    pcm = b""
+    for part in data.get("candidates", [{}])[0].get("content", {}).get("parts", []):
+        inline = part.get("inlineData") or part.get("inline_data")
+        if inline and inline.get("data"):
+            pcm = _b64.b64decode(inline["data"])
+            break
+    if len(pcm) < 2000:
+        return False, "رد فاضي من الموديل"
+    raw = path + ".pcm"
+    with open(raw, "wb") as fh:
+        fh.write(pcm)
+    import imageio_ffmpeg
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    run = subprocess.run([ff, "-v", "error", "-y", "-f", "s16le", "-ar", "24000",
+                          "-ac", "1", "-i", raw, "-c:a", "libmp3lame", "-b:a", "128k", path],
+                         capture_output=True, text=True)
+    try:
+        os.remove(raw)
+    except OSError:
+        pass
+    if run.returncode != 0 or os.path.getsize(path) < 2000:
+        return False, "ffmpeg فشل"
+    return True, ""
+
+
 def _voice_line(text: str, path: str, voice: str) -> bool:
     """الصوت: Gemini TTS الأول، وبعده edge-tts بمحاولات، وآخر حل gTTS."""
     import asyncio as _asyncio
@@ -2385,12 +2438,17 @@ def api_tts():
     if len(text) > 4000:
         return jsonify(ok=False, error="النص طويل أوي (أقصى 4000 حرف)"), 400
     voice = (request.args.get("voice") or payload.get("voice") or "ar-EG-SalmaNeural").strip()
+    engine = (request.args.get("engine") or payload.get("engine") or "").strip().lower()
     started = time.time()
     try:
         import tempfile
         work = tempfile.mkdtemp(prefix="tts-")
         mp3 = os.path.join(work, "all.mp3")
-        if not _voice_line(text, mp3, voice):
+        if engine == "gemini":
+            okg, errg = _voice_gemini_named(text, mp3, voice)
+            if not okg:
+                return jsonify(ok=False, engine="gemini", voice=voice, error=errg), 502
+        elif not _voice_line(text, mp3, voice):
             return jsonify(ok=False, error="tts failed"), 502
         wav = os.path.join(work, "all.wav")
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", mp3, wav], capture_output=True)
