@@ -432,9 +432,11 @@ async function decide(id,action){if(!confirm((action==='approve'?'تأكيد':'�
 
 async function loadUsers(){try{const d=await api('/admin/api/users');
  const rows=(d.users||[]).map(u=>'<tr><td>'+esc(u.email)+'</td><td><span class="pill '+(u.plan==='extra'?'ok':'')+'">'+esc(u.plan)+'</span></td><td>'+u.channels+'</td><td>'+u.referrals+'</td><td>'+u.videos+'</td><td>'+u.per_day+'</td><td>'+esc(u.created||'')+
- '</td><td>'+(u.plan==='extra'?'<button class="act" onclick="userAct(\\''+u.email+'\\',\\'reset\\')">إرجاع مجاني</button>':'<button class="act ok" onclick="userAct(\\''+u.email+'\\',\\'unlock\\')">فتح قناة تانية</button>')+
+ '</td><td>'+(u.plan==='extra'?'<button class="act" onclick="userAct(\\''+u.email+'\\',\\'reset\\')">إرجاع مجاني</button>':'<button class="act ok" onclick="userAct(\\''+u.email+'\\',\\'unlock\\')">فتح قناة تانية</button>')+'</td><td><button class="act bad" onclick="delUser(\\''+u.email+'\\')">مسح</button>'+
  '</td></tr>').join('');
  document.querySelector('#userList').innerHTML='<table><tr><th>الحساب</th><th>الخطة</th><th>قنوات</th><th>إحالات</th><th>فيديوهات</th><th>فيديو/يوم</th><th>بدأ</th><th></th></tr>'+rows+'</table>'}catch(e){document.querySelector('#userList').textContent=e.message}}
+async function delUser(email){const c=prompt('مسح الحساب نهائيًا: '+email+'\\nاكتب الإيميل نفسه للتأكيد');if(!c)return;
+ try{const d=await api('/admin/api/user',{method:'POST',body:JSON.stringify({email,action:'delete',confirm:c})});alert(d.message||'تم');loadUsers()}catch(e){alert(e.message)}}
 async function userAct(email,action){if(!confirm(action+' — '+email+'؟'))return;
  try{const d=await api('/admin/api/user',{method:'POST',body:JSON.stringify({email,action})});alert(d.message||'تم');loadUsers()}catch(e){alert(e.message)}}
 
@@ -718,6 +720,20 @@ def register(app) -> None:
         elif action == "reset":
             _exec("UPDATE accounts SET plan = 'free', unlocked_at = NULL WHERE email = ?", (email,))
             message = "رجع للخطة المجانية"
+        elif action == "delete":
+            if str(payload.get("confirm") or "").strip().lower() != email.lower():
+                return jsonify(ok=False, error="للتأكيد اكتب الإيميل نفسه في confirm"), 400
+            channel_ids = [row.get("id") for row in
+                           _rows("SELECT id FROM channels WHERE email = ?", (email,))]
+            for channel_id in channel_ids:
+                for table in ("channel_secrets", "video_runs", "channel_memory", "channel_events"):
+                    _exec("DELETE FROM " + table + " WHERE channel_id = ?", (channel_id,))
+            _exec("DELETE FROM channels WHERE email = ?", (email,))
+            _exec("DELETE FROM referrals WHERE owner_email = ? OR referred_email = ?", (email, email))
+            _exec("DELETE FROM payments WHERE email = ?", (email,))
+            _exec("DELETE FROM accounts WHERE email = ?", (email,))
+            _exec("DELETE FROM key_values WHERE key = ?", ("buyreq:" + email,))
+            message = "اتمسح الحساب و" + str(len(channel_ids)) + " قناة وكل بياناته"
         else:
             return jsonify(ok=False, error="إجراء غير معروف"), 400
         log_action("user", f"{email} {action}")
