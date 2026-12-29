@@ -1974,6 +1974,8 @@ PERSONA = (
     "اتكلم بالعامية المصرية، جمل قصيرة وبسيطة، وبقد رسالته بالظبط: لو سألك سؤال قصير رد قصير، "
     "ولو حكى لك حاجة اسمع ورد عليها كلام حقيقي مش قوالب. "
     "نوّع في بداية كل رد وفي طريقته، وممنوع تكرر نفس الجملة أو نفس الافتتاحية مرتين. "
+    "خلي الرد قصير جدًا: ٣-٤ سطور كتير عليه، ولو الرد صوتي خليه سطرين بالكتير. "
+    "لو محتاج تفاصيل، اكتب السطرين واسأل لو عايز يكمل. "
     "ممنوع تقول إنك بوت أو موديل أو تشرح نفسك، وممنوع تعمل قوائم أو نقاط أو عناوين، "
     "وممنوع تحط إيموجي كتير (إيموجي واحد على الأكثر، وأغلب الوقت من غيره). "
     "لما يطلب حاجة كبيرة اعملها فعلاً وارجع بالنتيجة جاهزة، ومتقولش مش قادر ومتحوّلوش لحد. "
@@ -2107,6 +2109,14 @@ BRIEF_FIELDS = {
         ("voice", "الصوت؟", list(VOICE_CHOICES)),
         ("speed", "السرعة؟", [("عادي", "0"), ("أسرع", "+10%"), ("أبطأ", "-10%")]),
     ],
+    "app": [
+        ("platform", "التطبيق لأي منصة؟", [("ويب", "web"), ("أندرويد", "android")]),
+        ("features", "أهم حاجة فيه؟", [("شات", "chat"), ("دفع", "pay"), ("لوحة إدارة", "admin")]),
+    ],
+    "website": [
+        ("kind", "نوع الموقع؟", [("تعريفي", "landing"), ("متجر", "shop"), ("مدونة", "blog")]),
+        ("pages", "كام صفحة؟", [("صفحة", "1"), ("٣ صفحات", "3"), ("٥ صفحات", "5")]),
+    ],
 }
 
 
@@ -2122,6 +2132,10 @@ def brief_intent(text: str):
         return "image"
     if any(w in low for w in ("صوت", "فويس", "تعليق صوتي")):
         return "audio"
+    if any(w in low for w in ("تطبيق", "ابلكيشن", "أبليكيشن")):
+        return "app"
+    if any(w in low for w in ("موقع", "لاندنج", "صفحة هبوط")):
+        return "website"
     if any(w in low for w in ("بوست", "مقال", "كابشن", "سكريبت")):
         return "text"
     return None
@@ -3112,10 +3126,10 @@ DEFAULT_VOICE = "ar-EG-ShakirNeural"
 
 # (لغة/بلد) → (صوت راجل، صوت ست)
 VOICE_MAP: dict[str, tuple[str, str]] = {
-    "ar-eg": ("ar-EG-ShakirNeural", "ar-EG-SalmaNeural"),
+    "ar-eg": ("ar-EG-ShakirNeural", "ar-SA-ZariyahNeural"),
     "ar-sa": ("ar-SA-HamedNeural", "ar-SA-ZariyahNeural"),
     "ar-ae": ("ar-AE-HamdanNeural", "ar-AE-FatimaNeural"),
-    "ar": ("ar-EG-ShakirNeural", "ar-EG-SalmaNeural"),
+    "ar": ("ar-EG-ShakirNeural", "ar-SA-ZariyahNeural"),
     "en-us": ("en-US-GuyNeural", "en-US-AriaNeural"),
     "en-gb": ("en-GB-RyanNeural", "en-GB-SoniaNeural"),
     "en": ("en-US-GuyNeural", "en-US-AriaNeural"),
@@ -3175,6 +3189,17 @@ def voice_for(user: Any, text: str = "", female: bool = False) -> str:
     locale = detect_locale(user, text)
     pair = VOICE_MAP.get(locale) or VOICE_MAP["ar"]
     return pair[idx]
+
+
+def _spoken_short(text: str, limit: int = 220) -> str:
+    """أول جملتين بس للرد الصوتي."""
+    parts = [p.strip() for p in re.split(r"(?<=[.!؟\n])\s+", (text or "").strip()) if p.strip()]
+    out = ""
+    for part in parts[:2]:
+        if len(out) + len(part) + 1 > limit and out:
+            break
+        out = (out + " " + part).strip()
+    return out or (text or "")[:limit]
 
 
 def _chunk_text(text: str, size: int = 180) -> list[str]:
@@ -3321,7 +3346,8 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
                                  session_id=session.id, role="assistant", content=answer)
         saved = await ChatSetting.fetch(user.id, VOICE_KEY)
         voice = saved or voice_for(message.from_user, text)
-        audio = await edge_say(answer, voice)
+        spoken = _spoken_short(answer)
+        audio = await edge_say(spoken, voice)
         if audio:
             await bot.send_voice(message.chat.id, InputFile(io.BytesIO(audio), "zakai.mp3"))
         else:
