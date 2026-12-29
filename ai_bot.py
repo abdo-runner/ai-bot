@@ -3711,8 +3711,13 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
                                  session_id=session.id, role="assistant", content=answer)
         saved = await ChatSetting.fetch(user.id, VOICE_KEY)
         gender = await ChatSetting.fetch(user.id, GENDER_KEY)
-        if not gender:
-            gender = detect_gender(text) or "male"
+        hint = detect_gender(text)
+        if hint and hint != gender:
+            gender = hint
+            await ChatSetting.put(user.id, GENDER_KEY, gender)
+            logger.info("gender -> %s (from text)", gender)
+        elif not gender:
+            gender = "male"
             await ChatSetting.put(user.id, GENDER_KEY, gender)
         spoken = _spoken_short(answer)
         locale = detect_locale(message.from_user, text)
