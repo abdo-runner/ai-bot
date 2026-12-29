@@ -2595,6 +2595,49 @@ def api_tts_key_save():
     return jsonify(ok=True, name=name, saved=True, has=bool(_minimax_key()))
 
 
+@app.get("/api/voice/simulate")
+def api_voice_simulate():
+    """يشغّل مسار الرد الصوتي الحقيقي (speak) ويقول الـengine/الصوت + الـhash."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    text = (request.args.get("text") or "").strip()
+    gender = (request.args.get("gender") or "male").strip()
+    if not text:
+        return jsonify(ok=False, error="text فاضي"), 400
+    ai = _holder.get("ai")
+    if ai is None:
+        return jsonify(ok=False, error="البوت لسه مش جاهز"), 503
+    import hashlib as _hl
+    import asyncio as _asyncio
+    try:
+        engine, voice, audio = _asyncio.run(ai.speak(text, gender))
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, str(exc)[:200])), 500
+    return jsonify(ok=True, gender=gender, engine=engine, voice=voice,
+                   chars=len(text), bytes=len(audio or b""),
+                   sha256=_hl.sha256(audio or b"").hexdigest())
+
+
+@app.get("/api/voice/raw")
+def api_voice_raw():
+    """mp3 خام من Fish مباشرة (للمقارنة بالـhash بتاع مسار البوت)."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    text = (request.args.get("text") or "").strip()
+    voice = (request.args.get("voice") or "").strip()
+    if not text or not voice:
+        return jsonify(ok=False, error="text/voice مطلوبين"), 400
+    ai = _holder.get("ai")
+    if ai is None:
+        return jsonify(ok=False, error="البوت لسه مش جاهز"), 503
+    import hashlib as _hl
+    blob = ai.fish_say(text, voice)
+    if not blob:
+        return jsonify(ok=False, error="fish رجّع فاضي"), 502
+    return jsonify(ok=True, voice=voice, bytes=len(blob),
+                   sha256=_hl.sha256(blob).hexdigest())
+
+
 @app.get("/api/tts/selfcheck")
 def api_tts_selfcheck():
     """تشخيص: هل مفتاح Fish متاح للبوت؟ وإيه الـIDs المستخدمة؟ (من غير أي سرّ)."""

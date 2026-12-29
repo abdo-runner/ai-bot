@@ -3164,6 +3164,52 @@ VOICE_CACHE: dict[tuple[str, str], bytes] = {}
 VOICE_EVENTS: list[dict] = []
 
 
+EDGE_FOR_GENDER = {"male": "ar-EG-ShakirNeural", "female": FEMALE_EDGE_FALLBACK}
+VOICE_LOG: list[dict] = []
+
+
+def pick_voice(gender: str) -> tuple[str, str]:
+    """المكان الوحيد اللي بيختار الصوت: (engine, voice_id) — Fish دايمًا الأول."""
+    g = gender if gender in ("male", "female") else "male"
+    return "fish", (FEMALE_VOICE_DEFAULT if g == "female" else MALE_VOICE_DEFAULT)
+
+
+def edge_voice_for(gender: str) -> str:
+    return EDGE_FOR_GENDER.get(gender if gender in EDGE_FOR_GENDER else "male")
+
+
+async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
+    """ينفّذ مسار الصوت كامل: fish → edge بنفس الجنس. بيرجع (engine, voice, audio)."""
+    engine, voice = pick_voice(gender)
+    t0 = time.time()
+    ckey = (voice, text)
+    audio = _cache_get(ckey)
+    if audio:
+        _voice_event("cache", voice, 0, text[:40])
+        return "cache", voice, audio
+    audio = await asyncio.to_thread(fish_say, text, voice)
+    used = "fish"
+    if not audio:
+        used = "edge"
+        voice = edge_voice_for(gender)
+        audio = await edge_say(text, voice)
+    ms = int((time.time() - t0) * 1000)
+    _voice_event(used, voice, ms, "" if used == "fish" else "fish failed/timeout")
+    if audio and len(text) <= 80:
+        _cache_put(ckey, audio)
+    return used, voice, audio
+
+
+def log_voice(user_id, gender: str, engine: str, voice: str, chars: int, ms: int, error: str = "") -> None:
+    try:
+        VOICE_LOG.append({"ts": time.strftime("%H:%M:%S"), "user_id": str(user_id),
+                          "gender": gender, "engine": engine, "voice": voice,
+                          "chars": int(chars), "ms": int(ms), "error": (error or "")[:120]})
+        del VOICE_LOG[:-20]
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _voice_event(engine: str, voice: str, ms: int, extra: str = "") -> None:
     try:
         VOICE_EVENTS.append({"ts": time.strftime("%H:%M:%S"), "engine": engine,
@@ -3441,27 +3487,14 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         if spoken.strip() and spoken.strip() != answer.strip():
             await bot.send_message(message.chat.id, answer)
         audio = b""
+        used, used_voice = "", ""
         if locale.startswith("ar"):
-            fish_voice = FEMALE_VOICE_DEFAULT if gender == "female" else MALE_VOICE_DEFAULT
-            ckey = (fish_voice, spoken)
-            audio = _cache_get(ckey)
-            if audio:
-                VOICE_TIMING["tts"] = 0.0
-                _voice_event("cache", fish_voice, 0, spoken[:40])
-            if not audio:
-                t0 = time.time()
-                audio = await asyncio.to_thread(fish_say, spoken, fish_voice)
-                used, why = "fish", ""
-                if not audio:
-                    edge_voice = FEMALE_EDGE_FALLBACK if gender == "female" else "ar-EG-ShakirNeural"
-                    audio = await edge_say(spoken, edge_voice)
-                    used, why = "edge", "fish فشل أو تعدى السقف"
-                    fish_voice = edge_voice
-                ms = int((time.time() - t0) * 1000)
-                VOICE_TIMING["tts"] = round(ms / 1000, 1)
-                _voice_event(used, fish_voice, ms, why)
-                if audio and len(spoken) <= 80:
-                    _cache_put(ckey, audio)
+            _t_tts = time.time()
+            used, used_voice, audio = await speak(spoken, gender)
+            VOICE_TIMING["tts"] = round(time.time() - _t_tts, 1)
+        log_voice(user.id, gender, used or "none", used_voice, len(spoken),
+                  int(VOICE_TIMING.get("tts", 0) * 1000),
+                  "" if used in ("fish", "cache") else "fallback")
         if not audio:
             voice = saved or voice_for(message.from_user, text, female=(gender == "female"))
             audio = await edge_say(spoken, voice)

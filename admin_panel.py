@@ -852,6 +852,16 @@ def register(app) -> None:
             })
         return jsonify(ok=True, providers=out)
 
+    @app.get("/admin/api/voice-log")
+    @require_admin
+    def admin_voice_log():
+        try:
+            import ai_bot  # noqa: PLC0415
+            rows = list(getattr(ai_bot, "VOICE_LOG", []) or [])[-20:]
+        except Exception as exc:  # noqa: BLE001
+            return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 500
+        return jsonify(ok=True, count=len(rows), replies=rows)
+
     @app.get("/admin/api/selfheal")
     @require_admin
     def admin_selfheal():
