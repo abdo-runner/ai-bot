@@ -438,8 +438,8 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None,
                 "colorbalance=rs=.03:gs=.005:bs=-.03:rh=.05:gh=.015:bh=-.05,setsar=1[v];"
                 "[v][1:v]overlay=0:0[o];[o]vignette=PI/4.8[vg];"
                 "[vg][2:v]blend=all_mode=overlay:all_opacity=0.10,format=yuv420p[out]"
-                % (0.0016 if fast else 0.0006, 1.12 if fast else 1.04,
-                   FPS, RW, RH, RW, RH, RW, RH, FPS, W, H))
+                % (FPS, RW, RH, RW, RH, 0.0016 if fast else 0.0006, 1.12 if fast else 1.04,
+                   RW, RH, FPS, W, H))
         cmd = [ffmpeg_exe(), "-v", "error", "-y", "-threads", "1", "-filter_threads", "1",
                "-ss", str(s_["start"]), "-t", str(s_["dur"]),
                "-i", s_.get("src") or os.path.join(work, "clip_%s.mp4" % s_["clip"]),
