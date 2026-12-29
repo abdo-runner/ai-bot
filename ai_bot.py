@@ -3128,6 +3128,42 @@ VOICE_KEY = "voice"
 DEFAULT_VOICE = "ar-EG-ShakirNeural"
 
 # (لغة/بلد) → (صوت راجل، صوت ست)
+FEMALE_VOICE_DEFAULT = "5f5a3310ec564e3690c75e38051faeae"  # Fish Audio: صوت بنت رقيقة مصرية
+FEMALE_EDGE_FALLBACK = "ar-SY-AmanyNeural"
+GENDER_KEY = "voice_gender"
+
+
+def _fish_tts_key() -> str:
+    try:
+        import admin_panel  # noqa: PLC0415
+        return admin_panel.secret_get("tts:fish")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def fish_say(text: str, voice: str = FEMALE_VOICE_DEFAULT) -> bytes:
+    """mp3 من Fish Audio (s3-pro-free). بيرجع b"" لو فشل — المتصل يعمل fallback."""
+    key = _fish_tts_key()
+    if not key or not text.strip():
+        return b""
+    body = {"text": text, "format": "mp3", "language": "ar", "normalize": True}
+    if voice:
+        body["reference_id"] = voice
+    req = urllib.request.Request(
+        "https://api.fish.audio/v1/tts",
+        data=json.dumps(body).encode(),
+        headers={"Authorization": "Bearer " + key,
+                 "Content-Type": "application/json",
+                 "model": "s3-pro-free"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            blob = resp.read()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("fish tts failed: %s: %s", type(exc).__name__, str(exc)[:160])
+        return b""
+    return blob if len(blob) > 2000 else b""
+
+
 VOICE_MAP: dict[str, tuple[str, str]] = {
     "ar-eg": ("ar-EG-ShakirNeural", "ar-SA-ZariyahNeural"),
     "ar-sa": ("ar-SA-HamedNeural", "ar-SA-ZariyahNeural"),
@@ -3348,9 +3384,17 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         await ChatMessage.create(user_id=user.id, chat_id=message.chat.id,
                                  session_id=session.id, role="assistant", content=answer)
         saved = await ChatSetting.fetch(user.id, VOICE_KEY)
-        voice = saved or voice_for(message.from_user, text)
+        gender = (await ChatSetting.fetch(user.id, GENDER_KEY)) or "male"
         spoken = _spoken_short(answer)
-        audio = await edge_say(spoken, voice)
+        locale = detect_locale(message.from_user, text)
+        audio = b""
+        if gender == "female" and locale.startswith("ar"):
+            audio = await asyncio.to_thread(fish_say, spoken)
+            if not audio:
+                audio = await edge_say(spoken, FEMALE_EDGE_FALLBACK)
+        if not audio:
+            voice = saved or voice_for(message.from_user, text, female=(gender == "female"))
+            audio = await edge_say(spoken, voice)
         if audio:
             await bot.send_voice(message.chat.id, InputFile(io.BytesIO(audio), "zakai.mp3"))
         else:
@@ -3369,13 +3413,32 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
                 f"(الافتراضي حسب لغتك: {auto})\n"
                 "تغيّره بـ /voice شكير أو /voice سلمى أو /voice حامد أو /voice انجليزي")
             return
+        low = arg.lower()
+        if any(w in low for w in ("بنت", "ست", "female", "انثى", "أنثى")):
+            await ChatSetting.put(user.id, GENDER_KEY, "female")
+            await ChatSetting.put(user.id, VOICE_KEY, "")
+            await bot.send_message(message.chat.id, "تمام، هتكلم بصوت بنت مصرية.")
+            sample = await asyncio.to_thread(fish_say, "أهلاً بيك، ده صوتي الجديد. قول لي محتاج إيه.")
+            if not sample:
+                sample = await edge_say("أهلاً بيك، ده صوتي الجديد. قول لي محتاج إيه.", FEMALE_EDGE_FALLBACK)
+            if sample:
+                await bot.send_voice(message.chat.id, InputFile(io.BytesIO(sample), "voice.mp3"))
+            return
+        if any(w in low for w in ("راجل", "ولد", "male", "شكير", "shakir")):
+            await ChatSetting.put(user.id, GENDER_KEY, "male")
+            await ChatSetting.put(user.id, VOICE_KEY, "")
+            await bot.send_message(message.chat.id, "تمام، رجعت لصوت Shakir المصري.")
+            sample = await edge_say("أهلاً بيك، ده صوتي. قول لي محتاج إيه.", "ar-EG-ShakirNeural")
+            if sample:
+                await bot.send_voice(message.chat.id, InputFile(io.BytesIO(sample), "voice.mp3"))
+            return
         chosen = None
         for name, v in VOICE_CHOICES.items():
             if name in arg:
                 chosen = v
                 break
         if not chosen:
-            await bot.send_message(message.chat.id, "اختار: شكير (راجل) أو سلمى (ست).")
+            await bot.send_message(message.chat.id, "اختار: /voice بنت أو /voice راجل.")
             return
         await ChatSetting.put(user.id, VOICE_KEY, chosen)
         await bot.send_message(message.chat.id, f"تمام، صوتك بقى {chosen}.")
