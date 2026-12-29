@@ -2595,6 +2595,34 @@ def api_tts_key_save():
     return jsonify(ok=True, name=name, saved=True, has=bool(_minimax_key()))
 
 
+@app.get("/api/tts/selfcheck")
+def api_tts_selfcheck():
+    """تشخيص: هل مفتاح Fish متاح للبوت؟ وإيه الـIDs المستخدمة؟ (من غير أي سرّ)."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    ai = _holder.get("ai")
+    info = {"ok": True, "web_fish_key": bool(_provider_key("fish"))}
+    try:
+        import admin_panel  # noqa: PLC0415
+        info["admin_panel"] = True
+        info["web_secret"] = bool(admin_panel.secret_get("tts:fish"))
+    except Exception as exc:  # noqa: BLE001
+        info["admin_panel"] = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+    if ai is not None:
+        info["bot_module"] = True
+        info["male_id"] = getattr(ai, "MALE_VOICE_DEFAULT", "")
+        info["female_id"] = getattr(ai, "FEMALE_VOICE_DEFAULT", "")
+        info["fish_timeout"] = getattr(ai, "FISH_TIMEOUT", 0)
+        info["voice_events"] = list(getattr(ai, "VOICE_EVENTS", []) or [])
+        try:
+            info["bot_fish_key"] = bool(ai._fish_tts_key())
+        except Exception as exc:  # noqa: BLE001
+            info["bot_fish_key"] = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+    else:
+        info["bot_module"] = False
+    return jsonify(info)
+
+
 @app.get("/api/tts/voices")
 def api_tts_voices():
     """قائمة أصوات MiniMax — من غير أي مفتاح في الرد."""
@@ -2903,6 +2931,7 @@ def stats():
     if isinstance(timing, dict):
         out["voice_timing"] = dict(timing)
         out["voice_cache"] = len(getattr(ai, "VOICE_CACHE", {}) or {})
+        out["voice_events"] = list(getattr(ai, "VOICE_EVENTS", []) or [])
     return jsonify(out)
 
 

@@ -3142,10 +3142,10 @@ def detect_gender(text: str) -> str:
     """يحسّد جنس المخاطَب من صيغة الكلام — فاضي لو مش واضح."""
     low = (text or "").lower()
     fem = sum(1 for w in FEMALE_HINTS if w in low)
-    male = sum(1 for w in MALE_HINTS if w in low)
-    if fem > male:
+    if fem:
         return "female"
-    if male > fem:
+    male = sum(1 for w in MALE_HINTS if w in low)
+    if male:
         return "male"
     return ""
 FEMALE_EDGE_FALLBACK = "ar-SY-AmanyNeural"
@@ -3161,6 +3161,17 @@ def _fish_tts_key() -> str:
 
 
 VOICE_CACHE: dict[tuple[str, str], bytes] = {}
+VOICE_EVENTS: list[dict] = []
+
+
+def _voice_event(engine: str, voice: str, ms: int, extra: str = "") -> None:
+    try:
+        VOICE_EVENTS.append({"ts": time.strftime("%H:%M:%S"), "engine": engine,
+                             "voice": voice, "ms": int(ms), "note": extra[:120]})
+        del VOICE_EVENTS[:-10]
+        logger.info("voice event: engine=%s voice=%s ms=%s %s", engine, voice, ms, extra[:80])
+    except Exception:  # noqa: BLE001
+        pass
 VOICE_TIMING: dict[str, float] = {}
 
 
@@ -3436,13 +3447,19 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
             audio = _cache_get(ckey)
             if audio:
                 VOICE_TIMING["tts"] = 0.0
+                _voice_event("cache", fish_voice, 0, spoken[:40])
             if not audio:
                 t0 = time.time()
                 audio = await asyncio.to_thread(fish_say, spoken, fish_voice)
+                used, why = "fish", ""
                 if not audio:
                     edge_voice = FEMALE_EDGE_FALLBACK if gender == "female" else "ar-EG-ShakirNeural"
                     audio = await edge_say(spoken, edge_voice)
-                VOICE_TIMING["tts"] = round(time.time() - t0, 1)
+                    used, why = "edge", "fish فشل أو تعدى السقف"
+                    fish_voice = edge_voice
+                ms = int((time.time() - t0) * 1000)
+                VOICE_TIMING["tts"] = round(ms / 1000, 1)
+                _voice_event(used, fish_voice, ms, why)
                 if audio and len(spoken) <= 80:
                     _cache_put(ckey, audio)
         if not audio:
