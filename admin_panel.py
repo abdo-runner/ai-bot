@@ -97,7 +97,7 @@ def _kv_put(key: str, value: str) -> None:
     if _rows("SELECT 1 FROM key_values WHERE key = ?", (key,)):
         _exec("UPDATE key_values SET value = ? WHERE key = ?", (value, key))
     else:
-        _exec("INSERT INTO key_values (key, value) VALUES (?,?)", (value, key))
+        _exec("INSERT INTO key_values (key, value) VALUES (?,?)", (key, value))
 
 
 def log_action(action: str, detail: str = "") -> None:
@@ -151,6 +151,24 @@ def last_backup() -> dict:
         return {}
 
 
+def repair_kv_swaps() -> int:
+    """يصلّح صفوف key_values اللي اتكتبت بالمقلوب (المفتاح في خانة القيمة)."""
+    rows = _rows("SELECT rowid AS rid, key, value FROM key_values WHERE key LIKE '{%'")
+    fixed = 0
+    for row in sorted(rows, key=lambda r: int(r.get("rid") or 0), reverse=True):
+        raw_key = str(row.get("key") or "")
+        real_key = str(row.get("value") or "")
+        if not real_key.startswith("config:"):
+            continue
+        _exec("DELETE FROM key_values WHERE rowid = ?", (row["rid"],))
+        if not _rows("SELECT 1 FROM key_values WHERE key = ?", (real_key,)):
+            _exec("INSERT INTO key_values (key, value) VALUES (?,?)", (real_key, raw_key))
+        fixed += 1
+    if fixed:
+        log_action("repair_kv", f"{fixed} rows")
+    return fixed
+
+
 def prepare() -> dict:
     """يتشغّل عند الإقلاع: جداول جديدة + أعمدة ناقصة + نسخة احتياطية لو المخطط اتغيّر."""
     conn = _conn()
@@ -174,9 +192,15 @@ def prepare() -> dict:
         if _add_column("payments", name, decl):
             new_columns.append(f"payments.{name}")
 
+    repaired = 0
+    try:
+        repaired = repair_kv_swaps()
+    except Exception:  # noqa: BLE001
+        repaired = 0
+
     changed = bool(new_tables or new_columns)
     result = {"ok": True, "new_tables": new_tables, "new_columns": new_columns,
-              "changed": changed, "counts": counts()}
+              "kv_repaired": repaired, "changed": changed, "counts": counts()}
     if changed:
         result["backup"] = backup("pre-migration")
     log_action("prepare", json.dumps({"new_tables": new_tables, "new_columns": new_columns},
