@@ -1591,6 +1591,7 @@ def language_rows() -> list[list[tuple[str, str, str]]]:
 def language_menu(t):
     return inline([*language_rows(), [(t("common.back"), pack("menu", "back"), "primary")]])
 def main_menu(t):
+    return None  # مفيش أزرار — الحوار كلام عادي
     return inline(
         [
             [(t("start.menu_chat"), pack("menu", "chat"), "primary"), (t("start.menu_image"), pack("menu", "image"), "success")],
@@ -1603,7 +1604,8 @@ def back_menu(t):
     return inline([[(t("common.back"), pack("menu", "back"), "primary")]])
 def welcome_text(t, name: str, existing: bool) -> str:
     greeting = t("start.welcome_back" if existing else "start.welcome", name=name)
-    return f"{greeting}\n\n{t('start.subtitle')}"
+    import onboard_bot  # noqa: PLC0415
+    return onboard_bot.welcome(name, existing)
 def roles_inline(bot: AsyncTeleBot) -> None:
     @bot.inline_handler(func=lambda query: query.query.lower().startswith("roles"))
     async def _(inline_query: InlineQuery) -> None:
@@ -2004,6 +2006,14 @@ def chat_command(bot: AsyncTeleBot) -> None:
             except Exception as exc:  # noqa: BLE001
                 logger.exception("video hook failed")
                 await bot.send_message(message.chat.id, f"حصلت مشكلة في تشغيل الفيديو: {type(exc).__name__}")
+            return
+        try:
+            import onboard_bot  # noqa: PLC0415
+            _onb = onboard_bot.handle_intent(text, message.from_user.id)
+        except Exception:  # noqa: BLE001
+            _onb = None
+        if _onb:
+            await bot.send_message(message.chat.id, _onb)
             return
         if any(intent in low for intent in CHANNEL_INTENTS):
             user = await get_user(message.from_user)
@@ -2452,6 +2462,13 @@ def start_command(bot: AsyncTeleBot) -> None:
     @bot.message_handler(commands=["start"], func=filter_private)
     async def _(message: Message) -> None:
         existing = await User.get(id=message.from_user.id)
+        try:
+            _parts = (message.text or "").split(maxsplit=1)
+            if len(_parts) > 1 and _parts[1].strip().startswith("ref_"):
+                import onboard_bot as _ob  # noqa: PLC0415
+                _ob.remember_ref(message.from_user.id, _parts[1].strip()[4:])
+        except Exception:  # noqa: BLE001
+            pass
         user = await get_user(message.from_user)
         t = translate(user)
         name = user.display_name
@@ -2982,6 +2999,13 @@ def channel_link(user_id: int) -> str:
     if not setup or not pub:
         return ""
     token = hmac.new(setup.encode(), f"chan:{user_id}".encode(), "sha256").hexdigest()[:32]
+    try:
+        import onboard  # noqa: PLC0415
+        fresh = onboard.link(user_id)
+        if fresh:
+            return fresh
+    except Exception:  # noqa: BLE001
+        pass
     return f"{pub}/data/{token}?u={user_id}"
 
 
