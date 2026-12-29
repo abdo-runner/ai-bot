@@ -1053,9 +1053,62 @@ def debug_tasks():
 GOOGLE_OAUTH_CLIENT_ID = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "").strip()
 GOOGLE_OAUTH_CLIENT_SECRET = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
 SETUP_KEY = os.environ.get("SETUP_KEY", "").strip()
+
+def _selfheal_db_path() -> str:
+    explicit = os.environ.get("SELFHEAL_DB", "").strip()
+    if explicit:
+        return explicit
+    try:
+        import accounts  # noqa: PLC0415
+        for attr in ("DB_PATH", "DB_FILE", "PATH"):
+            val = getattr(accounts, attr, "")
+            if isinstance(val, str) and val.endswith(".db"):
+                return val
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+SELFHEAL_DB = _selfheal_db_path()
+
+
+def _selfheal_llm(prompt: str) -> str:
+    """نداء LLM لإنتاج باتش — Gemini بالمفتاح الموجود، ولو مش متاح يرجّع فاضي."""
+    if not GOOGLE_KEY:
+        return ""
+    try:
+        body = {"contents": [{"parts": [{"text": prompt}]}]}
+        req = urllib.request.Request(
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            "gemini-2.5-flash:generateContent?key=" + GOOGLE_KEY,
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            data = json.loads(resp.read().decode())
+        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        return "".join(p.get("text", "") for p in parts)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _install_selfheal() -> None:
+    try:
+        import admin_panel  # noqa: PLC0415
+        import selfheal  # noqa: PLC0415
+        selfheal.install(os.path.dirname(os.path.abspath(__file__)),
+                         llm_fn=_selfheal_llm,
+                         db_path=SELFHEAL_DB,
+                         restart_on_fix=os.environ.get("SELFHEAL_RESTART") == "1",
+                         exec_fn=admin_panel._exec,
+                         rows_fn=admin_panel._rows)
+    except Exception:  # noqa: BLE001
+        pass
 RENDER_API_KEY = os.environ.get("RENDER_API_KEY", "").strip()
 RENDER_SERVICE_ID = os.environ.get("RENDER_SERVICE_ID", "").strip()
 YOUTUBE_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
+
+
+_install_selfheal()
 
 
 def _persist_env(key: str, value: str) -> bool:
@@ -1715,8 +1768,11 @@ def _fish_call(path: str, body=None, raw: bool = False):
     return json.loads(blob.decode())
 
 
-def fish_voices(language: str = "ar") -> dict:
-    return _fish_call("/model?language=" + urllib.parse.quote(language) + "&page_size=30&page_number=1")
+def fish_voices(language: str = "ar", query: str = "") -> dict:
+    path = "/model?language=" + urllib.parse.quote(language) + "&page_size=30&page_number=1"
+    if query:
+        path += "&title=" + urllib.parse.quote(query)
+    return _fish_call(path)
 
 
 def _voice_fish(text: str, path: str, voice: str):
@@ -2565,7 +2621,7 @@ def api_tts_voices():
     lang = (request.args.get("lang") or "ar").strip()
     try:
         if engine == "fish":
-            data = fish_voices(lang)
+            data = fish_voices(lang, (request.args.get("q") or "").strip())
             items = data.get("items") or data.get("models") or []
             out = []
             for item in items:

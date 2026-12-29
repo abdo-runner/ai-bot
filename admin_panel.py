@@ -852,6 +852,16 @@ def register(app) -> None:
             })
         return jsonify(ok=True, providers=out)
 
+    @app.get("/admin/api/selfheal")
+    @require_admin
+    def admin_selfheal():
+        try:
+            import selfheal  # noqa: PLC0415
+            rows = selfheal.recent(20)
+        except Exception as exc:  # noqa: BLE001
+            return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 500
+        return jsonify(ok=True, count=len(rows), fixes=rows)
+
     @app.route("/admin/tts-keys", methods=["GET", "POST"])
     @require_admin
     def admin_tts_keys_page():
