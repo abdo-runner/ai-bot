@@ -47,11 +47,12 @@ TAG_HINTS = [
     (("جامع", "مسجد", "صلاة", "دعاء", "دين", "ربنا", "الله", "ايمان"), ["mosque night", "misbaha"]),
     (("مدينة", "شارع", "عربية", "طريق", "سفر", "قهوة"), ["night city rain", "street lamp night"]),
     (("نوح", "طوفان", "فلك", "سفين", "سفينة", "خشب", "غرق", "ميه", "مياه"),
-     ["ocean night waves", "night city rain", "rain window night"]),
+     ["ocean night waves", "mosque night"]),
     (("شجر", "غابة", "ضباب", "طبيعة", "هدوء"), ["fog forest night"]),
     (("شمعة", "نور", "ضوء", "ذكرى", "حزن"), ["candle dark", "smoke dark background"]),
 ]
-TAG_FALLBACK = ["moody night", "street lamp night", "ocean night waves", "fog forest night"]
+TAG_FALLBACK = ["moody night", "street lamp night", "ocean night waves", "fog forest night",
+                "mosque night", "candle dark"]
 
 
 def _run(cmd, **kw):
@@ -386,7 +387,11 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None,
             d = max(scene_min, min(scene_max, round(voice_lines[i] + 0.55, 2)))
         durations.append(d)
 
-    candidates = pick_clips(catalog, tags, n_scenes, used=avoid)
+    candidates = []
+    for cand in pick_clips(catalog, tags, n_scenes, used=avoid):
+        if cand["id"] in {c["id"] for c in candidates}:
+            continue
+        candidates.append(cand)
     if len(candidates) < n_scenes:
         raise RuntimeError("مفيش لقطات كفاية في الكتالوج (%d من %d)" % (len(candidates), n_scenes))
 
@@ -520,6 +525,14 @@ def verify(mp4, scenes, work, log=print):
     vid_dur = media_dur(mp4)
     if abs(vid_dur - total) > 1.2:
         problems.append("مدة الفيديو %.2f مختلفة عن مجموع المشاهد %.2f" % (vid_dur, total))
+
+    seen = {}
+    for s in scenes:
+        cid = s.get("clip")
+        if cid in seen:
+            problems.append("مشهد %d: نفس الكليب بتاع مشهد %d" % (s["i"] + 1, seen[cid] + 1))
+        else:
+            seen[cid] = s["i"]
 
     t = 0.0
     for s in scenes:
