@@ -1,0 +1,39 @@
+name: bake-catalog
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  bake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: deps
+        run: pip install --quiet -r requirements.txt numpy
+
+      - name: bake clips
+        env:
+          PREP_DIR: catalog/prepped
+          PREP_LIMIT: "12"
+          PREP_WORKERS: "4"
+        run: python prep_catalog.py
+
+      - name: commit baked clips
+        run: |
+          git config user.name "zakai-bake"
+          git config user.email "zakai-bake@users.noreply.github.com"
+          git add catalog/prepped
+          git commit -m "bake: prepped catalog clips" || echo "nothing to commit"
+          git push
