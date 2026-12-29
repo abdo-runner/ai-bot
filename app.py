@@ -1682,6 +1682,59 @@ def _voice_minimax(text: str, path: str, voice: str) -> tuple[bool, str]:
     return True, ""
 
 
+def _provider_key(name: str) -> str:
+    try:
+        import admin_panel  # noqa: PLC0415
+        return admin_panel.secret_get("tts:" + name)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _fish_call(path: str, body=None, raw: bool = False):
+    import urllib.error as _ue
+    key = _provider_key("fish")
+    if not key:
+        raise RuntimeError("مفتاح Fish مش محفوظ")
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+    data = json.dumps(body).encode() if body is not None else None
+    if body is not None:
+        headers["model"] = "s3-pro-free"
+    req = urllib.request.Request("https://api.fish.audio" + path, data=data, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            blob = resp.read()
+    except _ue.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode()[:300]
+        except Exception:  # noqa: BLE001
+            pass
+        raise RuntimeError("HTTP %s: %s" % (exc.code, detail)) from exc
+    if raw:
+        return blob
+    return json.loads(blob.decode())
+
+
+def fish_voices(language: str = "ar") -> dict:
+    return _fish_call("/model?language=" + urllib.parse.quote(language) + "&page_size=30&page_number=1")
+
+
+def _voice_fish(text: str, path: str, voice: str):
+    """Fish Audio TTS — موديل s3-pro-free."""
+    try:
+        body = {"text": text, "format": "mp3", "language": "ar", "normalize": True}
+        if voice:
+            body["reference_id"] = voice
+        blob = _fish_call("/v1/tts", body, raw=True)
+    except Exception as exc:  # noqa: BLE001
+        return False, "%s: %s" % (type(exc).__name__, str(exc)[:300])
+    if len(blob) < 2000:
+        return False, "رد صوتي صغير أوي (%d بايت)" % len(blob)
+    with open(path, "wb") as fh:
+        fh.write(blob)
+    return True, ""
+
+
 def _voice_line(text: str, path: str, voice: str) -> bool:
     """الصوت: Gemini TTS الأول، وبعده edge-tts بمحاولات، وآخر حل gTTS."""
     import asyncio as _asyncio
@@ -2508,15 +2561,27 @@ def api_tts_voices():
     """قائمة أصوات MiniMax — من غير أي مفتاح في الرد."""
     if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
         abort(403)
+    engine = (request.args.get("engine") or "minimax").strip().lower()
+    lang = (request.args.get("lang") or "ar").strip()
     try:
+        if engine == "fish":
+            data = fish_voices(lang)
+            items = data.get("items") or data.get("models") or []
+            out = []
+            for item in items:
+                out.append({"voice_id": item.get("_id") or item.get("id"),
+                            "name": item.get("title") or item.get("name"),
+                            "lang": item.get("language"),
+                            "likes": item.get("like_count")})
+            return jsonify(ok=True, engine="fish", count=len(out), voices=out[:100])
         data = minimax_voices()
     except Exception as exc:  # noqa: BLE001
-        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, str(exc)[:300])), 502
+        return jsonify(ok=False, engine=engine, error="%s: %s" % (type(exc).__name__, str(exc)[:300])), 502
     out = []
     for item in (data.get("system_voice") or []) + (data.get("voice_cloning") or []):
         out.append({"voice_id": item.get("voice_id"), "name": item.get("voice_name"),
                     "lang": item.get("language") or item.get("description")})
-    return jsonify(ok=True, count=len(out), voices=out[:200])
+    return jsonify(ok=True, engine="minimax", count=len(out), voices=out[:200])
 
 
 @app.route("/api/tts", methods=["GET", "POST"])
@@ -2541,7 +2606,11 @@ def api_tts():
         import tempfile
         work = tempfile.mkdtemp(prefix="tts-")
         mp3 = os.path.join(work, "all.mp3")
-        if engine == "minimax":
+        if engine == "fish":
+            okf, errf = _voice_fish(text, mp3, voice)
+            if not okf:
+                return jsonify(ok=False, engine="fish", voice=voice, error=errf), 502
+        elif engine == "minimax":
             okm, errm = _voice_minimax(text, mp3, voice)
             if not okm:
                 return jsonify(ok=False, engine="minimax", voice=voice, error=errm), 502
