@@ -2482,6 +2482,27 @@ def api_vision():
                    reason=str(verdict.get("reason") or "")[:300])
 
 
+@app.post("/api/tts/key")
+def api_tts_key_save():
+    """يحفظ مفتاح مزوّد صوت في الداتابيز (مشفّر). SETUP_KEY فقط."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    payload = request.get_json(force=True, silent=True) or {}
+    name = str(payload.get("name") or "minimax").strip().lower()
+    value = str(payload.get("value") or "").strip()
+    if name not in ("minimax", "fish", "hume"):
+        return jsonify(ok=False, error="مزوّد غير معروف"), 400
+    if len(value) < 8:
+        return jsonify(ok=False, error="مفتاح قصير"), 400
+    try:
+        import admin_panel  # noqa: PLC0415
+        admin_panel.secret_put("tts:" + name, value)
+        admin_panel.log_action("tts-key", name)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 500
+    return jsonify(ok=True, name=name, saved=True, has=bool(_minimax_key()))
+
+
 @app.get("/api/tts/voices")
 def api_tts_voices():
     """قائمة أصوات MiniMax — من غير أي مفتاح في الرد."""
