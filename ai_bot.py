@@ -3293,9 +3293,7 @@ async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
     except Exception:  # noqa: BLE001
         pass
     ms = int((time.time() - t0) * 1000)
-    _voice_event(used, voice, ms, "" if used == "fish" else "fish failed/timeout")
-    if audio and len(text) <= 80:
-        _cache_put(ckey, audio)
+    _voice_event(used, voice, ms, "edge أولاً ثم fish في الخلفية")
     return used, voice, audio
 
 
