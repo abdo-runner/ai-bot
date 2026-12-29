@@ -34,6 +34,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from functools import wraps
 
+import onboard_boot  # noqa: E402  (يسجّل صفحات الأونبوردنج)
+
 from flask import (Flask, abort, jsonify, request, send_file, redirect, session,
                    render_template_string)
 
