@@ -46,6 +46,8 @@ TAG_HINTS = [
     (("نجوم", "سما", "سماء", "قمر", "ليل", "سكون"), ["desert night stars", "moody night"]),
     (("جامع", "مسجد", "صلاة", "دعاء", "دين", "ربنا", "الله", "ايمان"), ["mosque night", "misbaha"]),
     (("مدينة", "شارع", "عربية", "طريق", "سفر", "قهوة"), ["night city rain", "street lamp night"]),
+    (("نوح", "طوفان", "فلك", "سفين", "سفينة", "خشب", "غرق", "ميه", "مياه"),
+     ["ocean night waves", "night city rain", "rain window night"]),
     (("شجر", "غابة", "ضباب", "طبيعة", "هدوء"), ["fog forest night"]),
     (("شمعة", "نور", "ضوء", "ذكرى", "حزن"), ["candle dark", "smoke dark background"]),
 ]
@@ -205,7 +207,8 @@ def fit_text(draw, txt, start_size):
         for line in lines:
             bb = draw.textbbox((0, 0), line, font=font, direction="rtl", anchor="la")
             widest = max(widest, bb[2] - bb[0])
-        if widest <= MAXW and len(lines) <= 3:
+        no_widow = len(lines) <= 1 or len(lines[-1].split()) >= 2
+        if widest <= MAXW and len(lines) <= 3 and no_widow:
             return font, size, lines
         size -= 4
     return font, size, lines
@@ -334,6 +337,10 @@ def render_still(clip, ss, dur, txt, hook, work):
         raise RuntimeError("قراءة اللقطة فشلت: " + run.stderr[-300:])
     frame = Image.open(raw).convert("RGB")
     layer = text_overlay(frame, txt, hook)
+    _d0 = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+    _font, _size, _tlines = fit_text(_d0, txt, HOOK_FONT if hook else BODY_FONT)
+    meta = {"size": _size, "n_lines": len(_tlines),
+            "widow": len(_tlines) > 1 and len(_tlines[-1].split()) < 2}
     png = os.path.join(work, "txt_%s.png" % tag)
     layer.save(png)
     comp = Image.alpha_composite(frame.convert("RGBA"), layer)
@@ -341,7 +348,7 @@ def render_still(clip, ss, dur, txt, hook, work):
     comp.convert("RGB").save(cmp_path)
     del comp, layer, frame
     gc.collect()
-    return cmp_path, raw, png
+    return cmp_path, raw, png, meta
 
 
 def scene_plan(target=None, fast=False):
@@ -415,11 +422,12 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None,
         if not chosen:
             raise RuntimeError("مفيش لقطة مقبولة للمشهد %d" % (i + 1))
         cand, local, ss, mv, lum = chosen
-        cmp_path, raw_path, layer_png = render_still(local, ss, durations[i], lines[i], i == 0, work)
+        cmp_path, raw_path, layer_png, text_meta = render_still(local, ss, durations[i], lines[i],
+                                                                i == 0, work)
         scenes.append({"i": i, "clip": cand["id"], "url": cand["url"], "start": ss,
                        "dur": durations[i], "motion": round(mv, 2), "text": lines[i],
                        "lum": round(lum, 1), "cmp": cmp_path, "raw": raw_path,
-                       "min": scene_min, "max": scene_max,
+                       "min": scene_min, "max": scene_max, "text": text_meta,
                        "layer": layer_png, "prepped": local.startswith(PREP_DIR),
                        "src": local})
         log("مشهد %d: %s حركة %.2f مدة %.2f" % (i + 1, cand["id"], mv, durations[i]))
@@ -538,7 +546,7 @@ def verify(mp4, scenes, work, log=print):
             x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
             row.update({"x0": x0, "x1": x1, "y_pct": round(y0 / H * 100, 1)})
             mx0, mx1 = x0 * scale, x1 * scale
-            if mx0 < MARGIN - 6 or mx1 > W - MARGIN + 6:
+            if mx0 < MARGIN - 2 or mx1 > W - MARGIN + 2:
                 problems.append("مشهد %d: النص بره الهامش (%d..%d)" % (s["i"] + 1, int(mx0), int(mx1)))
             crop = arr[y0:y1 + 1, x0:x1 + 1]
             sub = mask[y0:y1 + 1, x0:x1 + 1]
@@ -553,6 +561,11 @@ def verify(mp4, scenes, work, log=print):
             row.update({"bg_lum": round(bg, 1), "contrast": round(ratio, 2)})
             if ratio < MIN_CONTRAST:
                 problems.append("مشهد %d: تباين %.2f أقل من %.1f" % (s["i"] + 1, ratio, MIN_CONTRAST))
+        text_meta = s.get("text") or {}
+        if text_meta.get("widow"):
+            problems.append("مشهد %d: سطر يتيم (كلمة لوحدها في آخر سطر)" % (s["i"] + 1))
+        if text_meta.get("size") and text_meta["size"] < MIN_FONT + 2:
+            problems.append("مشهد %d: الخط صغير أوي (%d)" % (s["i"] + 1, int(text_meta["size"])))
         if s["motion"] < MIN_MOTION:
             problems.append("مشهد %d: حركة %.2f أقل من %.1f" % (s["i"] + 1, s["motion"], MIN_MOTION))
         if not (s.get("min", SCENE_MIN) - 0.01 <= s["dur"] <= s.get("max", SCENE_MAX) + 0.01):
