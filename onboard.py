@@ -287,7 +287,8 @@ def register(app) -> None:
 
     @app.get("/r/<code>")
     def referral_page(code: str):
-        owner = _owner_for_code(code)        if not owner:
+        owner = _owner_for_code(code)
+        if not owner:
             return BAD % "كود الإحالة مش معروف", 404
         counts = accounts.referral_count(owner)
         step = int(accounts.plans().get("per_referral_step") or 10)
