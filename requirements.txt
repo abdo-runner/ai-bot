@@ -11,3 +11,4 @@ pyTelegramBotAPI>=4.20
 aiohttp>=3.9
 python-dotenv>=1.0
 edge-tts>=7.0
+cryptography>=42
