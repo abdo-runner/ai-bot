@@ -1120,7 +1120,9 @@ IMAGE_MODELS = ("gemini-2.5-flash-image", "gemini-2.5-flash-image-preview",
                 "gemini-3-pro-image-preview", "gemini-2.0-flash-preview-image-generation")
 
 
-def _log_job(kind: str, title: str, status: str, detail: str = "", link: str = "") -> None:
+def _log_job(kind: str, title: str, status: str, detail: str = "", link: str = "",
+             user_id: int | None = None) -> None:
+             user_id: int | None = None) -> None:
     ai = _holder.get("ai")
     loop = _holder.get("loop")
     if not ai or not loop:
@@ -1736,7 +1738,8 @@ def _remote_enqueue(job_id: str, topic: str, chat_id: int | None, kind: str | No
                      "target": target, "fast": fast,
                      "status": "pending", "created": int(time.time())})
     job["steps"] = "remote"
-    _log_job("video", topic, "running", "مستني رندر على GitHub Actions")
+    _log_job("video", topic, "running", "مستني رندر على GitHub Actions",
+             user_id=chat_id or 0)
 
 
 def _video_worker(job_id: str, topic: str, do_send: bool = False,
