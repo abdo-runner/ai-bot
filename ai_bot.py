@@ -2231,8 +2231,9 @@ DOC_PROMPT = (
 
 def _gemini_vision(data: bytes, mime: str, hint: str) -> dict:
     import base64 as _b64
-    if not GOOGLE_KEY:
-        return {}
+    key = (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not key:
+        return {"error": "GOOGLE_API_KEY مش مضبوط"}
     body = {
         "contents": [{"parts": [
             {"inline_data": {"mime_type": mime, "data": _b64.b64encode(data).decode()}},
@@ -2242,7 +2243,7 @@ def _gemini_vision(data: bytes, mime: str, hint: str) -> dict:
     }
     req = urllib.request.Request(
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        "gemini-2.5-flash:generateContent?key=" + GOOGLE_KEY,
+        "gemini-2.5-flash:generateContent?key=" + key,
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"})
     try:
