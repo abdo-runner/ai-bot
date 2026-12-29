@@ -253,6 +253,40 @@ async def _selfcheck_loop(bot) -> None:
         await asyncio.sleep(600)
 
 
+async def _setup_telegram_ui(bot) -> None:
+    """أوامر البوت + زرار المنيو اللي بيفتح لوحة الأدمن كـ Mini App."""
+    try:
+        from telebot.types import BotCommand, MenuButtonWebApp, WebAppInfo  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        log(f"telegram types missing: {exc}")
+        return
+    try:
+        await bot.set_my_commands([
+            BotCommand("start", "ابدأ من هنا"),
+            BotCommand("admin", "لوحة الأدمن"),
+            BotCommand("buy", "القناة التانية"),
+            BotCommand("help", "مساعدة"),
+        ])
+        log("أوامر البوت اتسجلت")
+    except Exception as exc:  # noqa: BLE001
+        log(f"set_my_commands failed: {type(exc).__name__}: {exc}")
+    admin = os.environ.get("ADMIN_ID", "").strip()
+    try:
+        import admin_panel  # noqa: PLC0415
+        url = admin_panel.admin_link()
+        if url and admin.isdigit():
+            await bot.set_chat_menu_button(
+                chat_id=int(admin),
+                menu_button=MenuButtonWebApp(text="لوحة الأدمن",
+                                             web_app=WebAppInfo(url=url)))
+            info = await bot.get_chat_menu_button(chat_id=int(admin))
+            log(f"menu button: {getattr(info, 'type', info)}")
+        else:
+            log("menu button skipped: no admin link (PUBLIC_URL/ADMIN_PANEL_PASSWORD)")
+    except Exception as exc:  # noqa: BLE001
+        log(f"menu button failed: {type(exc).__name__}: {exc}")
+
+
 def _boot() -> None:
     """يتشغّل في thread جوه عملية الخدمة: يعمل loop جديد + بوت + يحمّل الملف الأصلي."""
     loop = asyncio.new_event_loop()
@@ -307,6 +341,11 @@ def _boot() -> None:
                 log(f"scheduler start failed: {type(exc).__name__}: {exc}")
         except Exception as exc:  # noqa: BLE001
             log(f"video hook attach failed: {exc}")
+
+        try:
+            loop.run_until_complete(_setup_telegram_ui(bot))
+        except Exception as exc:  # noqa: BLE001
+            log(f"telegram ui setup failed: {type(exc).__name__}: {exc}")
 
         if PUBLIC_URL and SECRET:
             ok_hook = False

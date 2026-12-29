@@ -2550,6 +2550,26 @@ def ping_command(bot: AsyncTeleBot) -> None:
             escape(status_text(status, t)),
             parse_mode="MarkdownV2",
         )
+def admin_panel_url() -> str:
+    """لينك دخول تلقائي للوحة الأدمن — بيتولد من البوت نفسه."""
+    try:
+        import admin_panel  # noqa: PLC0415
+        return admin_panel.admin_link()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def admin_keyboard():
+    """كيبورد ثابت فيه زرار لوحة الأدمن — للأدمن بس."""
+    url = admin_panel_url()
+    if not url:
+        return None
+    from telebot.types import KeyboardButton, ReplyKeyboardMarkup, WebAppInfo  # noqa: PLC0415
+    keyboard = ReplyKeyboardMarkup(resize_keyboard=True)
+    keyboard.add(KeyboardButton("⚙️ لوحة الأدمن", web_app=WebAppInfo(url=url)))
+    return keyboard
+
+
 def start_command(bot: AsyncTeleBot) -> None:
     @bot.message_handler(commands=["start"], func=filter_private)
     async def _(message: Message) -> None:
@@ -2570,7 +2590,7 @@ def start_command(bot: AsyncTeleBot) -> None:
         await bot.reply_to(
             message,
             welcome_text(t, name, existing is not None),
-            reply_markup=main_menu(t),
+            reply_markup=admin_keyboard() if is_sudo(user.id) else main_menu(t),
         )
     @bot.callback_query_handler(func=lambda call: call.data.startswith("menu:"))
     async def _(call: CallbackQuery) -> None:
@@ -2628,7 +2648,7 @@ def admin_command(bot: AsyncTeleBot) -> None:
             total = len(users)
             sessions = await ChatSession.count()
             messages_count = await ChatMessage.count()
-            now = utcnow()
+            now = datetime.now(timezone.utc)
             active = 0
             last = ""
             for user in users:
@@ -3313,8 +3333,25 @@ def payment_handlers(bot: AsyncTeleBot) -> None:
         await bot.send_message(message.chat.id,
                                "تمام، الطلب وصل للإدارة ✅ — مستني تأكيد الدفع.")
 
+def admin_button_handler(bot: AsyncTeleBot) -> None:
+    """زرار «⚙️ لوحة الأدمن»: لو web_app مش متاح في العميل، بيرد باللينك."""
+
+    @bot.message_handler(func=lambda m: (m.text or "").strip() == "⚙️ لوحة الأدمن")
+    async def _(message: Message) -> None:
+        if not message.from_user or not is_sudo(message.from_user.id):
+            await bot.send_message(message.chat.id, "الأمر ده للإدارة بس.")
+            return
+        url = admin_panel_url()
+        if not url:
+            await bot.send_message(message.chat.id, "لوحة الأدمن مش متظبطة (ناقص PUBLIC_URL أو كلمة السر).")
+            return
+        await bot.send_message(message.chat.id, "لوحة الأدمن — اللينك ده بيدخلك على طول:\n" + url,
+                               reply_markup=admin_keyboard())
+
+
 def register(bot: AsyncTeleBot) -> None:
     payment_handlers(bot)
+    admin_button_handler(bot)
     video_publish_handler(bot)
     content_types_command(bot)
     admin_command(bot)

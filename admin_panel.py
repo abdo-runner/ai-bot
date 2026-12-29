@@ -596,6 +596,30 @@ def register(app) -> None:
             "total_usd": st.get("total_usd", 0),
         }, health=health, counts=counts())
 
+    @app.get("/admin/api/menu")
+    @require_admin
+    def admin_menu_state():
+        """حالة زرار المنيو والأوامر على تليجرام — للتحقق بعد أي تغيير."""
+        bot, loop = notify.bot_and_loop()
+        if not bot or not loop:
+            return jsonify(ok=False, error="البوت لسه مش جاهز"), 503
+
+        async def go():
+            admin = notify.admin_id()
+            menu = None
+            if admin:
+                button = await bot.get_chat_menu_button(chat_id=admin)
+                menu = getattr(button, "type", None)
+            commands = await bot.get_my_commands()
+            return {"menu_type": menu,
+                    "commands": [getattr(c, "command", "") for c in commands]}
+
+        try:
+            data = asyncio.run_coroutine_threadsafe(go(), loop).result(timeout=25)
+        except Exception as exc:  # noqa: BLE001
+            return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+        return jsonify(ok=True, **data)
+
     # ------------------------------------------------------------- payments
     @app.get("/admin/api/payments")
     @require_admin
