@@ -2906,6 +2906,8 @@ def _apply_voice_config() -> dict:
                 ai.CARTESIA_FEMALE_DEFAULT = str(cfg["female"])
             if cfg.get("male"):
                 ai.CARTESIA_MALE_DEFAULT = str(cfg["male"])
+            if "remote" in cfg:
+                ai.VOICE_REMOTE_URL = str(cfg.get("remote") or "")
         except Exception:  # noqa: BLE001
             pass
     return cfg
@@ -2932,6 +2934,35 @@ def api_voice_config():
                        "female": getattr(ai, "CARTESIA_FEMALE_DEFAULT", ""),
                        "male": getattr(ai, "CARTESIA_MALE_DEFAULT", "")}
     return jsonify(ok=True, **out)
+
+
+@app.route("/api/voice/remote", methods=["GET", "POST"])
+def api_voice_remote():
+    """تسجيل عنوان سيرفر الصوت البعيد (Colab + tunnel) وفحصه."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    cfg = _kv_json_get(VOICE_CONFIG_KEY) or {}
+    if request.method == "POST":
+        payload = request.get_json(force=True, silent=True) or {}
+        url = str(payload.get("url") or "").strip().rstrip("/")
+        if not url.startswith("https://"):
+            return jsonify(ok=False, error="العنوان لازم يبدأ بـ https://"), 400
+        cfg["remote"] = url
+        cfg["engine"] = "remote"
+        _kv_json_put(VOICE_CONFIG_KEY, cfg)
+        _apply_voice_config()
+    url = str(cfg.get("remote") or "")
+    probe = {"ok": False, "ms": None}
+    if url:
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(url + "/health", timeout=6) as resp:
+                probe = {"ok": resp.status == 200, "ms": int((time.time() - t0) * 1000),
+                         "body": resp.read().decode()[:200]}
+        except Exception as exc:  # noqa: BLE001
+            probe = {"ok": False, "ms": int((time.time() - t0) * 1000),
+                     "error": "%s: %s" % (type(exc).__name__, str(exc)[:120])}
+    return jsonify(ok=True, remote=url, engine=cfg.get("engine", ""), probe=probe)
 
 
 @app.route("/api/tts", methods=["GET", "POST"])

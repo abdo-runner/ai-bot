@@ -3263,6 +3263,35 @@ CARTESIA_FEMALE_DEFAULT = os.environ.get("CARTESIA_FEMALE_VOICE", "")
 CARTESIA_MALE_DEFAULT = os.environ.get("CARTESIA_MALE_VOICE", "")
 CARTESIA_TIMEOUT = 8
 
+# ===== مزوّد بعيد (Colab + tunnel) — الصوت بتاع عبدو نفسه =====
+VOICE_REMOTE_URL = os.environ.get("VOICE_REMOTE_URL", "").strip()
+REMOTE_TIMEOUT = 14
+
+
+def _remote_say(text: str, voice: str) -> bytes:
+    """wav من سيرفر Colab. بيرجع b"" لو مش متاح أو وقع — المتصل يعمل fallback."""
+    url = (VOICE_REMOTE_URL or "").rstrip("/")
+    if not url or not (text or "").strip():
+        return b""
+    import urllib.error as _ue
+    body = json.dumps({"text": text, "voice": voice}).encode()
+    req = urllib.request.Request(url + "/synth", data=body,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=REMOTE_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode())
+    except _ue.HTTPError as exc:
+        logger.warning("remote HTTP %s", exc.code)
+        return b""
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("remote error: %s", type(exc).__name__)
+        return b""
+    try:
+        blob = base64.b64decode(data.get("audio_b64") or "")
+    except Exception:  # noqa: BLE001
+        return b""
+    return blob if len(blob) > 2000 else b""
+
 # ===== عدّاد كريدت Cartesia (١ كريدت ≈ ١ حرف) + سقف تلقائي =====
 CARTESIA_MONTHLY_CREDITS = int(os.environ.get("CARTESIA_MONTHLY_CREDITS") or 20000)
 CARTESIA_CAP_RATIO = float(os.environ.get("CARTESIA_CAP_RATIO") or 0.8)
@@ -3402,6 +3431,8 @@ VOICE_LOG: list[dict] = []
 def pick_voice(gender: str) -> tuple[str, str]:
     """المكان الوحيد اللي بيختار الصوت: (engine, voice_id)."""
     g = gender if gender in ("male", "female") else "male"
+    if VOICE_ENGINE == "remote" and (VOICE_REMOTE_URL or "").strip():
+        return "remote", g
     if VOICE_ENGINE == "cartesia" and _cartesia_tts_key():
         cid = CARTESIA_FEMALE_DEFAULT if g == "female" else CARTESIA_MALE_DEFAULT
         if cid and not cartesia_budget()["blocked"]:
@@ -3539,6 +3570,37 @@ async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
     if cached:
         _voice_event(engine + "-cache", voice, 0, text[:40])
         return engine + "-cache", voice, cached
+    if engine == "remote":
+        audio = b""
+        try:
+            audio = await asyncio.wait_for(asyncio.to_thread(_remote_say, text, voice),
+                                           timeout=REMOTE_TIMEOUT + 2)
+        except Exception:  # noqa: BLE001
+            audio = b""
+        if audio:
+            ms = int((time.time() - t0) * 1000)
+            _voice_event("remote", voice, ms, text[:40])
+            if len(text) <= 80:
+                _cache_put((voice, text), audio)
+            return "remote", voice, audio
+        logger.warning("remote فشل — بنروح على Cartesia")
+        cid = CARTESIA_FEMALE_DEFAULT if gender == "female" else CARTESIA_MALE_DEFAULT
+        if _cartesia_tts_key() and cid:
+            audio = b""
+            try:
+                audio = await asyncio.wait_for(asyncio.to_thread(cartesia_say, text, cid),
+                                               timeout=CARTESIA_TIMEOUT + 2)
+            except Exception:  # noqa: BLE001
+                audio = b""
+            if audio:
+                _cartesia_usage_add(len(text))
+                ms = int((time.time() - t0) * 1000)
+                _voice_event("cartesia", cid, ms, "remote فشل")
+                return "cartesia", cid, audio
+        edge_voice = edge_voice_for(gender)
+        audio = await edge_say(text, edge_voice)
+        _voice_event("edge", edge_voice, int((time.time() - t0) * 1000), "remote+cartesia فشلوا")
+        return "edge", edge_voice, audio
     if engine == "cartesia":
         audio = b""
         try:
