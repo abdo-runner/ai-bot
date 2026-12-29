@@ -229,6 +229,29 @@ def register(app) -> None:
                 "وصلت بيانات قناتك ومتخزنة مشفرة ✅\n\nعايز محتوى إيه؟")
         return redirect(request.path + f"?u={user_id}&t={ts}&saved=1")
 
+    @app.get("/api/backup")
+    def api_backup():
+        """نسخة كاملة من الداتابيز قبل أي ديبلوي فيه تغيير في المخطط."""
+        if not _setup_key() or request.args.get("key") != _setup_key():
+            abort(403)
+        conn = _conn()
+        if conn is None:
+            return {"ok": False, "error": "no db"}, 503
+        out = {}
+        for row in accounts._rows(conn, "SELECT name FROM sqlite_master WHERE type='table'"):
+            name = row["name"]
+            out[name] = accounts._rows(conn, f'SELECT * FROM "{name}"')
+        return {"ok": True, "at": int(time.time()), "tables": out}
+
+    @app.get("/api/admin/stats")
+    def api_admin_stats():
+        if not _setup_key() or request.args.get("key") != _setup_key():
+            abort(403)
+        import commerce  # noqa: PLC0415
+        data = commerce.stats()
+        data["ok"] = True
+        return data
+
     @app.get("/r/<code>")
     def referral_page(code: str):
         owner = _owner_for_code(code)
