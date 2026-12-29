@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import secrets
 import json
 import os
 import time
@@ -287,19 +288,70 @@ def register(app) -> None:
         return send_file(path, mimetype="audio/wav", as_attachment=True,
                          download_name="zakai-voice.wav")
 
-    @app.get("/api/render/voice")
-    def api_render_voice():
-        """يخدم الـwav الجاهز بتاع الجوب للـrunner."""
+    @app.post("/api/story/build")
+    def api_story_build():
+        """يبني فيديو قصة: سكربت + صوت واحد + صورة لكل جملة. (مجاني بس)"""
         if not _setup_key() or request.args.get("key") != _setup_key():
             abort(403)
-        import voice as _v  # noqa: PLC0415
-        info = _v.REGISTRY.get(request.args.get("id") or "") or {}
-        path = info.get("wav_path") or ""
+        import story  # noqa: PLC0415
+        _p = request.get_json(silent=True) or {}
+        topic = (request.form.get("topic") or _p.get("topic") or request.args.get("topic") or "").strip()
+        if not topic:
+            return {"ok": False, "error": "مفيش موضوع"}, 400
+        job_id = secrets.token_hex(6)
+        try:
+            data = story.build(topic)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}, 502
+        story.REGISTRY[job_id] = data
+        return {"ok": True, "job": job_id, "dur": data["dur"], "sentences": len(data["sentences"]),
+                "images": len(data["images"]), "script": data["script"]}
+
+    @app.get("/api/story/manifest")
+    def api_story_manifest():
+        if not _setup_key() or request.args.get("key") != _setup_key():
+            abort(403)
+        import story  # noqa: PLC0415
+        job_id = request.args.get("id") or ""
+        data = story.REGISTRY.get(job_id)
+        if not data:
+            return {"ok": False, "error": "مفيش جوب"}, 404
+        base = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
+        k = _setup_key()
+        return {"ok": True, "id": job_id, "dur": data["dur"], "topic": data["topic"],
+                "sentences": data["sentences"],
+                "wav": f"{base}/api/story/wav?id={job_id}&key={k}",
+                "images": [f"{base}/api/story/img?id={job_id}&n={i}&key={k}"
+                           for i in range(len(data["images"]))]}
+
+    @app.get("/api/story/wav")
+    def api_story_wav():
+        if not _setup_key() or request.args.get("key") != _setup_key():
+            abort(403)
+        import story  # noqa: PLC0415
+        data = story.REGISTRY.get(request.args.get("id") or "") or {}
+        path = data.get("wav_path") or ""
         if not path or not os.path.exists(path):
-            return {"ok": False, "error": "مفيش صوت للجوب ده"}, 404
+            return {"ok": False, "error": "مفيش صوت"}, 404
         from flask import send_file  # noqa: PLC0415
-        return send_file(path, mimetype="audio/wav", as_attachment=True,
-                         download_name="voice.wav")
+        return send_file(path, mimetype="audio/wav", as_attachment=True, download_name="voice.wav")
+
+    @app.get("/api/story/img")
+    def api_story_img():
+        if not _setup_key() or request.args.get("key") != _setup_key():
+            abort(403)
+        import story  # noqa: PLC0415
+        data = story.REGISTRY.get(request.args.get("id") or "") or {}
+        try:
+            n = int(request.args.get("n") or 0)
+            path = data["images"][n]
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "error": "مفيش صورة"}, 404
+        if not os.path.exists(path):
+            return {"ok": False, "error": "مفيش صورة"}, 404
+        from flask import send_file  # noqa: PLC0415
+        return send_file(path, mimetype="image/png", as_attachment=True,
+                         download_name=f"scene{n}.png")
 
     @app.get("/r/<code>")
     def referral_page(code: str):
