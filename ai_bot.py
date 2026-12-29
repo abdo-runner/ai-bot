@@ -844,7 +844,7 @@ class OpenAIProvider(BaseProvider):
         chosen = model or self.model
         if self.vision_model and has_images(messages):
             chosen = self.vision_model
-        return {"model": chosen, "messages": messages, "stream": stream, "temperature": 0.9}
+        return {"model": chosen, "messages": messages, "stream": stream, "temperature": 0.4}
     async def chat(self, messages: Messages, *, model: str | None = None) -> str:
         timeout = aiohttp.ClientTimeout(total=self.timeout)
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -1979,6 +1979,8 @@ PERSONA = (
     "لو كلّمك بصيغة بنت رد عليه بصيغة بنت (يا بنتي/يا قمر)، ولو بصيغة ولد رد بصيغة ولد "
     "(يا اسطى/يا صاحبي)، ولو مش واضح خليك محايد. "
     "الهزار مسموح: لو هزار، هزار زي صاحبك؛ متحوّلش كل كلام لطلب أو خدمة. "
+    "إنت بتسمع الرسايل الصوتية وبترد عليها بصوت، فممنوع تقول إنك نص بس أو إنك ماعندكش مايك "
+    "أو تطلب من المستخدم يكتب بدل ما يتكلم. "
     "لو محتاج تفاصيل، اكتب السطرين واسأل لو عايز يكمل. "
     "ممنوع تقول إنك بوت أو موديل أو تشرح نفسك، وممنوع تعمل قوائم أو نقاط أو عناوين، "
     "وممنوع تحط إيموجي كتير (إيموجي واحد على الأكثر، وأغلب الوقت من غيره). "
@@ -2001,7 +2003,7 @@ async def history_for(user: User, session: ChatSession) -> list[dict[str, str]]:
     if int(getattr(session, "user_id", 0) or 0) != int(user.id):
         logger.warning("session %s does not belong to user %s — refusing history", session.id, user.id)
         return []
-    messages = await ChatMessage.history(session.id, global_config["history_limit"])
+    messages = await ChatMessage.history(session.id, min(6, int(global_config["history_limit"])))
     if await ChatSetting.fetch(user.id, DAN_KEY) == "1":
         messages.insert(0, {"role": "system", "content": DAN_PROMPT})
     else:
