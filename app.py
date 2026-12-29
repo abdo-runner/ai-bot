@@ -2674,14 +2674,18 @@ def api_vision():
                    reason=str(verdict.get("reason") or "")[:300])
 
 
-@app.post("/api/tts/key")
+@app.route("/api/tts/key", methods=["GET", "POST"])
 def api_tts_key_save():
-    """يحفظ مفتاح مزوّد صوت في الداتابيز (مشفّر). SETUP_KEY فقط."""
+    """يحفظ مفتاح مزوّد صوت في الداتابيز (مشفّر). SETUP_KEY فقط.
+
+    بيقبل GET كمان (name/value في الكويري) عشان المتصفح يقدر يبعت مفتاح
+    من صفحة المزوّد عن طريق تنقّل عادي — المفتاح ما يعدّيش على أي طرفية.
+    """
     if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
         abort(403)
     payload = request.get_json(force=True, silent=True) or {}
-    name = str(payload.get("name") or "minimax").strip().lower()
-    value = str(payload.get("value") or "").strip()
+    name = str(payload.get("name") or request.args.get("name") or "minimax").strip().lower()
+    value = str(payload.get("value") or request.args.get("value") or "").strip()
     if name not in ("minimax", "fish", "hume", "cartesia", "groq", "camb"):
         return jsonify(ok=False, error="مزوّد غير معروف"), 400
     if len(value) < 8:
