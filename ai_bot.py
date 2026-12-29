@@ -2081,6 +2081,154 @@ async def stream_answer(
         else:
             await bot.send_message(chat_id, error)
         return None
+BRIEF_KEY = "brief"
+VOICE_CHOICES = (
+    ("ar-EG-ShakirNeural", "Shakir — مصري (الافتراضي)"),
+    ("ar-SA-HamedNeural", "Hamed — سعودي"),
+    ("ar-AE-HamdanNeural", "Hamdan — إماراتي"),
+    ("ar-MA-JamalNeural", "Jamal — مغربي"),
+)
+BRIEF_FIELDS = {
+    "video": [
+        ("style", "الستايل؟", [("حقيقي", "realistic"), ("كرتون", "cartoon")]),
+        ("duration", "المدة؟", [("١٥ ث", "15"), ("٣٠ ث", "30"), ("٦٠ ث", "60"), ("٩٠ ث", "90")]),
+        ("voice", "الصوت؟", list(VOICE_CHOICES) + [("بدون صوت", "none")]),
+        ("overlay", "كتابة على الشاشة؟", [("فوق", "top"), ("تحت", "bottom"), ("لأ", "none")]),
+    ],
+    "image": [
+        ("style", "الستايل؟", [("حقيقي", "realistic"), ("كرتون", "cartoon"), ("رسم", "art")]),
+        ("size", "المقاس؟", [("طولي ٩:١٦", "720:1280"), ("مربع", "1024:1024")]),
+    ],
+    "text": [
+        ("length", "الطول؟", [("قصير", "short"), ("متوسط", "medium"), ("طويل", "long")]),
+        ("tone", "النبرة؟", [("بسيطة", "simple"), ("حماسية", "hype"), ("رسمية", "formal")]),
+    ],
+    "audio": [
+        ("voice", "الصوت؟", list(VOICE_CHOICES)),
+        ("speed", "السرعة؟", [("عادي", "0"), ("أسرع", "+10%"), ("أبطأ", "-10%")]),
+    ],
+}
+
+
+def brief_intent(text: str):
+    low = (text or "").lower()
+    action = any(w in low for w in ("اعمل", "أعمل", "عايز", "عاوز", "محتاج", "اصنع",
+                                    "جهز", "جهّز", "اكتب", "سجل", "صمم", "ولد", "انشئ"))
+    if any(w in low for w in ("فيديو", "ريلز", "شورت", "مونتاج")):
+        return "video"
+    if not action:
+        return None
+    if any(w in low for w in ("صورة", "تصميم", "بوستر", "غلاف")):
+        return "image"
+    if any(w in low for w in ("صوت", "فويس", "تعليق صوتي")):
+        return "audio"
+    if any(w in low for w in ("بوست", "مقال", "كابشن", "سكريبت")):
+        return "text"
+    return None
+
+
+async def brief_get(user_id: int) -> dict:
+    raw = await ChatSetting.fetch(user_id, BRIEF_KEY)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+async def brief_put(user_id: int, data: dict) -> None:
+    await ChatSetting.put(user_id, BRIEF_KEY, json.dumps(data, ensure_ascii=False))
+
+
+async def brief_clear(user_id: int) -> None:
+    try:
+        await ChatSetting.put(user_id, BRIEF_KEY, "")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def brief_missing(brief: dict) -> list:
+    fields = BRIEF_FIELDS.get(brief.get("intent") or "", [])
+    return [f for f in fields if not (brief.get("values") or {}).get(f[0])]
+
+
+def brief_keyboard(brief: dict):
+    from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup  # noqa: PLC0415
+    missing = brief_missing(brief)
+    kb = InlineKeyboardMarkup()
+    if not missing:
+        kb.add(InlineKeyboardButton("✅ ابدأ", callback_data="bf:go"),
+               InlineKeyboardButton("✏️ عدّل", callback_data="bf:edit"))
+        return kb
+    key, _, options = missing[0]
+    row = []
+    for label, value in options:
+        row.append(InlineKeyboardButton(label, callback_data="bf:%s:%s" % (key, value)))
+        if len(row) == 2:
+            kb.add(*row)
+            row = []
+    if row:
+        kb.add(*row)
+    return kb
+
+
+def brief_summary(brief: dict) -> str:
+    intent = {"video": "فيديو", "image": "صورة", "text": "كتابة", "audio": "صوت"}.get(
+        brief.get("intent") or "", brief.get("intent") or "")
+    values = brief.get("values") or {}
+    names = {}
+    for group in BRIEF_FIELDS.values():
+        for key, _, options in group:
+            for label, value in options:
+                names[(key, value)] = label
+    lines = ["📋 ملخص الطلب:", "• النوع: " + intent]
+    if values.get("topic"):
+        lines.append("• الموضوع: " + str(values["topic"])[:200])
+    for key, label in (("style", "الستايل"), ("duration", "المدة"), ("voice", "الصوت"),
+                       ("overlay", "الكتابة على الشاشة"), ("size", "المقاس"),
+                       ("length", "الطول"), ("tone", "النبرة"), ("speed", "السرعة")):
+        if values.get(key):
+            lines.append("• %s: %s" % (label, names.get((key, values[key]), values[key])))
+    lines.append("")
+    lines.append("أبدأ؟" if not brief_missing(brief) else "كمّل الاختيارات اللي تحت 👇")
+    return "\n".join(lines)
+
+
+async def brief_ask(bot, chat_id: int, brief: dict) -> None:
+    if not brief_missing(brief):
+        await bot.send_message(chat_id, brief_summary(brief), reply_markup=brief_keyboard(brief))
+        return
+    _, question, _ = brief_missing(brief)[0]
+    await bot.send_message(chat_id, question, reply_markup=brief_keyboard(brief))
+
+
+async def brief_start(bot, message: Message, text: str) -> bool:
+    """يبدأ تدفّق الأسئلة بدل التنفيذ الفوري. بيرجّع True لو مسك الرسالة."""
+    intent = brief_intent(text)
+    if not intent:
+        return False
+    brief = {"intent": intent, "values": {"topic": text[:300]}, "created": int(time.time())}
+    await brief_put(message.from_user.id, brief)
+    await brief_ask(bot, message.chat.id, brief)
+    return True
+
+
+async def brief_on_text(bot, message: Message) -> bool:
+    """لو فيه brief مستني إجابة مكتوبة خدها."""
+    brief = await brief_get(message.from_user.id)
+    if not brief:
+        return False
+    if brief.get("await_topic"):
+        brief["values"]["topic"] = (message.text or "")[:300]
+        brief["await_topic"] = False
+        await brief_put(message.from_user.id, brief)
+        await brief_ask(bot, message.chat.id, brief)
+        return True
+    return False
+
+
 def _video_eta() -> str:
     """نص واحد للوقت — مصدره app.py عشان ميبقاش في رقمين مختلفين."""
     try:
@@ -2130,6 +2278,53 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 content=answer,
             )
         await Usage.bump(user.id)
+    @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("bf:"))
+    async def _(call: CallbackQuery) -> None:
+        if call.message is None or call.from_user is None:
+            await bot.answer_callback_query(call.id)
+            return
+        uid = call.from_user.id
+        brief = await brief_get(uid)
+        if not brief:
+            await bot.answer_callback_query(call.id, "مفيش طلب شغال — ابعت الطلب من الأول")
+            return
+        data = (call.data or "")[3:]
+        chat_id = call.message.chat.id
+        if data == "edit":
+            brief["values"] = {}
+            await brief_put(uid, brief)
+            await bot.answer_callback_query(call.id)
+            await brief_ask(bot, chat_id, brief)
+            return
+        if data == "go":
+            values = brief.get("values") or {}
+            topic = values.get("topic") or ""
+            intent = brief.get("intent") or "video"
+            await brief_clear(uid)
+            await bot.answer_callback_query(call.id, "تمام، بدأت")
+            if intent == "video" and VIDEO_HOOK and topic:
+                opts = video_options(topic)
+                opts.update({"style": values.get("style"), "duration": values.get("duration"),
+                             "voice": values.get("voice"), "overlay": values.get("overlay"),
+                             "brief": brief})
+                await bot.send_message(chat_id, _video_eta())
+                try:
+                    VIDEO_HOOK(topic, chat_id, None, opts=opts)
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("video hook failed")
+                    await bot.send_message(chat_id, f"حصلت مشكلة في تشغيل الفيديو: {type(exc).__name__}")
+            elif topic:
+                await respond(call.message, topic)
+            else:
+                await bot.send_message(chat_id, "محتاج الموضوع — ابعته تاني.")
+            return
+        if ":" in data:
+            key, value = data.split(":", 1)
+            brief.setdefault("values", {})[key] = value
+            await brief_put(uid, brief)
+            await bot.answer_callback_query(call.id)
+            await brief_ask(bot, chat_id, brief)
+
     @bot.message_handler(commands=["chat"])
     async def _(message: Message) -> None:
         prompt = extract_arguments(message.text).strip()
@@ -2145,12 +2340,24 @@ def chat_command(bot: AsyncTeleBot) -> None:
     async def _(message: Message) -> None:
         text = (message.text or "").strip()
         low = text.lower()
+        if await brief_on_text(bot, message):
+            return
+        if await brief_start(bot, message, text):
+            return
+        if text.strip() in ("الغاء", "إلغاء", "الغي"):
+            if await brief_get(message.from_user.id):
+                await brief_clear(message.from_user.id)
+                await bot.send_message(message.chat.id, "تمام، لغيت الطلب.")
+                return
         if VIDEO_HOOK and wants_video(text):
             kind = detect_content_kind(text)
             if kind:
                 await ChatSetting.put(message.from_user.id, TYPE_KEY, kind)
             else:
                 kind = await ChatSetting.fetch(message.from_user.id, TYPE_KEY) or ""
+            # مفيش تنفيذ قبل التأكيد: نسأل الأول وبعدين ملخص + ابدأ/عدّل.
+            if await brief_start(bot, message, text):
+                return
             label = type_label(kind) if kind else ""
             await bot.send_message(
                 message.chat.id,
