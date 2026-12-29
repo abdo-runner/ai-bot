@@ -1148,13 +1148,16 @@ SCRIPT_MODELS = ("gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-li
                  "gemini-3-flash-preview", "gemini-3.1-flash-lite", GEMINI_MODEL_NAME)
 
 
-def _gemini_script(topic: str, hint: str = "") -> str:
+def _gemini_script(topic: str, hint: str = "", target: int | None = None) -> str:
     if not GOOGLE_KEY:
         return topic
     extra = (f"\nنوع المحتوى: {hint}" if hint else "")
-    prompt = ("اكتب سكربت فيديو قصير جدًا (٢٠ ثانية كلام، ٣٥ كلمة كتير) بالمصري الطبيعي "
-              "عن الموضوع ده، من غير مقدمات ولا عناوين ولا إيموجي. الكلام بس." + extra +
-              "\nالموضوع: " + topic)
+    seconds = int(target or 20)
+    words = max(25, int(seconds * 2.2))
+    prompt = ("اكتب سكربت فيديو قصير جدًا (%d ثانية كلام، حوالي %d كلمة) بالمصري الطبيعي "
+              "عن الموضوع ده، من غير مقدمات ولا عناوين ولا إيموجي. "
+              "كل جملة قصيرة ٧-٩ كلمات وكل جملة في سطر لوحدها. الكلام بس." % (seconds, words)
+              + extra + "\nالموضوع: " + topic)
     for model in SCRIPT_MODELS:
         if not model:
             continue
@@ -1715,7 +1718,10 @@ def _remote_enqueue(job_id: str, topic: str, chat_id: int | None, kind: str | No
     job = VIDEO_JOBS[job_id]
     job.update(status="remote", steps="script")
     spec = _content_spec(kind)
-    script = _gemini_script(topic, spec.get("hint", ""))
+    opts = job.get("opts") or {}
+    target = opts.get("target") or None
+    fast = bool(opts.get("fast"))
+    script = _gemini_script(topic, spec.get("hint", ""), target)
     meta = _gemini_meta(topic, script, spec.get("hint", ""))
     caption = (f"{meta.get('caption', '')}\n\n{meta.get('hashtags', '')}").strip()[:1000]
     job["script"] = script
@@ -1725,6 +1731,7 @@ def _remote_enqueue(job_id: str, topic: str, chat_id: int | None, kind: str | No
                      "kind": kind or "", "caption": caption,
                      "voice": spec.get("voice", "ar-EG-ShakirNeural"),
                      "rate": spec.get("rate", "-12%"),
+                     "target": target, "fast": fast,
                      "status": "pending", "created": int(time.time())})
     job["steps"] = "remote"
     _log_job("video", topic, "running", "مستني رندر على GitHub Actions")
@@ -2174,11 +2181,12 @@ def queue_position(job_id: str) -> int:
 
 
 def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = None,
-                    daily: str | None = None) -> str:
+                    daily: str | None = None, opts: dict | None = None) -> str:
     """يحط job الفيديو في الطابور ويرجّع الآيدي (بيتنادى من البوت على تليجرام)."""
     job_id = secrets.token_hex(6)
     VIDEO_JOBS[job_id] = {"status": "queued", "topic": topic, "started": time.time(),
-                          "chat_id": chat_id, "kind": kind or "", "daily": daily or ""}
+                          "chat_id": chat_id, "kind": kind or "", "daily": daily or "",
+                          "opts": opts or {}}
     _ensure_dispatcher()
     VIDEO_QUEUE.put((job_id, topic, False, chat_id, kind, daily))
     VIDEO_JOBS[job_id]["queue_pos"] = queue_position(job_id)
