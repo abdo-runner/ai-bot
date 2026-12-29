@@ -1121,8 +1121,7 @@ IMAGE_MODELS = ("gemini-2.5-flash-image", "gemini-2.5-flash-image-preview",
 
 
 def _log_job(kind: str, title: str, status: str, detail: str = "", link: str = "",
-             user_id: int | None = None) -> None:
-             user_id: int | None = None) -> None:
+             user_id: int | None = None) -> None:             user_id: int | None = None) -> None:
     ai = _holder.get("ai")
     loop = _holder.get("loop")
     if not ai or not loop:
@@ -1131,8 +1130,9 @@ def _log_job(kind: str, title: str, status: str, detail: str = "", link: str = "
         admin = int(os.environ.get("ADMIN_ID", "0") or 0)
     except Exception:  # noqa: BLE001
         admin = 0
-    try:
-        fut = asyncio.run_coroutine_threadsafe(
+    if user_id is not None:
+        admin = int(user_id)  # كل جوب بيتسجل لصاحبه
+    try:        fut = asyncio.run_coroutine_threadsafe(
             ai.Job.log(kind=kind, title=title, status=status,
                        detail=detail[:900], link=link or None, user_id=admin),
             loop)
