@@ -3130,7 +3130,7 @@ DEFAULT_VOICE = "ar-EG-ShakirNeural"
 # (لغة/بلد) → (صوت راجل، صوت ست)
 FEMALE_VOICE_DEFAULT = "5f5a3310ec564e3690c75e38051faeae"  # Fish Audio: بنت رقيقة مصرية
 MALE_VOICE_DEFAULT = "b4be6cb9d15c4bf49972f3f52f2c6b98"    # Fish Audio: شاب مصري ١
-FISH_TIMEOUT = 4  # ثواني — بعدها نروح edge بنفس الجنس
+FISH_TIMEOUT = 7  # ثواني — بعدها نروح edge بنفس الجنس
 
 FEMALE_HINTS = ("انتي", "إنتي", "يا بنت", "حبيبتي", "يا قمر", "بتتكلمي", "عايزة",
                 "قوليلي", "بتعملي", "هتعملي", "خدي", "تعالي")
@@ -3158,6 +3158,19 @@ def _fish_tts_key() -> str:
         return admin_panel.secret_get("tts:fish")
     except Exception:  # noqa: BLE001
         return ""
+
+
+VOICE_CACHE: dict[tuple[str, str], bytes] = {}
+VOICE_TIMING: dict[str, float] = {}
+
+
+def _cache_get(key: tuple[str, str]) -> bytes:
+    return VOICE_CACHE.get(key, b"")
+
+
+def _cache_put(key: tuple[str, str], audio: bytes) -> None:
+    if len(VOICE_CACHE) < 60 and audio:
+        VOICE_CACHE[key] = audio
 
 
 def fish_say(text: str, voice: str = FEMALE_VOICE_DEFAULT) -> bytes:
@@ -3249,7 +3262,7 @@ def voice_for(user: Any, text: str = "", female: bool = False) -> str:
     return pair[idx]
 
 
-def _spoken_short(text: str, limit: int = 220) -> str:
+def _spoken_short(text: str, limit: int = 120) -> str:
     """أول جملتين بس للرد الصوتي."""
     parts = [p.strip() for p in re.split(r"(?<=[.!؟\n])\s+", (text or "").strip()) if p.strip()]
     out = ""
@@ -3382,7 +3395,9 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
             await bot.send_message(message.chat.id, "مقدرتش أنزّل الرسالة، ابعت تاني.")
             return
         await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+        _t_stt = time.time()
         text = await transcribe_voice(data, mime)
+        VOICE_TIMING["stt"] = round(time.time() - _t_stt, 1)
         if not text:
             await bot.send_message(message.chat.id, "مقدرتش أسمع الرسالة بوضوح، ابعت تاني.")
             return
@@ -3394,8 +3409,10 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         await ChatMessage.create(user_id=user.id, chat_id=message.chat.id,
                                  session_id=session.id, role="user", content=text)
         try:
+            _t_model = time.time()
             result = await manager.chat(await history_for(user, session), enabled=list(enabled))
             answer = result.text
+            VOICE_TIMING["model"] = round(time.time() - _t_model, 1)
         except Exception as exc:  # noqa: BLE001
             logger.exception("voice reply failed")
             await bot.send_message(message.chat.id, f"حصلت مشكلة: {type(exc).__name__}")
@@ -3415,10 +3432,19 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         audio = b""
         if locale.startswith("ar"):
             fish_voice = FEMALE_VOICE_DEFAULT if gender == "female" else MALE_VOICE_DEFAULT
-            audio = await asyncio.to_thread(fish_say, spoken, fish_voice)
+            ckey = (fish_voice, spoken)
+            audio = _cache_get(ckey)
+            if audio:
+                VOICE_TIMING["tts"] = 0.0
             if not audio:
-                edge_voice = FEMALE_EDGE_FALLBACK if gender == "female" else "ar-EG-ShakirNeural"
-                audio = await edge_say(spoken, edge_voice)
+                t0 = time.time()
+                audio = await asyncio.to_thread(fish_say, spoken, fish_voice)
+                if not audio:
+                    edge_voice = FEMALE_EDGE_FALLBACK if gender == "female" else "ar-EG-ShakirNeural"
+                    audio = await edge_say(spoken, edge_voice)
+                VOICE_TIMING["tts"] = round(time.time() - t0, 1)
+                if audio and len(spoken) <= 80:
+                    _cache_put(ckey, audio)
         if not audio:
             voice = saved or voice_for(message.from_user, text, female=(gender == "female"))
             audio = await edge_say(spoken, voice)

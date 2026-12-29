@@ -2897,7 +2897,13 @@ def connect_youtube_callback():
 
 @app.get("/stats")
 def stats():
-    return jsonify(STATE)
+    out = dict(STATE)
+    ai = _holder.get("ai")
+    timing = getattr(ai, "VOICE_TIMING", None) if ai is not None else None
+    if isinstance(timing, dict):
+        out["voice_timing"] = dict(timing)
+        out["voice_cache"] = len(getattr(ai, "VOICE_CACHE", {}) or {})
+    return jsonify(out)
 
 
 @app.get("/api/providers")
