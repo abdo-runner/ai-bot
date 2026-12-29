@@ -857,10 +857,13 @@ def register(app) -> None:
     def admin_selfheal():
         try:
             import selfheal  # noqa: PLC0415
-            rows = selfheal.recent(20)
+            healer = selfheal.current()
+            if healer is None:
+                return jsonify(ok=True, count=0, fixes=[], note="selfheal مش مركّب")
+            data = healer.report(20)
         except Exception as exc:  # noqa: BLE001
             return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 500
-        return jsonify(ok=True, count=len(rows), fixes=rows)
+        return jsonify(ok=True, **data if isinstance(data, dict) else {"report": data})
 
     @app.route("/admin/tts-keys", methods=["GET", "POST"])
     @require_admin

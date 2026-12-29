@@ -1072,43 +1072,26 @@ def _selfheal_db_path() -> str:
 SELFHEAL_DB = _selfheal_db_path()
 
 
-def _selfheal_llm(prompt: str) -> str:
-    """نداء LLM لإنتاج باتش — Gemini بالمفتاح الموجود، ولو مش متاح يرجّع فاضي."""
-    if not GOOGLE_KEY:
-        return ""
+def _install_selfheal():
+    """يركّب وحدة الإصلاح الذاتي المشتركة (selfheal.py) — نفس وحدة بوت الاستضافة."""
     try:
-        body = {"contents": [{"parts": [{"text": prompt}]}]}
-        req = urllib.request.Request(
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            "gemini-2.5-flash:generateContent?key=" + GOOGLE_KEY,
-            data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            data = json.loads(resp.read().decode())
-        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-        return "".join(p.get("text", "") for p in parts)
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-def _install_selfheal() -> None:
-    try:
-        import admin_panel  # noqa: PLC0415
         import selfheal  # noqa: PLC0415
-        selfheal.install(os.path.dirname(os.path.abspath(__file__)),
-                         llm_fn=_selfheal_llm,
-                         db_path=SELFHEAL_DB,
-                         restart_on_fix=os.environ.get("SELFHEAL_RESTART") == "1",
-                         exec_fn=admin_panel._exec,
-                         rows_fn=admin_panel._rows)
+        try:
+            llm = selfheal.gemini_llm()
+        except Exception:  # noqa: BLE001
+            llm = None
+        return selfheal.install(
+            root=os.path.dirname(os.path.abspath(__file__)),
+            llm=llm,
+            max_per_hour=3,
+            restart=lambda: os.execv(sys.executable, [sys.executable] + sys.argv),
+            healthcheck=lambda: bool(SETUP_KEY),
+        )
     except Exception:  # noqa: BLE001
-        pass
-RENDER_API_KEY = os.environ.get("RENDER_API_KEY", "").strip()
-RENDER_SERVICE_ID = os.environ.get("RENDER_SERVICE_ID", "").strip()
-YOUTUBE_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
+        return None
 
 
-_install_selfheal()
+SELFHEAL = _install_selfheal()
 
 
 def _persist_env(key: str, value: str) -> bool:
