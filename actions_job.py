@@ -170,7 +170,7 @@ def run_job(job):
     os.makedirs(WORK, exist_ok=True)
     log("job", job_id, "topic:", topic)
 
-    lines = cine.split_script(script)
+    lines = cine.split_script(script, cine.scene_plan(job.get("target"), bool(job.get("fast"))))
     log("lines:", len(lines))
     if len(lines) < 3:
         post_result(job_id, "failed", error="السكربت قصير أوي (%d سطر)" % len(lines))
@@ -190,10 +190,15 @@ def run_job(job):
     log("voice done:", voice_seconds, "s via", ",".join(sorted(engines)))
 
     catalog = cine.load_catalog()
-    video, scenes = cine.build(script, topic, catalog, WORK, voice_lines=durations,
-                               log=lambda m: log("cine:", m),
-                               target=job.get("target") or None,
-                               fast=bool(job.get("fast")))
+    try:
+        video, scenes = cine.build(script, topic, catalog, WORK, voice_lines=durations,
+                                   log=lambda m: log("cine:", m),
+                                   target=job.get("target") or None,
+                                   fast=bool(job.get("fast")))
+    except Exception as exc:  # noqa: BLE001
+        log("render failed:", type(exc).__name__, str(exc)[:300])
+        post_result(job_id, "failed", error="الرندر فشل: %s" % str(exc)[:200])
+        return 1
     log("render done:", round(time.time() - STARTED, 1), "s")
 
     parts = []
