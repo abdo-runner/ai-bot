@@ -3308,6 +3308,19 @@ FISH_LAT: list[float] = []
 _WARMING: set[tuple[str, str]] = set()
 
 
+_FISH_LAST = {"at": 0.0}
+FISH_MIN_GAP = 60  # ثانية بين أي نداءين Fish — عشان ما نضربش الحد
+
+
+def _fish_slot() -> bool:
+    """هل مسموح نداء Fish دلوقتي؟ (نداء واحد كل دقيقة بالكتير)"""
+    now = time.time()
+    if now - _FISH_LAST["at"] < FISH_MIN_GAP:
+        return False
+    _FISH_LAST["at"] = now
+    return True
+
+
 def _fish_healthy() -> bool:
     recent = FISH_LAT[-3:]
     return bool(recent) and max(recent) < 8.0
@@ -3320,6 +3333,9 @@ async def _warm(text: str, gender: str) -> None:
     if key in _WARMING or key in VOICE_CACHE:
         return
     _WARMING.add(key)
+    if not _fish_slot():
+        _WARMING.discard(key)
+        return
     try:
         t0 = time.time()
         audio = await asyncio.to_thread(fish_say, text, voice)
@@ -3374,6 +3390,13 @@ def start_warmer() -> None:
             for gender in ("male", "female"):
                 voice = pick_voice(gender)[1]
                 if (voice, line) in VOICE_CACHE:
+                    continue
+                if FISH_LAT and max(FISH_LAT[-3:]) > 15:
+                    logger.info("warmer paused: fish slow %s", FISH_LAT[-3:])
+                    time.sleep(120)
+                    continue
+                if not _fish_slot():
+                    time.sleep(20)
                     continue
                 try:
                     t0 = time.time()
