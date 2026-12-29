@@ -1,6 +1,10 @@
 name: tts-sample
 
 on:
+  push:
+    paths:
+      - "tts_one.py"
+      - ".github/workflows/tts-sample.yml"
   workflow_dispatch:
 
 permissions:
