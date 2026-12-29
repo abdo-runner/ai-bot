@@ -456,7 +456,9 @@ async function loadProviders(){try{const d=await api('/admin/api/providers');
  '<td><input type="checkbox" id="pen_'+p.name+'" style="width:auto" '+(p.enabled?'checked':'')+'></td>'+
  '<td><input id="pm_'+p.name+'" value="'+esc(p.model||'')+'" placeholder="'+esc(p.default_model||'')+'"></td>'+
  '<td><input id="pp_'+p.name+'" value="'+(p.priority||100)+'" type="number" style="width:80px"></td>'+
- '<td><span class="pill '+(p.ready?'ok':'bad')+'">'+(p.ready?'جاهز':'مش جاهز')+'</span></td>'+
+ '<td><span class="pill '+(p.ready?'ok':'bad')+'">'+(p.ready?'جاهز':'مش جاهز')+'</span>'+
+ (p.cooldown>0?' <span class="pill bad">الكوتة خلصت — مستبعد '+Math.ceil(p.cooldown/60)+' د</span>':'')+
+ (p.last_error?'<div class="mut">'+esc(p.last_error)+'</div>':'')+'</td>'+
  '<td><button class="act pri" onclick="saveProvider(\\''+p.name+'\\')">حفظ</button></td></tr>').join('')+'</table>'}catch(e){document.querySelector('#provList').textContent=e.message}}
 async function saveProvider(name){try{const d=await api('/admin/api/providers',{method:'POST',
  body:JSON.stringify({name,enabled:document.getElementById('pen_'+name).checked,
@@ -786,6 +788,8 @@ def register(app) -> None:
                 "default_model": getattr(provider, "model", "") if provider else "",
                 "priority": int(item.get("priority", 100)),
                 "ready": bool(provider.ready()) if provider else False,
+                "last_error": (getattr(manager, "errors", {}) or {}).get(name, "")[:200] if manager else "",
+                "cooldown": int(manager.cooling(name)) if manager and hasattr(manager, "cooling") else 0,
             })
         return jsonify(ok=True, providers=out)
 

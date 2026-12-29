@@ -236,7 +236,7 @@ AR_CATALOG = {
  },
  "errors": {
   "no_account": "ابدأ البوت الأول بـ /start.",
-  "providers_down": "مفيش مزود اشتغل. جرب تاني.",
+  "providers_down": "الخدمة مشغولة دلوقتي 🙏 جرّب تبعت الرسالة تاني بعد دقيقة.",
   "unknown": "حصل خطأ، جرب تاني.",
   "unauthorized": "الزر ده مش ليك.",
   "empty_prompt": "ابعت رسالة مع الأمر.",
@@ -1037,9 +1037,43 @@ class ChatResult:
     elapsed: float
 class ProviderManager:
     """ Tries enabled providers one by one, first valid answer wins."""
+    QUOTA_COOLDOWN = 600.0  # ثواني بنستبعد فيها المزوّد اللي كوتته خلصت
+
     def __init__(self, *providers: BaseProvider) -> None:
         self.providers: dict[str, BaseProvider] = {p.name: p for p in providers}
         self.errors: dict[str, str] = {}
+        self.cooldown: dict[str, float] = {}
+        self.quota_errors: dict[str, str] = {}
+
+    @staticmethod
+    def _is_quota(message: str) -> bool:
+        low = (message or "").lower()
+        return any(mark in low for mark in (
+            "429", "quota", "rate limit", "rate_limit", "resource_exhausted",
+            "exceeded your current", "too many requests", "insufficient",
+        ))
+
+    def cooling(self, name: str) -> int:
+        """كام ثانية فاضلة قبل ما نجرّب المزوّد ده تاني (0 يعني جاهز)."""
+        until = self.cooldown.get(name)
+        if not until:
+            return 0
+        left = int(until - time.time())
+        if left <= 0:
+            self.cooldown.pop(name, None)
+            return 0
+        return left
+
+    def note_failure(self, name: str, message: str) -> None:
+        self.errors[name] = message
+        if self._is_quota(message):
+            self.quota_errors[name] = message
+            self.cooldown[name] = time.time() + self.QUOTA_COOLDOWN
+
+    def note_success(self, name: str) -> None:
+        self.errors.pop(name, None)
+        self.quota_errors.pop(name, None)
+        self.cooldown.pop(name, None)
     def register(self, *providers: BaseProvider) -> None:
         for provider in providers:
             self.providers[provider.name] = provider
@@ -1068,7 +1102,7 @@ class ProviderManager:
                 text = await current.chat(messages, model=model)
                 if not text or not text.strip():
                     raise ProviderError("empty response")
-                self.errors.pop(current.name, None)
+                self.note_success(current.name)
                 return ChatResult(
                     text=text.strip(),
                     provider=current.name,
@@ -1076,7 +1110,7 @@ class ProviderManager:
                     elapsed=round(time.monotonic() - started, 2),
                 )
             except Exception as exc:
-                self.errors[current.name] = str(exc)
+                self.note_failure(current.name, str(exc))
                 failures.append(f"{current.name}: {exc}")
         raise ProviderError("all providers failed | " + " | ".join(failures))
     async def stream(
@@ -1098,10 +1132,10 @@ class ProviderManager:
                     started = True
                     yield chunk
                 if started:
-                    self.errors.pop(current.name, None)
+                    self.note_success(current.name)
                     return
             except Exception as exc:
-                self.errors[current.name] = str(exc)
+                self.note_failure(current.name, str(exc))
                 failures.append(f"{current.name}: {exc}")
                 if started:
                     raise ProviderError(f"stream broke after start | {exc}") from exc
@@ -1119,7 +1153,7 @@ class ProviderManager:
                 answer = await item.chat([{"role": "user", "content": "Reply with: ok"}])
                 return item.name, bool(answer.strip())
             except Exception as exc:
-                self.errors[item.name] = str(exc)
+                self.note_failure(item.name, str(exc))
                 return item.name, False
         targets = self.ready(names)
         results = await asyncio.gather(*(check(item) for item in targets))
@@ -1142,6 +1176,10 @@ class ProviderManager:
             candidates = self.ready(enabled)
             candidates = [item for item in candidates
                           if (PROVIDER_CONFIG.get(item.name) or {}).get("enabled", True)]
+            # اللي كوتته خلصت بنستبعدها مؤقتًا، ولو كلهم مستبعدين بنجرّبهم كلهم تاني.
+            warm = [item for item in candidates if not self.cooling(item.name)]
+            if warm:
+                candidates = warm
             candidates.sort(key=lambda item: int(
                 (PROVIDER_CONFIG.get(item.name) or {}).get("priority", 100) or 100))
             if not candidates:
@@ -2024,6 +2062,18 @@ async def stream_answer(
             return await streamer.run(manager.stream(messages, enabled=enabled))
     except Exception:
         logger.exception(f"providers failed for user {user.id}")
+        # محاولة تانية واحدة بعد وقفة قصيرة قبل ما نقول للمستخدم إن الخدمة مشغولة.
+        try:
+            await asyncio.sleep(1.5)
+            retry = await manager.chat(messages, enabled=enabled)
+            if retry.text.strip():
+                if streamer.message_id is not None:
+                    await safe_edit(bot, chat_id, streamer.message_id, retry.text.strip())
+                else:
+                    await bot.send_message(chat_id, retry.text.strip())
+                return retry.text.strip()
+        except Exception:
+            logger.warning("retry failed as well")
         await Usage.bump(user.id, "errors")
         error = t("errors.providers_down")
         if streamer.message_id is not None:
