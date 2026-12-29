@@ -2193,6 +2193,29 @@ def brief_keyboard(brief: dict):
 
 
 
+ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
+
+
+def looks_arabic(text: str) -> bool:
+    return bool(ARABIC_RE.search(text or ""))
+
+
+def stt_usable(text: str) -> bool:
+    """نص الـSTT مقبول؟ عربي فيه كلمتين على الأقل."""
+    t = (text or "").strip()
+    if len(t) < 3 or not looks_arabic(t):
+        return False
+    return len([w for w in re.split(r"\s+", t) if w]) >= 1
+
+
+def reply_usable(text: str) -> bool:
+    """الرد مفيد؟ عربي، وفيه كلمة حقيقية واحدة على الأقل."""
+    t = (text or "").strip()
+    if len(t) < 4 or not looks_arabic(t):
+        return False
+    return True
+
+
 DOC_KEY = "doc_extract"
 
 DOC_PROMPT = (
@@ -3249,6 +3272,7 @@ def _fish_tts_key() -> str:
 
 
 VOICE_CACHE: dict[tuple[str, str], bytes] = {}
+LAST_STT: dict[str, str] = {}
 VOICE_EVENTS: list[dict] = []
 
 
@@ -3638,8 +3662,9 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         _t_stt = time.time()
         text = await transcribe_voice(data, mime)
         VOICE_TIMING["stt"] = round(time.time() - _t_stt, 1)
-        if not text:
-            await bot.send_message(message.chat.id, "مقدرتش أسمع الرسالة بوضوح، ابعت تاني.")
+        LAST_STT["text"] = (text or "")[:400]
+        if not text or not stt_usable(text):
+            await bot.send_message(message.chat.id, "ماسمعتكش كويس — ممكن تعيد الرسالة؟")
             return
         enabled = await ProviderSetting.enabled_for(user.id)
         if not enabled:
@@ -3653,6 +3678,17 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
             result = await manager.chat(await history_for(user, session), enabled=list(enabled))
             answer = result.text
             VOICE_TIMING["model"] = round(time.time() - _t_model, 1)
+            if not reply_usable(answer):
+                logger.warning("weak reply, retry once: %r", (answer or "")[:120])
+                try:
+                    result = await manager.chat(await history_for(user, session),
+                                                enabled=list(enabled))
+                    answer = result.text
+                except Exception:  # noqa: BLE001
+                    pass
+            if not reply_usable(answer):
+                answer = "معلش، مش فهمت قصدك — قولي تاني بأسلوب تاني."
+            LAST_STT["reply"] = (answer or "")[:400]
         except Exception as exc:  # noqa: BLE001
             logger.exception("voice reply failed")
             await bot.send_message(message.chat.id, f"حصلت مشكلة: {type(exc).__name__}")

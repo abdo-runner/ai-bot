@@ -2595,6 +2595,34 @@ def api_tts_key_save():
     return jsonify(ok=True, name=name, saved=True, has=bool(_minimax_key()))
 
 
+@app.get("/api/debug/recent")
+def api_debug_recent():
+    """آخر رسائل المستخدمين + آخر الأصوات — للتشخيص بس."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    limit = int(request.args.get("limit") or 6)
+    ai = _holder.get("ai")
+    out = {"voice_events": [], "voice_log": [], "last_stt": {}, "messages": []}
+    if ai is not None:
+        out["voice_events"] = list(getattr(ai, "VOICE_EVENTS", []) or [])
+        out["voice_log"] = list(getattr(ai, "VOICE_LOG", []) or [])[-5:]
+        out["last_stt"] = dict(getattr(ai, "LAST_STT", {}) or {})
+        try:
+            loop = _holder.get("loop")
+            coro = ai.ChatMessage.filter(order_by="id desc", limit=limit)
+            if loop is not None:
+                rows = asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=20)
+            else:
+                rows = asyncio.run(coro)
+            out["messages"] = [{"id": r._data.get("id"), "user_id": r._data.get("user_id"),
+                                "role": r._data.get("role"),
+                                "content": (r._data.get("content") or "")[:400],
+                                "at": r._data.get("created_at")} for r in rows]
+        except Exception as exc:  # noqa: BLE001
+            out["messages_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:160])
+    return jsonify(out)
+
+
 @app.post("/api/doc/extract")
 def api_doc_extract():
     """استخراج من صورة/PDF (base64) — نفس مسار البوت، للاختبار."""
