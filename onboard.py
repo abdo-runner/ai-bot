@@ -255,12 +255,14 @@ def register(app) -> None:
     _TTS_LAST = {"path": "", "at": 0}
 
     @app.get("/api/tts-test")
+    @app.post("/api/tts-test")
     def api_tts_test():
         """اختبار الصوت: نداء Gemini واحد متصل + توقيتات الجمل (مجاني بس)."""
         if not _setup_key() or request.args.get("key") != _setup_key():
             abort(403)
         import voice  # noqa: PLC0415
-        text = (request.args.get("text") or "").strip()
+        _p = request.get_json(silent=True) or {}
+        text = (request.args.get("text") or request.form.get("text") or _p.get("text") or "").strip()
         if not text:
             return {"ok": False, "error": "مفيش نص"}, 400
         voice_name = (request.args.get("voice") or voice.VOICE).strip()
