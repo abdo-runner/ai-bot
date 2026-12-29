@@ -3263,6 +3263,64 @@ CARTESIA_FEMALE_DEFAULT = os.environ.get("CARTESIA_FEMALE_VOICE", "")
 CARTESIA_MALE_DEFAULT = os.environ.get("CARTESIA_MALE_VOICE", "")
 CARTESIA_TIMEOUT = 8
 
+# ===== عدّاد كريدت Cartesia (١ كريدت ≈ ١ حرف) + سقف تلقائي =====
+CARTESIA_MONTHLY_CREDITS = int(os.environ.get("CARTESIA_MONTHLY_CREDITS") or 20000)
+CARTESIA_CAP_RATIO = float(os.environ.get("CARTESIA_CAP_RATIO") or 0.8)
+CARTESIA_USAGE = {"month": "", "chars": 0, "calls": 0}
+CARTESIA_USAGE_KEY = "cartesia_usage"
+_CARTESIA_USAGE_LOADED = {"on": False}
+
+
+def _month_now() -> str:
+    return time.strftime("%Y-%m")
+
+
+def _cartesia_usage_get() -> dict:
+    u = CARTESIA_USAGE
+    if u.get("month") != _month_now():
+        u["month"] = _month_now()
+        u["chars"] = 0
+        u["calls"] = 0
+    return u
+
+
+def cartesia_budget() -> dict:
+    """حالة كريدت Cartesia الشهرية — البوت بيرجع لـedge تلقائيًا عند السقف."""
+    u = _cartesia_usage_get()
+    limit = max(1, int(CARTESIA_MONTHLY_CREDITS))
+    used = int(u.get("chars") or 0)
+    pct = round(100.0 * used / limit, 2)
+    cap = CARTESIA_CAP_RATIO * 100
+    return {"month": u.get("month"), "limit": limit, "used": used, "percent": pct,
+            "cap_percent": int(cap), "calls": int(u.get("calls") or 0),
+            "blocked": pct >= cap, "credits_per_char": 1}
+
+
+async def _cartesia_usage_load() -> None:
+    if _CARTESIA_USAGE_LOADED["on"]:
+        return
+    _CARTESIA_USAGE_LOADED["on"] = True
+    try:
+        raw = await ChatSetting.fetch(0, CARTESIA_USAGE_KEY)
+        if raw:
+            d = json.loads(raw)
+            if d.get("month") == _month_now():
+                CARTESIA_USAGE.update({"month": d.get("month"),
+                                       "chars": int(d.get("chars") or 0),
+                                       "calls": int(d.get("calls") or 0)})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _cartesia_usage_add(chars: int) -> None:
+    u = _cartesia_usage_get()
+    u["chars"] = int(u.get("chars") or 0) + max(0, int(chars))
+    u["calls"] = int(u.get("calls") or 0) + 1
+    try:
+        asyncio.ensure_future(ChatSetting.put(0, CARTESIA_USAGE_KEY, json.dumps(u)))
+    except Exception:  # noqa: BLE001
+        pass
+
 
 def _cartesia_tts_key() -> str:
     try:
@@ -3346,7 +3404,7 @@ def pick_voice(gender: str) -> tuple[str, str]:
     g = gender if gender in ("male", "female") else "male"
     if VOICE_ENGINE == "cartesia" and _cartesia_tts_key():
         cid = CARTESIA_FEMALE_DEFAULT if g == "female" else CARTESIA_MALE_DEFAULT
-        if cid:
+        if cid and not cartesia_budget()["blocked"]:
             return "cartesia", cid
     return "fish", (FEMALE_VOICE_DEFAULT if g == "female" else MALE_VOICE_DEFAULT)
 
@@ -3471,6 +3529,10 @@ def start_warmer() -> None:
 
 async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
     """Cartesia الأول (سريع) → Fish → edge، بنفس الجنس دايماً."""
+    try:
+        await _cartesia_usage_load()
+    except Exception:  # noqa: BLE001
+        pass
     engine, voice = pick_voice(gender)
     t0 = time.time()
     cached = _cache_get((voice, text))
@@ -3485,6 +3547,7 @@ async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
         except Exception:  # noqa: BLE001
             audio = b""
         if audio:
+            _cartesia_usage_add(len(text))
             ms = int((time.time() - t0) * 1000)
             _voice_event("cartesia", voice, ms, text[:40])
             if len(text) <= 80:

@@ -3208,6 +3208,11 @@ def stats():
         out["voice_events"] = list(getattr(ai, "VOICE_EVENTS", []) or [])
         out["fish_latency"] = list(getattr(ai, "FISH_LAT", []) or [])
         try:
+            out["voice_engine"] = getattr(ai, "VOICE_ENGINE", "")
+            out["cartesia_credits"] = ai.cartesia_budget()
+        except Exception as exc:  # noqa: BLE001
+            out["cartesia_credits"] = {"error": str(exc)[:120]}
+        try:
             ai.start_warmer()
         except Exception:  # noqa: BLE001
             pass
