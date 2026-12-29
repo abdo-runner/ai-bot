@@ -423,7 +423,7 @@ async function loadPayments(){try{const d=await api('/admin/api/payments');
  '</td><td>'+esc(p.sender_ref)+'</td><td>'+money(p.amount_usd)+'</td><td>'+
  (p.photo?'<a href="/admin/photo/'+p.id+'" target="_blank"><img class="thumb" src="/admin/photo/'+p.id+'"></a>':(p.photo_file_id?'<span class="pill">في تليجرام</span>':'—'))+
  '</td><td><span class="pill '+(p.status==='approved'?'ok':p.status==='rejected'?'bad':'warn')+'">'+esc(p.status)+'</span></td><td>'+
- (p.status==='pending'?'<button class="act ok" onclick="decide('+p.id+',\'approve\')">تأكيد</button> <button class="act bad" onclick="decide('+p.id+',\'reject\')">إلغاء</button>':'—')+
+ (p.status==='pending'?'<button class="act ok" onclick="decide('+p.id+',\\'approve\\')">تأكيد</button> <button class="act bad" onclick="decide('+p.id+',\\'reject\\')">إلغاء</button>':'—')+
  '</td></tr>').join('');
  document.querySelector('#payList').innerHTML='<table><tr><th>#</th><th>الحساب</th><th>الطريقة</th><th>المُحوِّل</th><th>المبلغ</th><th>الصورة</th><th>الحالة</th><th></th></tr>'+rows+'</table>'}catch(e){document.querySelector('#payList').textContent=e.message}}
 async function decide(id,action){if(!confirm((action==='approve'?'تأكيد':'إلغاء')+' الدفع #'+id+'؟'))return;
@@ -432,7 +432,7 @@ async function decide(id,action){if(!confirm((action==='approve'?'تأكيد':'�
 
 async function loadUsers(){try{const d=await api('/admin/api/users');
  const rows=(d.users||[]).map(u=>'<tr><td>'+esc(u.email)+'</td><td><span class="pill '+(u.plan==='extra'?'ok':'')+'">'+esc(u.plan)+'</span></td><td>'+u.channels+'</td><td>'+u.referrals+'</td><td>'+u.videos+'</td><td>'+u.per_day+'</td><td>'+esc(u.created||'')+
- '</td><td>'+(u.plan==='extra'?'<button class="act" onclick="userAct(\''+u.email+'\',\'reset\')">إرجاع مجاني</button>':'<button class="act ok" onclick="userAct(\''+u.email+'\',\'unlock\')">فتح قناة تانية</button>')+
+ '</td><td>'+(u.plan==='extra'?'<button class="act" onclick="userAct(\\''+u.email+'\\',\\'reset\\')">إرجاع مجاني</button>':'<button class="act ok" onclick="userAct(\\''+u.email+'\\',\\'unlock\\')">فتح قناة تانية</button>')+
  '</td></tr>').join('');
  document.querySelector('#userList').innerHTML='<table><tr><th>الحساب</th><th>الخطة</th><th>قنوات</th><th>إحالات</th><th>فيديوهات</th><th>فيديو/يوم</th><th>بدأ</th><th></th></tr>'+rows+'</table>'}catch(e){document.querySelector('#userList').textContent=e.message}}
 async function userAct(email,action){if(!confirm(action+' — '+email+'؟'))return;
@@ -442,7 +442,7 @@ async function loadMethods(){try{const d=await api('/admin/api/methods');
  document.querySelector('#methodList').innerHTML=(d.methods||[]).map(m=>
  '<div class="card"><div class="row"><label class="mut" style="flex:0 0 auto"><input type="checkbox" id="en_'+m.name+'" style="width:auto" '+(m.enabled?'checked':'')+'> مفعّل</label>'+
  '<input id="val_'+m.name+'" value="'+esc(m.value||'')+'" placeholder="رقم المحفظة أو الحساب" style="flex:2">'+
- '<button class="act pri" onclick="saveMethod(\''+m.name+'\')">حفظ</button></div>'+
+ '<button class="act pri" onclick="saveMethod(\\''+m.name+'\\')">حفظ</button></div>'+
  '<div class="mut" style="margin-top:8px">'+esc(m.label)+' — '+esc(m.name)+'</div></div>').join('')}catch(e){document.querySelector('#methodList').textContent=e.message}}
 async function saveMethod(name){try{const d=await api('/admin/api/methods',{method:'POST',
  body:JSON.stringify({name,enabled:document.getElementById('en_'+name).checked,value:document.getElementById('val_'+name).value})});
@@ -455,7 +455,7 @@ async function loadProviders(){try{const d=await api('/admin/api/providers');
  '<td><input id="pm_'+p.name+'" value="'+esc(p.model||'')+'" placeholder="'+esc(p.default_model||'')+'"></td>'+
  '<td><input id="pp_'+p.name+'" value="'+(p.priority||100)+'" type="number" style="width:80px"></td>'+
  '<td><span class="pill '+(p.ready?'ok':'bad')+'">'+(p.ready?'جاهز':'مش جاهز')+'</span></td>'+
- '<td><button class="act pri" onclick="saveProvider(\''+p.name+'\')">حفظ</button></td></tr>').join('')+'</table>'}catch(e){document.querySelector('#provList').textContent=e.message}}
+ '<td><button class="act pri" onclick="saveProvider(\\''+p.name+'\\')">حفظ</button></td></tr>').join('')+'</table>'}catch(e){document.querySelector('#provList').textContent=e.message}}
 async function saveProvider(name){try{const d=await api('/admin/api/providers',{method:'POST',
  body:JSON.stringify({name,enabled:document.getElementById('pen_'+name).checked,
  model:document.getElementById('pm_'+name).value,priority:Number(document.getElementById('pp_'+name).value)})});
@@ -476,7 +476,7 @@ async function saveButtons(){try{const d=await api('/admin/api/buttons',{method:
 
 async function loadTexts(){try{const d=await api('/admin/api/texts');
  const rows=(d.texts||[]).map(t=>'<tr><td dir="ltr">'+esc(t.key)+'</td><td>'+esc(t.language)+'</td><td>'+esc(t.value)+
- '</td><td><button class="act bad" onclick="delText(\''+t.key+'\')">حذف</button></td></tr>').join('');
+ '</td><td><button class="act bad" onclick="delText(\\''+t.key+'\\')">حذف</button></td></tr>').join('');
  document.querySelector('#textList').innerHTML='<table><tr><th>المفتاح</th><th>اللغة</th><th>النص</th><th></th></tr>'+rows+'</table>'}catch(e){document.querySelector('#textList').textContent=e.message}}
 async function saveText(){try{const d=await api('/admin/api/texts',{method:'POST',body:JSON.stringify({
  key:document.getElementById('tKey').value.trim(),language:document.getElementById('tLang').value,
