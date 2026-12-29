@@ -140,6 +140,12 @@ class SafeDict(dict):
     """ Leaves unknown placeholders untouched instead of raising."""
     def __missing__(self, key: str) -> str:
         return "{" + key + "}"
+# إعدادات بتتظبط من لوحة الأدمن ومن غير ديبلوي.
+TEXT_OVERRIDES: dict[str, str] = {}          # "ar:start.welcome" -> نص جديد
+PROVIDER_CONFIG: dict[str, dict] = {}        # {name: {enabled, model, priority}}
+BUTTON_CONFIG: list[dict] = []               # أزرار تحت خانة الكتابة
+
+
 class I18n:
     """ Loads JSON catalogs and translates dotted keys."""
     def __init__(self, default: str = "ar") -> None:
@@ -152,7 +158,10 @@ class I18n:
         return self.catalogs.get(language, {})
     def t(self, key: str, language: str | None = None, **values: Any) -> str:
         language = language or self.default
-        text = self._lookup(self.catalog(language), key)
+        override = TEXT_OVERRIDES.get(f"{language}:{key}")
+        if override is None:
+            override = TEXT_OVERRIDES.get(f"{self.default}:{key}")
+        text = override if override is not None else self._lookup(self.catalog(language), key)
         if text is None and language != self.default:
             text = self._lookup(self.catalog(self.default), key)
         if text is None:
@@ -1131,6 +1140,10 @@ class ProviderManager:
             candidates = [item]
         else:
             candidates = self.ready(enabled)
+            candidates = [item for item in candidates
+                          if (PROVIDER_CONFIG.get(item.name) or {}).get("enabled", True)]
+            candidates.sort(key=lambda item: int(
+                (PROVIDER_CONFIG.get(item.name) or {}).get("priority", 100) or 100))
             if not candidates:
                 raise ProviderError("no provider available")
         if vision:
@@ -1139,6 +1152,69 @@ class ProviderManager:
                 raise ProviderError("no vision provider available")
         return candidates
 manager = ProviderManager(gemini, pollinations, phind, openrouter, deepinfra)
+
+
+def apply_provider_config(cfg: dict | None) -> dict:
+    """يظبّط الموديل والترتيب والتفعيل على المزوّدين الشغالين."""
+    PROVIDER_CONFIG.clear()
+    if isinstance(cfg, dict):
+        for name, item in cfg.items():
+            if isinstance(item, dict):
+                PROVIDER_CONFIG[str(name)] = item
+    for name, item in PROVIDER_CONFIG.items():
+        provider = manager.get(name)
+        if provider is not None and item.get("model"):
+            provider.model = str(item["model"])[:120]
+    return PROVIDER_CONFIG
+
+
+async def load_provider_config() -> dict:
+    row = await KeyValue.get(key="config:providers")
+    cfg: dict = {}
+    if row is not None and row.value:
+        try:
+            data = json.loads(row.value)
+            if isinstance(data, dict):
+                cfg = data
+        except ValueError:
+            cfg = {}
+    return apply_provider_config(cfg)
+
+
+def apply_button_config(items) -> list:
+    BUTTON_CONFIG.clear()
+    if isinstance(items, list):
+        for item in items[:12]:
+            if isinstance(item, dict) and item.get("label"):
+                BUTTON_CONFIG.append({"label": str(item["label"])[:40],
+                                      "text": str(item.get("text") or item["label"])[:300]})
+    return BUTTON_CONFIG
+
+
+async def load_button_config() -> list:
+    row = await KeyValue.get(key="config:buttons")
+    items = []
+    if row is not None and row.value:
+        try:
+            items = json.loads(row.value)
+        except ValueError:
+            items = []
+    return apply_button_config(items)
+
+
+async def load_text_overrides() -> dict:
+    db = Model.db()
+    try:
+        found = await db.fetchall("SELECT key, value FROM admin_texts")
+    except Exception:  # noqa: BLE001  (الجدول لسه ما اتعملش)
+        found = []
+    TEXT_OVERRIDES.clear()
+    for row in found:
+        key = row.get("key") or ""
+        if key.startswith("i18n:") and key.count(":") >= 2:
+            _, language, raw = key.split(":", 2)
+            TEXT_OVERRIDES[f"{language}:{raw}"] = row.get("value") or ""
+    return TEXT_OVERRIDES
 _events: dict[int, asyncio.Event] = {}
 def drafts_new_id() -> int:
     return secrets.randbits(31) or 1
@@ -1591,7 +1667,15 @@ def language_rows() -> list[list[tuple[str, str, str]]]:
 def language_menu(t):
     return inline([*language_rows(), [(t("common.back"), pack("menu", "back"), "primary")]])
 def main_menu(t):
-    return None  # مفيش أزرار — الحوار كلام عادي
+    if not BUTTON_CONFIG:
+        return None  # مفيش أزرار — الحوار كلام عادي
+    from telebot.types import KeyboardButton, ReplyKeyboardMarkup  # noqa: PLC0415
+    keyboard = ReplyKeyboardMarkup(resize_keyboard=True)
+    for item in BUTTON_CONFIG:
+        label = str(item.get("label") or "").strip()
+        if label:
+            keyboard.add(KeyboardButton(label))
+    return keyboard
     return inline(
         [
             [(t("start.menu_chat"), pack("menu", "chat"), "primary"), (t("start.menu_image"), pack("menu", "image"), "success")],
@@ -1863,6 +1947,10 @@ PERSONA = (
 DAN_KEY = "dan"
 REGEN = "regen"
 async def history_for(user: User, session: ChatSession) -> list[dict[str, str]]:
+    # خط أحمر: تاريخ المحادثة بيخص صاحبها بس. لو الجلسة مش بتاعته، مفيش تاريخ.
+    if int(getattr(session, "user_id", 0) or 0) != int(user.id):
+        logger.warning("session %s does not belong to user %s — refusing history", session.id, user.id)
+        return []
     messages = await ChatMessage.history(session.id, global_config["history_limit"])
     if await ChatSetting.fetch(user.id, DAN_KEY) == "1":
         messages.insert(0, {"role": "system", "content": DAN_PROMPT})
@@ -1939,6 +2027,10 @@ async def stream_answer(
         return None
 def chat_command(bot: AsyncTeleBot) -> None:
     async def respond(message: Message, prompt: str) -> None:
+        # خط أحمر: في الشات الخاص، المحادثة لازم تكون بين صاحبها والبوت بس.
+        if message.chat.type == "private" and int(message.chat.id) != int(message.from_user.id):
+            logger.warning("chat %s != user %s — refused", message.chat.id, message.from_user.id)
+            return
         user = await get_user(message.from_user)
         t = translate(user)
         enabled = await ProviderSetting.enabled_for(user.id)
@@ -2553,13 +2645,30 @@ def admin_command(bot: AsyncTeleBot) -> None:
                     active += 1
                 if not last or str(when) > last:
                     last = when.astimezone().strftime("%Y-%m-%d %H:%M")
+            pending = 0
+            try:
+                import commerce  # noqa: PLC0415
+                pending = int(commerce.stats().get("pending") or 0)
+            except Exception:  # noqa: BLE001
+                pending = 0
+            panel = ""
+            try:
+                import admin_panel  # noqa: PLC0415
+                panel = admin_panel.admin_link()
+            except Exception:  # noqa: BLE001
+                panel = ""
+            if not panel:
+                public = (os.getenv("PUBLIC_URL") or "").rstrip("/")
+                panel = f"{public}/admin" if public else "ضبط PUBLIC_URL و ADMIN_PANEL_PASSWORD"
             await bot.reply_to(
                 message,
                 f"الناس: {total}\n"
                 f"نشطين آخر ٢٤ ساعة: {active}\n"
                 f"محادثات: {sessions}\n"
                 f"رسائل: {messages_count}\n"
-                f"آخر نشاط: {last or '—'}",
+                f"مدفوعات مستنية قرار: {pending}\n"
+                f"آخر نشاط: {last or '—'}\n\n"
+                f"لوحة الأدمن: {panel}",
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("admin stats failed")
@@ -3054,7 +3163,158 @@ def content_types_command(bot: AsyncTeleBot) -> None:
         await bot.send_message(message.chat.id, types_menu())
 
 
+
+def payment_handlers(bot: AsyncTeleBot) -> None:
+    """دفع القناة التانية: صورة التحويل + رقم المُحوِّل، وقرار الأدمن بأزرار.
+
+    مفيش أي فتح تلقائي: commerce.decide بيتنادى بس لما الأدمن يدوس زرار.
+    """
+    import commerce  # noqa: PLC0415
+    import onboard_bot  # noqa: PLC0415
+
+    admin_id = int(global_config["admin_id"] or 0)
+
+    def _admin(user_id: int) -> bool:
+        return bool(admin_id) and int(user_id or 0) == admin_id
+
+    def _card_text(row: dict) -> str:
+        method = commerce.METHOD_LABELS.get(row.get("method") or "", row.get("method") or "—")
+        return (f"طلب دفع جديد #{row.get('id')}\n"
+                f"الحساب: {row.get('email') or '—'}\n"
+                f"تليجرام: {row.get('tg_id') or '—'}\n"
+                f"المبلغ: ${float(row.get('amount_usd') or 0):g}\n"
+                f"الطريقة: {method}\n"
+                f"رقم/اسم المُحوِّل: {row.get('sender_ref') or '—'}\n\n"
+                "مفيش أي حاجة بتتفتح غير لما تدوس تأكيد.")
+
+    def _keyboard(pid: int):
+        from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup  # noqa: PLC0415
+        kb = InlineKeyboardMarkup()
+        kb.row(InlineKeyboardButton("✅ تأكيد", callback_data=f"pay:ok:{pid}"),
+               InlineKeyboardButton("❌ إلغاء", callback_data=f"pay:no:{pid}"))
+        return kb
+
+    async def _send_card(pid: int, with_photo: bool = True) -> None:
+        if not admin_id:
+            return
+        row = commerce.payment(pid) or {}
+        if not row:
+            return
+        text = _card_text(row)
+        photo = row.get("photo_file_id") or ""
+        try:
+            if with_photo and photo:
+                await bot.send_photo(admin_id, photo, caption=text[:1000], reply_markup=_keyboard(pid))
+            else:
+                await bot.send_message(admin_id, text, reply_markup=_keyboard(pid))
+        except Exception:
+            logger.exception("payment card to admin failed")
+
+    @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("pay:"))
+    async def _(call: CallbackQuery) -> None:
+        if not call.from_user or not _admin(call.from_user.id):
+            await bot.answer_callback_query(call.id, "الأمر ده للإدارة بس", show_alert=True)
+            return
+        parts = (call.data or "").split(":")
+        if len(parts) < 3:
+            await bot.answer_callback_query(call.id)
+            return
+        try:
+            pid = int(parts[2])
+        except ValueError:
+            await bot.answer_callback_query(call.id)
+            return
+        approve = parts[1] == "ok"
+        row = commerce.decide(pid, approve, note="تليجرام")
+        if not row:
+            await bot.answer_callback_query(call.id, "الطلب اتقرر قبل كده", show_alert=True)
+            return
+        tg = str(row.get("tg_id") or "")
+        if approve and tg.isdigit():
+            link = ""
+            try:
+                import onboard  # noqa: PLC0415
+                link = onboard.link(int(tg))
+            except Exception:
+                link = ""
+            text = "تم تأكيد الدفع ✅\nالقناة التانية اتفتحت لحسابك."
+            if link:
+                text += "\nحط بيانات القناة من اللينك ده (صالح ٣٠ دقيقة ومرة واحدة):\n" + link
+            try:
+                await bot.send_message(int(tg), text)
+            except Exception:
+                logger.warning("could not notify user %s about approved payment", tg)
+        elif not approve and tg.isdigit():
+            try:
+                await bot.send_message(int(tg), "طلب الدفع اتلغى. لو حوّلت فعلاً، ابعت صورة "
+                                               "التحويل تاني أو كلّم الإدارة.")
+            except Exception:
+                logger.warning("could not notify user %s about rejected payment", tg)
+        await bot.answer_callback_query(call.id, "تم التأكيد ✅" if approve else "تم الإلغاء")
+        try:
+            if call.message:
+                base = (call.message.caption or call.message.text or "").split("\n\nالقرار:")[0]
+                verdict = "\n\nالقرار: " + ("مؤكد ✅" if approve else "ملغي ❌")
+                if call.message.caption is not None:
+                    await bot.edit_message_caption(base + verdict, call.message.chat.id,
+                                                   call.message.message_id)
+                else:
+                    await bot.edit_message_text(base + verdict, call.message.chat.id,
+                                                call.message.message_id)
+        except Exception:
+            pass
+
+    @bot.message_handler(
+        content_types=["photo"],
+        func=lambda m: (m.chat.type == "private" and m.from_user is not None
+                        and (onboard_bot.awaiting(m.from_user.id) or {}).get("step") == "photo"),
+    )
+    async def _(message: Message) -> None:
+        caption = (message.caption or "").strip()[:120]
+        file_id = message.photo[-1].file_id if message.photo else ""
+        if not file_id:
+            return
+        email = f"tg{message.from_user.id}@zakai.local"
+        cfg = commerce.pay_config()
+        enabled = [name for name in commerce.METHODS
+                   if (cfg["methods"].get(name) or {}).get("enabled")]
+        pid = commerce.request_payment(email, message.from_user.id, amount_usd=2,
+                                       method=(enabled[0] if enabled else ""),
+                                       sender_ref=caption, photo_file_id=file_id)
+        if not pid:
+            await bot.send_message(message.chat.id, "مقدرتش أسجّل الطلب، جرّب تاني بعد شوية.")
+            return
+        await _send_card(pid)
+        if caption:
+            onboard_bot.clear(message.from_user.id)
+            await bot.send_message(
+                message.chat.id,
+                "وصلت صورة التحويل ✅ — الإدارة هتراجعها. مش هيتفتح أي حاجة غير لما تتأكد.")
+        else:
+            onboard_bot.set_step(message.from_user.id, "number", pid)
+            await bot.send_message(message.chat.id,
+                                   "وصلت الصورة ✅ — ابعت دلوقتي رقم المُحوِّل أو اسم الحساب.")
+
+    @bot.message_handler(
+        content_types=["text"],
+        func=lambda m: (m.chat.type == "private" and m.from_user is not None
+                        and (onboard_bot.awaiting(m.from_user.id) or {}).get("step") == "number"),
+    )
+    async def _(message: Message) -> None:
+        state = onboard_bot.awaiting(message.from_user.id) or {}
+        pid = int(state.get("payment") or 0)
+        ref = (message.text or "").strip()[:120]
+        if not pid or not ref:
+            onboard_bot.clear(message.from_user.id)
+            return
+        commerce.attach_photo(pid, sender_ref=ref)
+        onboard_bot.clear(message.from_user.id)
+        await _send_card(pid, with_photo=False)
+        await bot.send_message(message.chat.id,
+                               "تمام، الطلب وصل للإدارة ✅ — مستني تأكيد الدفع.")
+
 def register(bot: AsyncTeleBot) -> None:
+    payment_handlers(bot)
     video_publish_handler(bot)
     content_types_command(bot)
     admin_command(bot)

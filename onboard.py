@@ -13,12 +13,16 @@ import secrets
 import json
 import os
 import time
+from pathlib import Path
 
 from flask import abort, redirect, render_template_string, request
 
 import accounts
+import commerce
+import notify
 
 TOKEN_TTL = 1800
+PAY_TTL = 7 * 86400
 BOT_USERNAME = (os.environ.get("BOT_USERNAME") or "numbersProOn_bot").strip().lstrip("@")
 
 
@@ -46,6 +50,27 @@ def _check(token: str, user_id: str, ts: str) -> bool:
     if abs(time.time() - int(ts)) > TOKEN_TTL:
         return False
     return hmac.compare_digest(token, token_for(int(user_id), int(ts)))
+
+
+def pay_token_for(user_id: int, ts: int) -> str:
+    return hmac.new(_setup_key().encode(), f"pay:{user_id}:{ts}".encode(), "sha256").hexdigest()[:32]
+
+
+def pay_link(user_id: int) -> str:
+    """لينك دفع القناة التانية — صالح ٧ أيام."""
+    pub = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
+    if not _setup_key() or not pub:
+        return ""
+    ts = int(time.time())
+    return f"{pub}/pay/{pay_token_for(user_id, ts)}?u={user_id}&t={ts}"
+
+
+def _check_pay(token: str, user_id: str, ts: str) -> bool:
+    if not _setup_key() or not user_id.isdigit() or not ts.isdigit():
+        return False
+    if abs(time.time() - int(ts)) > PAY_TTL:
+        return False
+    return hmac.compare_digest(token, pay_token_for(int(user_id), int(ts)))
 
 
 def _conn():
@@ -162,6 +187,17 @@ border:1px solid rgba(49,208,170,.35);color:var(--ok);font-size:14px}
 BAD = """<html dir="rtl"><meta charset=utf-8><body style="font-family:system-ui;padding:28px;background:#060a16;color:#eef2fb">
 <h3>%s</h3><p style="color:#8b96b2">اطلب لينك جديد من البوت.</p></body></html>"""
 
+
+def _paywall(url: str) -> str:
+    """صفحة بسيطة بتقول إن القناة التانية مدفوعة وبتودّي على صفحة الدفع."""
+    href = url or "/"
+    return ("<html dir=rtl><meta charset=utf-8><body style='font-family:system-ui;padding:28px;"
+            "background:#060a16;color:#eef2fb'><h3>القناة التانية بـ٢ دولار مرة واحدة.</h3>"
+            "<p style='color:#8b96b2;line-height:1.9'>القناة الأولى مجانية. التانية دفعة واحدة "
+            "٢ دولار، وأول ما الدفع يتأكد هتوصلك صفحة بيانات القناة الجديدة.</p>"
+            f"<p><a style='color:#57a0ff;font-weight:700' href='{href}'>صفحة الدفع</a></p>"
+            "</body></html>")
+
 BUY = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>قناة تانية — زكاي</title>
 <style>body{background:#060a16;color:#eef2fb;font-family:"Segoe UI",Tahoma,system-ui;margin:0}
@@ -185,6 +221,45 @@ background:linear-gradient(135deg,#2f6bff,#57a0ff);color:#fff;font-size:16px;fon
 </form>
 </div>
 <p style="margin-top:18px;font-size:13px">طرق الدفع بتتظبط يدويًا دلوقتي. أول ما الدفع يتأكد، البوت بيبعتلك لينك بيانات القناة الجديدة صالح ٣٠ دقيقة.</p>
+</div></body></html>"""
+
+PAY = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>دفع القناة التانية — زكاي</title>
+<style>body{background:#060a16;color:#eef2fb;font-family:"Segoe UI",Tahoma,system-ui;margin:0}
+.wrap{max-width:560px;margin:0 auto;padding:30px 20px 60px}h1{font-size:23px;margin:12px 0 6px}
+p{color:#8b96b2;line-height:1.9;font-size:14.5px}.price{font-size:30px;font-weight:800;color:#57a0ff;margin:14px 0}
+.box{background:#0e1526;border:1px solid #1d2740;border-radius:14px;padding:16px;margin-top:16px}
+label.m{display:flex;gap:10px;align-items:center;padding:11px 12px;border:1px solid #1d2740;
+border-radius:11px;margin-bottom:8px;background:#0a1120;cursor:pointer;font-size:14.5px}
+label.m input{width:auto;accent-color:#2f6bff}label.m b{color:#eef2fb}label.m span{color:#8b96b2;font-size:13px}
+input[type=text],input[type=tel]{width:100%;background:#0a1120;border:1px solid #1d2740;border-radius:11px;
+padding:12px;color:#eef2fb;font-family:inherit;font-size:15px;margin-top:6px}
+input[type=file]{width:100%;color:#8b96b2;font-size:13px;margin-top:8px}
+button{margin-top:18px;width:100%;border:0;border-radius:12px;padding:14px;font-weight:700;
+background:linear-gradient(135deg,#2f6bff,#57a0ff);color:#fff;font-size:16px;font-family:inherit;cursor:pointer}
+.ok{margin-top:16px;padding:14px;border-radius:12px;background:rgba(49,208,170,.1);
+border:1px solid rgba(49,208,170,.35);color:#31d0aa;font-size:14px;line-height:1.8}
+.note{margin-top:14px;font-size:12.5px;color:#8b96b2;border-inline-start:2px solid #2f6bff;
+padding-inline-start:10px;line-height:1.9}</style></head><body><div class="wrap">
+<h1>القناة التانية</h1>
+<p>قناتك الأولى شغالة. القناة التانية دفعة واحدة.</p>
+<div class="price">{{ price }}</div>
+{% if done %}<div class="ok">وصل طلبك ✅ — الإدارة هتراجع التحويل وتأكد الدفع، وأول ما يتأكد هيوصلك لينك بيانات القناة على تليجرام.</div>{% endif %}
+<form class="box" method="post" enctype="multipart/form-data">
+<p style="margin:0 0 10px;color:#eef2fb;font-size:14px">اختار طريقة الدفع:</p>
+{% for m in methods %}
+<label class="m"><input type="radio" name="method" value="{{ m.name }}" {% if loop.first %}checked{% endif %}>
+<span><b>{{ m.label }}</b>{% if m.value %}<br><span dir="ltr">{{ m.value }}</span>{% endif %}</span></label>
+{% endfor %}
+{% if not methods %}<p style="color:#ff9b9b">مفيش طريقة دفع مفعّلة دلوقتي — كلّم الإدارة.</p>{% endif %}
+<p style="margin:16px 0 0;color:#eef2fb;font-size:14px">رقم المُحوِّل أو اسم الحساب</p>
+<input type="text" name="sender" required placeholder="مثال: 0100xxxxxxx / @account">
+<p style="margin:16px 0 0;color:#eef2fb;font-size:14px">صورة التحويل</p>
+<input type="file" name="photo" accept="image/*" required>
+<button type="submit">أنا حوّلت — ابعت الطلب</button>
+</form>
+<div class="note">مفيش أي حاجة بتتفتح أوتوماتيك. الإدارة بتراجع الصورة والرقم وبعدين تدوس تأكيد.
+الصورة بتتبعت للإدارة بس ومش بتظهر في أي مكان تاني.</div>
 </div></body></html>"""
 
 
@@ -215,6 +290,12 @@ def register(app) -> None:
         if not f["channel_name"]:
             return redirect(request.path + f"?u={user_id}&t={ts}&saved=0")
         email = _email_for(user_id, f.get("email", ""))
+        # القناة الأولى مجانية. التانية بـ٢ دولار مرة واحدة، وبعد كده مفيش تالتة.
+        existing = accounts.channels(email)
+        if len(existing) >= 2:
+            return BAD % "عندك قناتين خلاص — الحد الأقصى قناتين.", 409
+        if existing and not accounts.second_channel_state(email).get("unlocked"):
+            return _paywall(pay_link(int(user_id))), 402
         cid = accounts.add_channel(email, f.get("platform") or "youtube", f["channel_name"],
                                    f.get("channel_url", ""), f.get("niche", ""),
                                    f.get("country", ""), f.get("notes", ""))
@@ -364,28 +445,79 @@ def register(app) -> None:
             REF_PAGE, code=code, counts=counts, step=step,
             bot=BOT_USERNAME, left=max(0, step - counts % step))
 
+    def _enabled_methods() -> list:
+        cfg = commerce.pay_config()
+        out = []
+        for name in commerce.METHODS:
+            item = cfg["methods"].get(name) or {}
+            if item.get("enabled"):
+                out.append({"name": name, "label": commerce.METHOD_LABELS.get(name, name),
+                            "value": item.get("value") or ""})
+        return out
+
+    @app.get("/pay/<token>")
+    def pay_page(token: str):
+        user_id = request.args.get("u", "").strip()
+        ts = request.args.get("t", "").strip()
+        if not _check_pay(token, user_id, ts):
+            return BAD % "اللينك ده انتهت صلاحيته — اطلب لينك جديد من البوت.", 404
+        country = _kv_get(f"country:{user_id}") or "EG"
+        price = accounts.price_for(country)["label"]
+        return render_template_string(PAY, price=price, methods=_enabled_methods(),
+                                      done=request.args.get("done") == "1")
+
+    @app.post("/pay/<token>")
+    def pay_save(token: str):
+        user_id = request.args.get("u", "").strip()
+        ts = request.args.get("t", "").strip()
+        if not _check_pay(token, user_id, ts):
+            return BAD % "اللينك ده انتهت صلاحيته — اطلب لينك جديد من البوت.", 404
+        methods = {item["name"] for item in _enabled_methods()}
+        method = (request.form.get("method") or "").strip()
+        if method not in methods:
+            return BAD % "طريقة الدفع دي مش مفعّلة.", 400
+        sender = (request.form.get("sender") or "").strip()[:120]
+        if not sender:
+            return BAD % "اكتب رقم المُحوِّل الأول.", 400
+        photo = request.files.get("photo")
+        path = ""
+        if photo and photo.filename:
+            mime = (photo.mimetype or "").lower()
+            if not mime.startswith("image/"):
+                return BAD % "الملف لازم يكون صورة التحويل.", 400
+            data = photo.read()
+            if len(data) > 8 * 1024 * 1024:
+                return BAD % "الصورة كبيرة أوي (أقصى ٨ ميجا).", 400
+            folder = Path(os.environ.get("WORKSPACE_PATH") or "workspace") / "payments"
+            folder.mkdir(parents=True, exist_ok=True)
+            ext = ".jpg" if "jpeg" in mime else "." + (mime.split("/")[-1] or "png")[:4]
+            name = f"pay-{int(time.time())}-{secrets.token_hex(4)}{ext}"
+            (folder / name).write_bytes(data)
+            path = str(folder / name)
+        if not path:
+            return BAD % "ارفع صورة التحويل.", 400
+        country = _kv_get(f"country:{user_id}") or "EG"
+        info = accounts.price_for(country)
+        email = _email_for(user_id, "")
+        pid = commerce.request_payment(email, user_id, amount_usd=float(info.get("usd") or 2),
+                                       currency=info.get("currency") or "USD",
+                                       method=method, sender_ref=sender, photo_path=path)
+        if pid:
+            _kv_put(f"buyreq:{email}", json.dumps({"ref": sender, "at": int(time.time()),
+                                                   "tg": user_id, "payment": pid},
+                                                  ensure_ascii=False))
+            notify.notify_admin_payment(pid)
+        return redirect(request.path + f"?u={user_id}&t={ts}&done=1")
+
     @app.get("/buy/<token>")
     def buy_page(token: str):
+        """اللينك القديم — بيوَدّي على صفحة الدفع الجديدة."""
         user_id = request.args.get("u", "").strip()
         ts = request.args.get("t", "").strip()
         if not _check(token, user_id, ts):
-            return BAD % "اللينك ده انتهت صلاحيته", 404
-        email = _email_for(user_id, "")
-        price = accounts.price_for(_kv_get(f"country:{user_id}") or "EG")["label"]
-        return render_template_string(BUY, price=price, done=request.args.get("done") == "1")
-
-    @app.post("/buy/<token>")
-    def buy_save(token: str):
-        user_id = request.args.get("u", "").strip()
-        ts = request.args.get("t", "").strip()
-        if not _check(token, user_id, ts):
-            return BAD % "اللينك ده انتهت صلاحيته", 404
-        ref = (request.form.get("ref") or "").strip()[:120]
-        email = _email_for(user_id, "")
-        _kv_put(f"buyreq:{email}", json.dumps({"ref": ref, "at": int(time.time()),
-                                               "tg": user_id}, ensure_ascii=False))
-        _notify_admin(f"طلب قناة تانية: {email}\nرقم التحويل: {ref or '-'}")
-        return redirect(request.path + f"?u={user_id}&t={ts}&done=1")
+            return BAD % "اللينك ده انتهت صلاحيته — اطلب لينك جديد من البوت.", 404
+        target = pay_link(int(user_id))
+        return redirect(target or (request.path + f"?u={user_id}&t={ts}"))
 
 
 REF_PAGE = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
@@ -398,7 +530,7 @@ background:linear-gradient(135deg,#2f6bff,#57a0ff);color:#fff;font-weight:700}
 .box{background:#0e1526;border:1px solid #1d2740;border-radius:14px;padding:18px;margin-top:18px}</style>
 </head><body><div class="wrap">
 <h1>كل ١٠ إحالات = فيديو زيادة في اليوم</h1>
-<p>عندك دلوقتي <b class="big">{{ counts }}</b> إحالة. فاضلك {{ left }} لحد الفيديو الزيادة. الحد الأقصى ٣ فيديوهات في اليوم.</p>
+<p>عندك دلوقتي <b class="big">{{ counts }}</b> إحالة. فاضلك {{ left }} لحد الفيديو الزيادة. الإحالات من غير سقف — كل ما تزيد، الفيديوهات اليومية تزيد.</p>
 <div class="box">
 <p>ابعت اللينك ده لحد يبدأ مع زكاي:</p>
 <p style="word-break:break-all;color:#eef2fb">https://t.me/{{ bot }}?start=ref_{{ code }}</p>

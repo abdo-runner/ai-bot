@@ -35,14 +35,19 @@ def _db():
         for sql in (
             "CREATE TABLE IF NOT EXISTS payments (id INTEGER PRIMARY KEY AUTOINCREMENT,"
             " email TEXT, tg_id TEXT, amount_usd REAL, currency TEXT, method TEXT,"
-            " sender_ref TEXT, photo_file_id TEXT, status TEXT DEFAULT 'pending',"
-            " created TEXT, decided_at TEXT, note TEXT)",
+            " sender_ref TEXT, photo_file_id TEXT, photo_path TEXT, method_label TEXT,"
+            " status TEXT DEFAULT 'pending', created TEXT, decided_at TEXT, note TEXT)",
             "CREATE TABLE IF NOT EXISTS channel_memory (channel_id INTEGER, key TEXT,"
             " value TEXT, updated_at TEXT, UNIQUE (channel_id, key))",
             "CREATE TABLE IF NOT EXISTS channel_events (id INTEGER PRIMARY KEY AUTOINCREMENT,"
             " channel_id INTEGER, kind TEXT, detail TEXT, created TEXT)",
         ):
             accounts._exec(conn, sql)
+        # ترقية آمنة تتكرر من غير ضرر: عمودين زادوا بعد أول نسخة من الجدول.
+        cols = {row.get("name") for row in accounts._rows(conn, "PRAGMA table_info(payments)")}
+        for name, decl in (("photo_path", "TEXT"), ("method_label", "TEXT")):
+            if name not in cols:
+                accounts._exec(conn, f"ALTER TABLE payments ADD COLUMN {name} {decl}")
         _TABLES["ok"] = True
     return conn
 
@@ -54,27 +59,42 @@ def _now() -> str:
 # ------------------------------------------------------------------ payments
 def request_payment(email: str, tg_id: int | str, amount_usd: float = 2,
                     currency: str = "USD", method: str = "", sender_ref: str = "",
-                    photo_file_id: str = "") -> int | None:
+                    photo_file_id: str = "", photo_path: str = "") -> int | None:
     conn = _db()
     if conn is None:
         return None
     accounts._exec(conn,
                    "INSERT INTO payments (email, tg_id, amount_usd, currency, method,"
-                   " sender_ref, photo_file_id, status, created) VALUES (?,?,?,?,?,?,?,?,?)",
+                   " sender_ref, photo_file_id, photo_path, status, created)"
+                   " VALUES (?,?,?,?,?,?,?,?,?,?)",
                    (email, str(tg_id), float(amount_usd), currency, method, sender_ref,
-                    photo_file_id, "pending", _now()))
+                    photo_file_id, photo_path, "pending", _now()))
     rows = accounts._rows(conn, "SELECT id FROM payments WHERE email = ? ORDER BY id DESC LIMIT 1",
                           (email,))
     return int(rows[0]["id"]) if rows else None
 
 
-def attach_photo(payment_id: int, photo_file_id: str, sender_ref: str = "") -> bool:
+def attach_photo(payment_id: int, photo_file_id: str | None = None,
+                 sender_ref: str | None = None, photo_path: str | None = None) -> bool:
+    """بيحدّث الحقول اللي اتبعتت بس — الباقي بيفضل زي ما هو."""
     conn = _db()
     if conn is None:
         return False
-    accounts._exec(conn, "UPDATE payments SET photo_file_id = ?, sender_ref = ? WHERE id = ?",
-                   (photo_file_id, sender_ref, int(payment_id)))
-    return True
+    sets, params = [], []
+    if photo_file_id is not None:
+        sets.append("photo_file_id = ?")
+        params.append(photo_file_id)
+    if sender_ref is not None:
+        sets.append("sender_ref = ?")
+        params.append(sender_ref)
+    if photo_path is not None:
+        sets.append("photo_path = ?")
+        params.append(photo_path)
+    if not sets:
+        return False
+    params.append(int(payment_id))
+    return accounts._exec(conn, f"UPDATE payments SET {', '.join(sets)} WHERE id = ?",
+                          tuple(params))
 
 
 def pending_payment(email: str) -> dict | None:

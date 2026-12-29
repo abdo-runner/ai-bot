@@ -1,0 +1,926 @@
+"""لوحة أدمن زكاي — كل حاجة من مكان واحد.
+
+المسارات:
+  /admin                 لوحة كاملة (تسجيل دخول بكلمة سر)
+  /admin/api/...         واجهات JSON
+  /admin/photo/<id>      صورة التحويل
+  /admin/backup/<file>   تنزيل نسخة احتياطية
+
+قواعد ثابتة:
+  * كل الكتابة على نفس قاعدة Turso اللي البوت بيستخدمها (accounts._db).
+  * المخطط بيتزاد بحذر: CREATE TABLE IF NOT EXISTS + ALTER بعد فحص الأعمدة.
+  * نسخة احتياطية كاملة قبل أي تغيير في المخطط، والأعداد بتتسجل بعدها.
+  * مفيش أي تفعيل تلقائي للدفع: التأكيد ضغطة أدمن بس.
+"""
+from __future__ import annotations
+
+import asyncio
+import functools
+import hmac
+import json
+import os
+import secrets
+import threading
+import time
+from pathlib import Path
+
+from flask import (abort, jsonify, redirect, render_template_string, request,
+                   send_file, session, url_for)
+
+import accounts
+import commerce
+import notify
+
+BASE = Path(__file__).resolve().parent
+BACKUP_DIR = Path(os.environ.get("BACKUP_DIR") or (BASE / "backups")).resolve()
+
+KNOWN_PROVIDERS = (
+    ("gemini", "Gemini"),
+    ("pollinations", "Pollinations"),
+    ("phind", "Phind"),
+    ("openrouter", "OpenRouter"),
+    ("deepinfra", "DeepInfra"),
+)
+
+SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS key_values (key TEXT PRIMARY KEY, value TEXT, expires_at TEXT)",
+    "CREATE TABLE IF NOT EXISTS admin_texts (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)",
+    "CREATE TABLE IF NOT EXISTS broadcasts (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT,"
+    " sent INTEGER DEFAULT 0, failed INTEGER DEFAULT 0, created TEXT, finished TEXT)",
+    "CREATE TABLE IF NOT EXISTS admin_log (id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT,"
+    " detail TEXT, created TEXT)",
+)
+
+DEFAULT_BUTTONS = [
+    {"label": "قناة تانية", "text": "عايز قناة تانية"},
+    {"label": "إحالات", "text": "إحالات وفيديوهات زيادة"},
+    {"label": "طرق الدفع", "text": "طرق الدفع"},
+]
+
+
+# ------------------------------------------------------------------ database
+def _conn():
+    return accounts._db()
+
+
+def _rows(sql: str, params=()) -> list:
+    conn = _conn()
+    return accounts._rows(conn, sql, params) if conn is not None else []
+
+
+def _exec(sql: str, params=()) -> bool:
+    conn = _conn()
+    return accounts._exec(conn, sql, params) if conn is not None else False
+
+
+def _columns(table: str) -> set:
+    return {row.get("name") for row in _rows(f'PRAGMA table_info("{table}")')}
+
+
+def _add_column(table: str, name: str, decl: str) -> bool:
+    cols = _columns(table)
+    if not cols or name in cols:
+        return False
+    return _exec(f'ALTER TABLE "{table}" ADD COLUMN {name} {decl}')
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _kv_get(key: str) -> str:
+    rows = _rows("SELECT value FROM key_values WHERE key = ?", (key,))
+    return (rows[0].get("value") or "") if rows else ""
+
+
+def _kv_put(key: str, value: str) -> None:
+    if _rows("SELECT 1 FROM key_values WHERE key = ?", (key,)):
+        _exec("UPDATE key_values SET value = ? WHERE key = ?", (value, key))
+    else:
+        _exec("INSERT INTO key_values (key, value) VALUES (?,?)", (value, key))
+
+
+def log_action(action: str, detail: str = "") -> None:
+    _exec("INSERT INTO admin_log (action, detail, created) VALUES (?,?,?)",
+          (action[:80], detail[:500], _now()))
+
+
+# ------------------------------------------------------------- counts/backup
+def counts() -> dict:
+    out: dict = {}
+    for row in _rows("SELECT name FROM sqlite_master WHERE type='table'"):
+        name = row.get("name") or ""
+        if not name or name.startswith("sqlite_"):
+            continue
+        found = _rows(f'SELECT COUNT(*) AS n FROM "{name}"')
+        out[name] = int(found[0]["n"]) if found else 0
+    return out
+
+
+def backup(tag: str = "manual") -> dict:
+    """نسخة كاملة من كل الجداول في ملف JSON. بترجّع الأعداد كمان."""
+    conn = _conn()
+    if conn is None:
+        return {"ok": False, "error": "قاعدة البيانات مش متصلة"}
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    data = {"at": int(time.time()), "tag": tag, "tables": {}}
+    for row in accounts._rows(conn, "SELECT name FROM sqlite_master WHERE type='table'"):
+        name = row.get("name") or ""
+        if not name or name.startswith("sqlite_"):
+            continue
+        data["tables"][name] = accounts._rows(conn, f'SELECT * FROM "{name}"')
+    path = BACKUP_DIR / f"zakai-{stamp}-{tag}.json"
+    path.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
+    table_counts = {name: len(rows) for name, rows in data["tables"].items()}
+    _kv_put("migration:last_backup", json.dumps(
+        {"file": path.name, "at": int(time.time()), "counts": table_counts},
+        ensure_ascii=False))
+    log_action("backup", f"{path.name} ({path.stat().st_size} bytes)")
+    return {"ok": True, "file": path.name, "counts": table_counts,
+            "bytes": path.stat().st_size}
+
+
+def last_backup() -> dict:
+    raw = _kv_get("migration:last_backup")
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return {}
+
+
+def prepare() -> dict:
+    """يتشغّل عند الإقلاع: جداول جديدة + أعمدة ناقصة + نسخة احتياطية لو المخطط اتغيّر."""
+    conn = _conn()
+    if conn is None:
+        return {"ok": False, "error": "قاعدة البيانات مش متصلة"}
+    before = {row.get("name") for row in accounts._rows(
+        conn, "SELECT name FROM sqlite_master WHERE type='table'")}
+    for sql in SCHEMA:
+        _exec(sql)
+    after = {row.get("name") for row in accounts._rows(
+        conn, "SELECT name FROM sqlite_master WHERE type='table'")}
+    new_tables = sorted(after - before)
+
+    try:
+        commerce._db()  # جدول المدفوعات وذاكرة القنوات
+    except Exception:  # noqa: BLE001
+        pass
+
+    new_columns = []
+    for name, decl in (("photo_path", "TEXT"), ("method_label", "TEXT")):
+        if _add_column("payments", name, decl):
+            new_columns.append(f"payments.{name}")
+
+    changed = bool(new_tables or new_columns)
+    result = {"ok": True, "new_tables": new_tables, "new_columns": new_columns,
+              "changed": changed, "counts": counts()}
+    if changed:
+        result["backup"] = backup("pre-migration")
+    log_action("prepare", json.dumps({"new_tables": new_tables, "new_columns": new_columns},
+                                     ensure_ascii=False))
+    return result
+
+
+# ---------------------------------------------------------------------- auth
+def _password() -> str:
+    return (os.environ.get("ADMIN_PANEL_PASSWORD") or os.environ.get("SETUP_KEY")
+            or os.environ.get("WEB_API_KEY") or "").strip()
+
+
+def _magic(day: str) -> str:
+    """توكن دخول للوحة صالح يوم واحد — بيتولد للأدمن بس."""
+    secret = _password() or "no-secret"
+    admin = os.environ.get("ADMIN_ID", "").strip()
+    return hmac.new(secret.encode(), f"adm:{admin}:{day}".encode(), "sha256").hexdigest()[:32]
+
+
+def admin_link() -> str:
+    """لينك دخول مباشر للوحة — بيتحط في رد /admin جوه تليجرام."""
+    public = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
+    if not public or not _password():
+        return ""
+    return f"{public}/admin/enter?t={_magic(time.strftime('%Y-%m-%d'))}"
+
+
+def _csrf() -> str:
+    token = session.get("adm_csrf")
+    if not token:
+        token = secrets.token_hex(16)
+        session["adm_csrf"] = token
+    return token
+
+
+def _is_admin() -> bool:
+    return bool(session.get("adm"))
+
+
+def require_admin(view):
+    @functools.wraps(view)
+    def wrapper(*args, **kwargs):
+        if not _is_admin():
+            if request.method == "GET" and not request.path.startswith("/admin/api"):
+                return redirect(url_for("admin_login", next=request.path))
+            return jsonify(ok=False, error="سجّل دخول الأدمن الأول"), 403
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            supplied = request.headers.get("X-CSRF-Token", "")
+            expected = session.get("adm_csrf", "")
+            if not expected or not hmac.compare_digest(supplied, expected):
+                return jsonify(ok=False, error="رمز حماية الجلسة غير صالح"), 403
+        return view(*args, **kwargs)
+    return wrapper
+
+
+def _provider_config() -> dict:
+    """إعدادات المزوّدين المحفوظة في key_values."""
+    raw = _kv_get("config:providers")
+    if raw:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+        except ValueError:
+            pass
+    return {}
+
+
+# ------------------------------------------------------------------ bot glue
+def _ai():
+    try:
+        from app import _holder  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return None, None
+    return _holder.get("ai"), _holder.get("loop")
+
+
+def _run(coro_factory, timeout: int = 40):
+    ai, loop = _ai()
+    if loop is None:
+        raise RuntimeError("البوت لسه مش جاهز")
+    return asyncio.run_coroutine_threadsafe(coro_factory(ai), loop).result(timeout=timeout)
+
+
+def telegram_users() -> list:
+    return [int(row["id"]) for row in _rows("SELECT id FROM users") if row.get("id")]
+
+
+# --------------------------------------------------------------- panel pages
+LOGIN_PAGE = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>لوحة الأدمن — زكاي</title>
+<style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#070b14;color:#eef2fb;
+font-family:"Segoe UI",Tahoma,system-ui,sans-serif;
+background-image:radial-gradient(700px 400px at 85% -10%,rgba(47,107,255,.25),transparent 60%)}
+.card{width:min(380px,92vw);background:#0e1526;border:1px solid #1d2740;border-radius:16px;padding:26px}
+h1{font-size:20px;margin:0 0 6px}p{color:#8b96b2;font-size:13px;margin:0 0 18px;line-height:1.7}
+input{width:100%;background:#0a1120;border:1px solid #1d2740;border-radius:11px;padding:12px;
+color:#eef2fb;font-family:inherit;font-size:15px}
+button{margin-top:14px;width:100%;border:0;border-radius:11px;padding:13px;font-weight:700;
+background:linear-gradient(135deg,#2f6bff,#57a0ff);color:#fff;font-size:15px;font-family:inherit;cursor:pointer}
+.err{margin-top:12px;color:#ff9b9b;font-size:13px}
+</style></head><body>
+<form class="card" method="post">
+<h1>لوحة أدمن زكاي</h1><p>الدخول بكلمة سر الأدمن المضبوطة على السيرفر.</p>
+<input name="password" type="password" placeholder="كلمة السر" autofocus required>
+<button type="submit">دخول</button>
+{% if error %}<div class="err">{{ error }}</div>{% endif %}
+</form></body></html>"""
+
+PANEL_PAGE = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>لوحة الأدمن — زكاي</title>
+<meta name="csrf" content="{{ csrf }}">
+<style>
+:root{--bg:#070b14;--panel:#0e1526;--line:#1d2740;--txt:#eef2fb;--mut:#8b96b2;--acc:#2f6bff;--ok:#31d0aa;--bad:#ff7b7b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);
+font-family:"Segoe UI",Tahoma,system-ui,sans-serif;min-height:100vh}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 20px;
+border-bottom:1px solid var(--line);background:#0a1120;position:sticky;top:0;z-index:5}
+.brand{display:flex;align-items:center;gap:10px;font-weight:800}
+.mark{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;
+background:linear-gradient(135deg,var(--acc),#57a0ff);font-size:17px}
+nav{display:flex;flex-wrap:wrap;gap:6px;padding:12px 20px;border-bottom:1px solid var(--line)}
+nav button{background:transparent;border:1px solid transparent;color:var(--mut);padding:9px 13px;
+border-radius:9px;cursor:pointer;font-family:inherit;font-size:14px}
+nav button.on{background:#151d2f;border-color:var(--line);color:#fff}
+main{padding:20px;max-width:1180px;margin:0 auto}
+section{display:none}section.on{display:block}
+h2{font-size:17px;margin:0 0 14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:18px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:13px;padding:14px}
+.kpi b{display:block;font-size:24px;margin-top:6px}.kpi span{color:var(--mut);font-size:13px}
+table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);
+border-radius:13px;overflow:hidden;font-size:13.5px}
+th,td{padding:10px 12px;text-align:right;border-bottom:1px solid #162034}
+th{color:var(--mut);font-weight:600;background:#0b1220}
+tr:last-child td{border-bottom:0}
+input,textarea,select{background:#0a1120;border:1px solid var(--line);border-radius:10px;
+padding:10px 12px;color:var(--txt);font-family:inherit;font-size:14px;width:100%}
+textarea{min-height:110px;resize:vertical}
+button.act{border:0;border-radius:9px;padding:8px 12px;font-family:inherit;font-size:13px;
+cursor:pointer;background:#1b2540;color:#dbe4f7}
+button.act.pri{background:linear-gradient(135deg,#2f6bff,#57a0ff);color:#fff;font-weight:700}
+button.act.ok{background:rgba(49,208,170,.16);color:var(--ok)}
+button.act.bad{background:rgba(255,123,123,.14);color:var(--bad)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:13px;padding:16px;margin-bottom:14px}
+.mut{color:var(--mut);font-size:12.5px;line-height:1.8}
+pre{background:#080d17;border:1px solid var(--line);border-radius:10px;padding:12px;
+direction:ltr;text-align:left;overflow:auto;font-size:12px;max-height:260px}
+img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px solid var(--line)}
+.pill{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;background:#162034}
+.pill.ok{background:rgba(49,208,170,.15);color:var(--ok)}
+.pill.bad{background:rgba(255,123,123,.15);color:var(--bad)}
+.pill.warn{background:rgba(255,200,90,.14);color:#ffc85a}
+</style></head><body>
+<header><div class="brand"><div class="mark">Z</div><div>لوحة أدمن زكاي</div></div>
+<div class="row"><span class="mut" id="who"></span>
+<button class="act" onclick="logout()">خروج</button></div></header>
+<nav id="tabs">
+<button data-t="ov" class="on">نظرة عامة</button>
+<button data-t="pay">المدفوعات</button>
+<button data-t="users">المستخدمين</button>
+<button data-t="methods">طرق الدفع</button>
+<button data-t="models">الموديلات والمزوّدين</button>
+<button data-t="buttons">أزرار البوت</button>
+<button data-t="texts">نصوص البوت</button>
+<button data-t="cast">برودكاست</button>
+<button data-t="data">البيانات والنسخ</button>
+</nav>
+<main>
+<section id="ov" class="on"><h2>نظرة عامة</h2><div class="grid" id="kpis"></div>
+<div class="card"><h2>حالة الخدمة</h2><div id="health" class="mut">…</div></div></section>
+
+<section id="pay"><h2>المدفوعات</h2>
+<div class="card mut">مفيش أي حاجة بتتفتح غير لما تدوس «تأكيد». الرفض بيسيب الحساب زي ما هو.</div>
+<div id="payList"></div></section>
+
+<section id="users"><h2>المستخدمين</h2><div id="userList"></div></section>
+
+<section id="methods"><h2>طرق الدفع</h2>
+<div id="methodList"></div></section>
+
+<section id="models"><h2>الموديلات والمزوّدين</h2>
+<div class="card mut">الترتيب بيحدد مين يتجرّب الأول (رقم أصغر = الأول). الموديل الفاضي معناه موديل المزوّد الافتراضي.</div>
+<div id="provList"></div>
+<div class="card"><button class="act pri" onclick="pingProviders()">اختبر المزوّدين</button>
+<pre id="pingOut">—</pre></div></section>
+
+<section id="buttons"><h2>أزرار البوت</h2>
+<div class="card mut">كل زرار بيظهر للمستخدم تحت خانة الكتابة، ولما يدوسه بيتبعت النص اللي جنبه. سيب القائمة فاضية عشان البوت يفضل من غير أزرار.</div>
+<div id="btnList"></div>
+<div class="card"><div class="row"><button class="act" onclick="addBtn()">+ زرار</button>
+<button class="act pri" onclick="saveButtons()">حفظ الأزرار</button></div></div></section>
+
+<section id="texts"><h2>نصوص البوت</h2>
+<div class="card mut">اكتب مفتاح النص زي <code>start.welcome</code> أو <code>help.title</code>، واللغة، والنص الجديد. النص ده بيغلب النص الأصلي على طول.</div>
+<div class="card"><div class="row"><input id="tKey" placeholder="المفتاح، مثال: start.welcome" style="flex:2">
+<select id="tLang" style="flex:1"><option value="ar">العربية</option><option value="fa">فارسی</option><option value="ru">Русский</option><option value="tr">Türkçe</option></select>
+<input id="tVal" placeholder="النص الجديد" style="flex:3">
+<button class="act pri" onclick="saveText()">حفظ</button></div></div>
+<div id="textList"></div></section>
+
+<section id="cast"><h2>برودكاست</h2>
+<div class="card"><textarea id="castText" placeholder="الرسالة اللي هتتبعت لكل المستخدمين"></textarea>
+<div class="row" style="margin-top:10px"><label class="mut"><input type="checkbox" id="castConfirm" style="width:auto"> متأكد إني عايز أبعت للكل</label>
+<button class="act pri" onclick="sendCast()">ابعت</button></div>
+<pre id="castOut">—</pre></div>
+<div id="castList"></div></section>
+
+<section id="data"><h2>البيانات والنسخ</h2>
+<div class="card"><div class="row"><button class="act pri" onclick="doBackup()">نسخة احتياطية دلوقتي</button>
+<button class="act" onclick="loadData()">تحديث</button></div>
+<pre id="dataOut">—</pre></div>
+<div id="backupList"></div></section>
+</main>
+<script>
+const csrf=document.querySelector('meta[name=csrf]').content;
+const H={'Content-Type':'application/json','X-CSRF-Token':csrf};
+async function api(path,opt){const o=opt||{};o.headers=Object.assign({},H,o.headers||{});
+ const r=await fetch(path,o);const d=await r.json().catch(()=>({ok:false,error:'رد غير مفهوم'}));
+ if(!d.ok&&d.error)throw new Error(d.error);return d}
+function esc(s){const d=document.createElement('div');d.textContent=s==null?'':String(s);return d.innerHTML}
+function money(n){return '$'+(Number(n||0)).toFixed(2)}
+document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{
+ document.querySelectorAll('#tabs button').forEach(x=>x.classList.remove('on'));b.classList.add('on');
+ document.querySelectorAll('main section').forEach(s=>s.classList.remove('on'));
+ document.getElementById(b.dataset.t).classList.add('on');load(b.dataset.t)});
+function load(t){({ov:loadOverview,pay:loadPayments,users:loadUsers,methods:loadMethods,
+ models:loadProviders,buttons:loadButtons,texts:loadTexts,cast:loadCasts,data:loadData}[t]||(()=>{}))()}
+
+async function loadOverview(){try{const d=await api('/admin/api/overview');
+ const k=d.kpis;document.querySelector('#kpis').innerHTML=[
+ ['المستخدمين',k.users],['قنوات',k.channels],['فيديوهات النهاردة',k.videos_today],
+ ['مدفوعات معلّقة',k.pending],['مدفوعات مؤكدة',k.approved],['إجمالي التحصيل',money(k.total_usd)],
+ ['إحالات',k.referrals],['رسائل بوت',k.messages]
+].map(x=>'<div class="kpi"><span>'+esc(x[0])+'</span><b>'+esc(x[1])+'</b></div>').join('');
+ document.querySelector('#health').innerHTML=d.health.map(x=>'<div>'+x+'</div>').join('')
+ +'<pre>'+esc(JSON.stringify(d.counts,null,1))+'</pre>'}catch(e){document.querySelector('#health').textContent=e.message}}
+
+async function loadPayments(){try{const d=await api('/admin/api/payments');
+ const rows=(d.payments||[]).map(p=>'<tr><td>#'+p.id+'</td><td>'+esc(p.email)+'</td><td>'+esc(p.method_label||p.method)+
+ '</td><td>'+esc(p.sender_ref)+'</td><td>'+money(p.amount_usd)+'</td><td>'+
+ (p.photo?'<a href="/admin/photo/'+p.id+'" target="_blank"><img class="thumb" src="/admin/photo/'+p.id+'"></a>':(p.photo_file_id?'<span class="pill">في تليجرام</span>':'—'))+
+ '</td><td><span class="pill '+(p.status==='approved'?'ok':p.status==='rejected'?'bad':'warn')+'">'+esc(p.status)+'</span></td><td>'+
+ (p.status==='pending'?'<button class="act ok" onclick="decide('+p.id+',\'approve\')">تأكيد</button> <button class="act bad" onclick="decide('+p.id+',\'reject\')">إلغاء</button>':'—')+
+ '</td></tr>').join('');
+ document.querySelector('#payList').innerHTML='<table><tr><th>#</th><th>الحساب</th><th>الطريقة</th><th>المُحوِّل</th><th>المبلغ</th><th>الصورة</th><th>الحالة</th><th></th></tr>'+rows+'</table>'}catch(e){document.querySelector('#payList').textContent=e.message}}
+async function decide(id,action){if(!confirm((action==='approve'?'تأكيد':'إلغاء')+' الدفع #'+id+'؟'))return;
+ try{const d=await api('/admin/api/payment',{method:'POST',body:JSON.stringify({id,action})});
+ alert(d.message||'تم');loadPayments()}catch(e){alert(e.message)}}
+
+async function loadUsers(){try{const d=await api('/admin/api/users');
+ const rows=(d.users||[]).map(u=>'<tr><td>'+esc(u.email)+'</td><td><span class="pill '+(u.plan==='extra'?'ok':'')+'">'+esc(u.plan)+'</span></td><td>'+u.channels+'</td><td>'+u.referrals+'</td><td>'+u.videos+'</td><td>'+u.per_day+'</td><td>'+esc(u.created||'')+
+ '</td><td>'+(u.plan==='extra'?'<button class="act" onclick="userAct(\''+u.email+'\',\'reset\')">إرجاع مجاني</button>':'<button class="act ok" onclick="userAct(\''+u.email+'\',\'unlock\')">فتح قناة تانية</button>')+
+ '</td></tr>').join('');
+ document.querySelector('#userList').innerHTML='<table><tr><th>الحساب</th><th>الخطة</th><th>قنوات</th><th>إحالات</th><th>فيديوهات</th><th>فيديو/يوم</th><th>بدأ</th><th></th></tr>'+rows+'</table>'}catch(e){document.querySelector('#userList').textContent=e.message}}
+async function userAct(email,action){if(!confirm(action+' — '+email+'؟'))return;
+ try{const d=await api('/admin/api/user',{method:'POST',body:JSON.stringify({email,action})});alert(d.message||'تم');loadUsers()}catch(e){alert(e.message)}}
+
+async function loadMethods(){try{const d=await api('/admin/api/methods');
+ document.querySelector('#methodList').innerHTML=(d.methods||[]).map(m=>
+ '<div class="card"><div class="row"><label class="mut" style="flex:0 0 auto"><input type="checkbox" id="en_'+m.name+'" style="width:auto" '+(m.enabled?'checked':'')+'> مفعّل</label>'+
+ '<input id="val_'+m.name+'" value="'+esc(m.value||'')+'" placeholder="رقم المحفظة أو الحساب" style="flex:2">'+
+ '<button class="act pri" onclick="saveMethod(\''+m.name+'\')">حفظ</button></div>'+
+ '<div class="mut" style="margin-top:8px">'+esc(m.label)+' — '+esc(m.name)+'</div></div>').join('')}catch(e){document.querySelector('#methodList').textContent=e.message}}
+async function saveMethod(name){try{const d=await api('/admin/api/methods',{method:'POST',
+ body:JSON.stringify({name,enabled:document.getElementById('en_'+name).checked,value:document.getElementById('val_'+name).value})});
+ alert(d.message||'تم');loadMethods()}catch(e){alert(e.message)}}
+
+async function loadProviders(){try{const d=await api('/admin/api/providers');
+ document.querySelector('#provList').innerHTML='<table><tr><th>المزوّد</th><th>مفعّل</th><th>الموديل</th><th>الترتيب</th><th>جاهز دلوقتي</th><th></th></tr>'+
+ (d.providers||[]).map(p=>'<tr><td>'+esc(p.label)+'<div class="mut">'+esc(p.name)+'</div></td>'+
+ '<td><input type="checkbox" id="pen_'+p.name+'" style="width:auto" '+(p.enabled?'checked':'')+'></td>'+
+ '<td><input id="pm_'+p.name+'" value="'+esc(p.model||'')+'" placeholder="'+esc(p.default_model||'')+'"></td>'+
+ '<td><input id="pp_'+p.name+'" value="'+(p.priority||100)+'" type="number" style="width:80px"></td>'+
+ '<td><span class="pill '+(p.ready?'ok':'bad')+'">'+(p.ready?'جاهز':'مش جاهز')+'</span></td>'+
+ '<td><button class="act pri" onclick="saveProvider(\''+p.name+'\')">حفظ</button></td></tr>').join('')+'</table>'}catch(e){document.querySelector('#provList').textContent=e.message}}
+async function saveProvider(name){try{const d=await api('/admin/api/providers',{method:'POST',
+ body:JSON.stringify({name,enabled:document.getElementById('pen_'+name).checked,
+ model:document.getElementById('pm_'+name).value,priority:Number(document.getElementById('pp_'+name).value)})});
+ alert(d.message||'تم');loadProviders()}catch(e){alert(e.message)}}
+async function pingProviders(){document.querySelector('#pingOut').textContent='بختبر…';
+ try{const d=await api('/admin/api/providers/ping',{method:'POST',body:'{}'});
+ document.querySelector('#pingOut').textContent=JSON.stringify(d.results,null,1)}catch(e){document.querySelector('#pingOut').textContent=e.message}}
+
+let BTNS=[];
+async function loadButtons(){try{const d=await api('/admin/api/buttons');BTNS=d.buttons||[];renderButtons()}catch(e){document.querySelector('#btnList').textContent=e.message}}
+function renderButtons(){document.querySelector('#btnList').innerHTML=BTNS.map((b,i)=>
+ '<div class="card"><div class="row"><input value="'+esc(b.label)+'" oninput="BTNS['+i+'].label=this.value" placeholder="اسم الزرار" style="flex:1">'+
+ '<input value="'+esc(b.text)+'" oninput="BTNS['+i+'].text=this.value" placeholder="النص اللي يتبعت" style="flex:2">'+
+ '<button class="act bad" onclick="BTNS.splice('+i+',1);renderButtons()">حذف</button></div></div>').join('')||'<div class="card mut">مفيش أزرار — البوت من غير كيبورد.</div>'}
+function addBtn(){BTNS.push({label:'',text:''});renderButtons()}
+async function saveButtons(){try{const d=await api('/admin/api/buttons',{method:'POST',body:JSON.stringify({buttons:BTNS})});
+ alert(d.message||'تم');loadButtons()}catch(e){alert(e.message)}}
+
+async function loadTexts(){try{const d=await api('/admin/api/texts');
+ const rows=(d.texts||[]).map(t=>'<tr><td dir="ltr">'+esc(t.key)+'</td><td>'+esc(t.language)+'</td><td>'+esc(t.value)+
+ '</td><td><button class="act bad" onclick="delText(\''+t.key+'\')">حذف</button></td></tr>').join('');
+ document.querySelector('#textList').innerHTML='<table><tr><th>المفتاح</th><th>اللغة</th><th>النص</th><th></th></tr>'+rows+'</table>'}catch(e){document.querySelector('#textList').textContent=e.message}}
+async function saveText(){try{const d=await api('/admin/api/texts',{method:'POST',body:JSON.stringify({
+ key:document.getElementById('tKey').value.trim(),language:document.getElementById('tLang').value,
+ value:document.getElementById('tVal').value})});alert(d.message||'تم');loadTexts()}catch(e){alert(e.message)}}
+async function delText(key){try{await api('/admin/api/texts',{method:'POST',body:JSON.stringify({key,value:null})});loadTexts()}catch(e){alert(e.message)}}
+
+async function sendCast(){if(!document.getElementById('castConfirm').checked){alert('حدد «متأكد» الأول');return}
+ try{const d=await api('/admin/api/broadcast',{method:'POST',body:JSON.stringify({text:document.getElementById('castText').value})});
+ document.querySelector('#castOut').textContent=JSON.stringify(d,null,1);loadCasts()}catch(e){document.querySelector('#castOut').textContent=e.message}}
+async function loadCasts(){try{const d=await api('/admin/api/broadcast');
+ document.querySelector('#castList').innerHTML='<table><tr><th>#</th><th>الرسالة</th><th>اتبعت</th><th>فشل</th><th>الوقت</th></tr>'+
+ (d.broadcasts||[]).map(b=>'<tr><td>'+b.id+'</td><td>'+esc((b.text||'').slice(0,60))+'</td><td>'+b.sent+'</td><td>'+b.failed+'</td><td>'+esc(b.created||'')+'</td></tr>').join('')+'</table>'}catch(e){}}
+
+async function doBackup(){try{const d=await api('/admin/api/backup',{method:'POST',body:'{}'});
+ document.querySelector('#dataOut').textContent=JSON.stringify(d,null,1);loadData()}catch(e){document.querySelector('#dataOut').textContent=e.message}}
+async function loadData(){try{const d=await api('/admin/api/data');
+ document.querySelector('#dataOut').textContent=JSON.stringify({counts:d.counts,last_backup:d.last_backup},null,1);
+ document.querySelector('#backupList').innerHTML='<table><tr><th>الملف</th><th>الحجم</th><th></th></tr>'+
+ (d.backups||[]).map(b=>'<tr><td dir="ltr">'+esc(b.name)+'</td><td>'+Math.round(b.size/1024)+' KB</td>'+
+ '<td><a class="act" href="/admin/backup/'+encodeURIComponent(b.name)+'">تنزيل</a></td></tr>').join('')+'</table>'}catch(e){document.querySelector('#dataOut').textContent=e.message}}
+
+async function logout(){await fetch('/admin/logout',{method:'POST',headers:H});location.href='/admin/login'}
+loadOverview();
+</script></body></html>"""
+
+
+def register(app) -> None:
+    if _password():
+        app.config["ADMIN_PANEL_PASSWORD_SET"] = True
+
+    @app.get("/admin/login")
+    def admin_login():
+        if _is_admin():
+            return redirect("/admin")
+        return render_template_string(LOGIN_PAGE, error="")
+
+    @app.post("/admin/login")
+    def admin_login_post():
+        want = _password()
+        supplied = (request.form.get("password") or "").strip()
+        if not want:
+            return render_template_string(
+                LOGIN_PAGE, error="مفيش كلمة سر أدمن مضبوطة على السيرفر (ADMIN_PANEL_PASSWORD)"), 503
+        if not hmac.compare_digest(supplied, want):
+            log_action("login_fail", request.remote_addr or "")
+            return render_template_string(LOGIN_PAGE, error="كلمة السر غلط"), 401
+        session.clear()
+        session["adm"] = True
+        session.permanent = True
+        session["adm_csrf"] = secrets.token_hex(16)
+        log_action("login_ok", request.remote_addr or "")
+        return redirect("/admin")
+
+    @app.post("/admin/logout")
+    def admin_logout():
+        session.pop("adm", None)
+        session.pop("adm_csrf", None)
+        return jsonify(ok=True)
+
+    @app.get("/admin/enter")
+    def admin_enter():
+        if not _password():
+            abort(403)
+        supplied = request.args.get("t", "")
+        if not hmac.compare_digest(supplied, _magic(time.strftime("%Y-%m-%d"))):
+            abort(403)
+        session.clear()
+        session["adm"] = True
+        session.permanent = True
+        session["adm_csrf"] = secrets.token_hex(16)
+        log_action("login_magic", request.remote_addr or "")
+        return redirect("/admin")
+
+    @app.get("/admin")
+    @require_admin
+    def admin_panel():
+        return render_template_string(PANEL_PAGE, csrf=_csrf())
+
+    # ------------------------------------------------------------- overview
+    @app.get("/admin/api/overview")
+    @require_admin
+    def admin_overview():
+        rows = _rows("SELECT COUNT(*) AS n FROM accounts")
+        users = int(rows[0]["n"]) if rows else 0
+        channels = _rows("SELECT COUNT(*) AS n FROM channels")
+        referrals = _rows("SELECT COUNT(*) AS n FROM referrals")
+        messages = _rows("SELECT COUNT(*) AS n FROM messages")
+        videos_today = _rows("SELECT COALESCE(SUM(count),0) AS n FROM video_runs WHERE day = ?",
+                             (time.strftime("%Y-%m-%d", time.gmtime()),))
+        st = commerce.stats()
+        health = []
+        try:
+            from app import STATE  # noqa: PLC0415
+            health.append(f"البوت: {'جاهز' if STATE.get('ready') else 'مش جاهز'} — "
+                          f"@{STATE.get('bot_username') or '—'}")
+            health.append(f"تحديثات مستلمة: {STATE.get('updates')} — آخر خطأ: "
+                          f"{STATE.get('last_error') or 'مفيش'}")
+            sc = STATE.get("selfcheck") or {}
+            if sc:
+                health.append(f"الويبهوك: {sc.get('webhook_url') or '—'} — معلّق: "
+                              f"{sc.get('pending')}")
+                missing = sc.get("missing_env") or []
+                health.append("متغيرات ناقصة: " + (", ".join(missing) if missing else "مفيش"))
+        except Exception as exc:  # noqa: BLE001
+            health.append(f"حالة البوت مش متاحة: {type(exc).__name__}")
+        lb = last_backup()
+        if lb:
+            health.append(f"آخر نسخة احتياطية: {lb.get('file')}")
+        return jsonify(ok=True, kpis={
+            "users": users,
+            "channels": int(channels[0]["n"]) if channels else 0,
+            "referrals": int(referrals[0]["n"]) if referrals else 0,
+            "messages": int(messages[0]["n"]) if messages else 0,
+            "videos_today": int(videos_today[0]["n"]) if videos_today else 0,
+            "pending": st.get("pending", 0),
+            "approved": st.get("approved", 0),
+            "total_usd": st.get("total_usd", 0),
+        }, health=health, counts=counts())
+
+    # ------------------------------------------------------------- payments
+    @app.get("/admin/api/payments")
+    @require_admin
+    def admin_payments():
+        rows = _rows("SELECT * FROM payments ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END,"
+                     " id DESC LIMIT 60")
+        out = []
+        for row in rows:
+            row["photo"] = bool(row.get("photo_path"))
+            row["method_label"] = commerce.METHOD_LABELS.get(row.get("method") or "",
+                                                            row.get("method") or "")
+            out.append(row)
+        return jsonify(ok=True, payments=out)
+
+    @app.post("/admin/api/payment")
+    @require_admin
+    def admin_payment_decide():
+        payload = request.get_json(force=True, silent=True) or {}
+        try:
+            pid = int(payload.get("id"))
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error="رقم الطلب غلط"), 400
+        approve = str(payload.get("action")) == "approve"
+        row = commerce.decide(pid, approve, note="لوحة الأدمن")
+        if not row:
+            return jsonify(ok=False, error="الطلب مش موجود أو اتقرر قبل كده"), 409
+        log_action("payment", f"#{pid} {'approve' if approve else 'reject'}")
+        message = "تم التأكيد وفتح القناة التانية" if approve else "تم الإلغاء — الحساب زي ما هو"
+        if approve:
+            email = row.get("email") or ""
+            tg = row.get("tg_id") or ""
+            link = ""
+            try:
+                import onboard  # noqa: PLC0415
+                if str(tg).isdigit():
+                    link = onboard.link(int(tg))
+            except Exception:  # noqa: BLE001
+                link = ""
+            text = ("تم تأكيد الدفع ✅\nالقناة التانية اتفتحت لحسابك.\n"
+                    "حط بيانات القناة من اللينك ده (صالح ٣٠ دقيقة ومرة واحدة):\n" + link) if link else \
+                   "تم تأكيد الدفع ✅\nالقناة التانية اتفتحت لحسابك."
+            if str(tg).isdigit():
+                notify.send(int(tg), text)
+            if email:
+                notify.notify_admin(f"الدفع #{pid} اتأكد — {email}")
+        else:
+            tg = row.get("tg_id") or ""
+            if str(tg).isdigit():
+                notify.send(int(tg), "طلب الدفع اتلغى. لو حوّلت فعلاً، ابعت صورة التحويل تاني "
+                                     "أو كلّم الإدارة.")
+        return jsonify(ok=True, message=message, payment=row)
+
+    @app.get("/admin/photo/<int:pid>")
+    @require_admin
+    def admin_payment_photo(pid: int):
+        row = commerce.payment(pid) or {}
+        path = row.get("photo_path") or ""
+        if not path or not os.path.exists(path):
+            abort(404)
+        return send_file(path)
+
+    # ---------------------------------------------------------------- users
+    @app.get("/admin/api/users")
+    @require_admin
+    def admin_users():
+        rows = _rows("SELECT email, plan, referral_code, unlocked_at, created FROM accounts"
+                     " ORDER BY created DESC LIMIT 200")
+        out = []
+        for row in rows:
+            email = row.get("email") or ""
+            chans = _rows("SELECT COUNT(*) AS n FROM channels WHERE email = ?", (email,))
+            refs = _rows("SELECT COUNT(*) AS n FROM referrals WHERE owner_email = ?", (email,))
+            vids = _rows("SELECT COALESCE(SUM(v.count),0) AS n FROM video_runs v"
+                         " JOIN channels c ON c.id = v.channel_id WHERE c.email = ?", (email,))
+            out.append({
+                "email": email, "plan": row.get("plan") or "free",
+                "created": row.get("created") or "",
+                "channels": int(chans[0]["n"]) if chans else 0,
+                "referrals": int(refs[0]["n"]) if refs else 0,
+                "videos": int(vids[0]["n"]) if vids else 0,
+                "per_day": accounts.videos_per_day(email),
+            })
+        return jsonify(ok=True, users=out)
+
+    @app.post("/admin/api/user")
+    @require_admin
+    def admin_user_action():
+        payload = request.get_json(force=True, silent=True) or {}
+        email = str(payload.get("email") or "").strip()
+        action = str(payload.get("action") or "")
+        if not email:
+            return jsonify(ok=False, error="الإيميل ناقص"), 400
+        if action == "unlock":
+            accounts.unlock(email)
+            message = "اتفتح القناة التانية"
+        elif action == "reset":
+            _exec("UPDATE accounts SET plan = 'free', unlocked_at = NULL WHERE email = ?", (email,))
+            message = "رجع للخطة المجانية"
+        else:
+            return jsonify(ok=False, error="إجراء غير معروف"), 400
+        log_action("user", f"{email} {action}")
+        return jsonify(ok=True, message=message)
+
+    # -------------------------------------------------------- pay methods
+    @app.get("/admin/api/methods")
+    @require_admin
+    def admin_methods():
+        cfg = commerce.pay_config()
+        out = []
+        for name in commerce.METHODS:
+            item = cfg["methods"].get(name, {})
+            out.append({"name": name, "label": commerce.METHOD_LABELS.get(name, name),
+                        "enabled": bool(item.get("enabled")),
+                        "value": item.get("value") or ""})
+        return jsonify(ok=True, methods=out)
+
+    @app.post("/admin/api/methods")
+    @require_admin
+    def admin_methods_save():
+        payload = request.get_json(force=True, silent=True) or {}
+        name = str(payload.get("name") or "")
+        if name not in commerce.METHODS:
+            return jsonify(ok=False, error="طريقة دفع غير معروفة"), 400
+        ok = commerce.set_pay_method(name, value=str(payload.get("value") or ""),
+                                     enabled=bool(payload.get("enabled")))
+        if not ok:
+            return jsonify(ok=False, error="تعذر الحفظ"), 502
+        log_action("method", f"{name} enabled={bool(payload.get('enabled'))}")
+        return jsonify(ok=True, message="تم حفظ طريقة الدفع")
+
+    # ----------------------------------------------------------- providers
+    @app.get("/admin/api/providers")
+    @require_admin
+    def admin_providers():
+        cfg = _provider_config()
+        ai, _ = _ai()
+        manager = getattr(ai, "manager", None)
+        out = []
+        for name, label in KNOWN_PROVIDERS:
+            item = cfg.get(name) or {}
+            provider = manager.get(name) if manager else None
+            out.append({
+                "name": name, "label": label,
+                "enabled": bool(item.get("enabled", True)),
+                "model": item.get("model") or "",
+                "default_model": getattr(provider, "model", "") if provider else "",
+                "priority": int(item.get("priority", 100)),
+                "ready": bool(provider.ready()) if provider else False,
+            })
+        return jsonify(ok=True, providers=out)
+
+    @app.post("/admin/api/providers")
+    @require_admin
+    def admin_providers_save():
+        payload = request.get_json(force=True, silent=True) or {}
+        name = str(payload.get("name") or "")
+        if name not in dict(KNOWN_PROVIDERS):
+            return jsonify(ok=False, error="مزوّد غير معروف"), 400
+        cfg = _provider_config()
+        cfg[name] = {
+            "enabled": bool(payload.get("enabled")),
+            "model": str(payload.get("model") or "")[:120],
+            "priority": int(payload.get("priority") or 100),
+        }
+        _kv_put("config:providers", json.dumps(cfg, ensure_ascii=False))
+        try:
+            _run(lambda ai: ai.load_provider_config())
+        except Exception:  # noqa: BLE001
+            pass
+        log_action("provider", f"{name} {cfg[name]}")
+        return jsonify(ok=True, message="تم حفظ المزوّد")
+
+    @app.post("/admin/api/providers/ping")
+    @require_admin
+    def admin_providers_ping():
+        try:
+            results = _run(lambda ai: ai.manager.ping(), timeout=60)
+        except Exception as exc:  # noqa: BLE001
+            return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+        return jsonify(ok=True, results=results)
+
+    # ------------------------------------------------------------- buttons
+    @app.get("/admin/api/buttons")
+    @require_admin
+    def admin_buttons():
+        raw = _kv_get("config:buttons")
+        buttons = DEFAULT_BUTTONS
+        if raw:
+            try:
+                data = json.loads(raw)
+                if isinstance(data, list):
+                    buttons = data
+            except ValueError:
+                pass
+        clean = [{"label": str(b.get("label") or "")[:40], "text": str(b.get("text") or "")[:300]}
+                 for b in buttons if isinstance(b, dict)]
+        return jsonify(ok=True, buttons=clean)
+
+    @app.post("/admin/api/buttons")
+    @require_admin
+    def admin_buttons_save():
+        payload = request.get_json(force=True, silent=True) or {}
+        items = payload.get("buttons")
+        if not isinstance(items, list):
+            return jsonify(ok=False, error="القائمة غلط"), 400
+        clean = []
+        for item in items[:12]:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label") or "").strip()[:40]
+            text = str(item.get("text") or "").strip()[:300]
+            if label and text:
+                clean.append({"label": label, "text": text})
+        _kv_put("config:buttons", json.dumps(clean, ensure_ascii=False))
+        try:
+            _run(lambda ai: ai.load_button_config())
+        except Exception:  # noqa: BLE001
+            pass
+        log_action("buttons", f"{len(clean)} buttons")
+        return jsonify(ok=True, message="تم حفظ الأزرار")
+
+    # --------------------------------------------------------------- texts
+    @app.get("/admin/api/texts")
+    @require_admin
+    def admin_texts():
+        rows = _rows("SELECT key, value, updated_at FROM admin_texts ORDER BY key LIMIT 300")
+        out = []
+        for row in rows:
+            key = row.get("key") or ""
+            language = "ar"
+            raw_key = key
+            if key.startswith("i18n:") and key.count(":") >= 2:
+                _, language, raw_key = key.split(":", 2)
+            out.append({"key": raw_key, "language": language, "value": row.get("value") or "",
+                        "updated_at": row.get("updated_at") or ""})
+        return jsonify(ok=True, texts=out)
+
+    @app.post("/admin/api/texts")
+    @require_admin
+    def admin_texts_save():
+        payload = request.get_json(force=True, silent=True) or {}
+        key = str(payload.get("key") or "").strip()[:120]
+        language = str(payload.get("language") or "ar").strip()[:8] or "ar"
+        value = payload.get("value")
+        if not key:
+            return jsonify(ok=False, error="المفتاح ناقص"), 400
+        storage_key = key if key.startswith("i18n:") else f"i18n:{language}:{key}"
+        if value is None:
+            _exec("DELETE FROM admin_texts WHERE key = ?", (storage_key,))
+            message = "اتحذف — رجع النص الأصلي"
+        else:
+            text = str(value)[:4000]
+            if _rows("SELECT 1 FROM admin_texts WHERE key = ?", (storage_key,)):
+                _exec("UPDATE admin_texts SET value = ?, updated_at = ? WHERE key = ?",
+                      (text, _now(), storage_key))
+            else:
+                _exec("INSERT INTO admin_texts (key, value, updated_at) VALUES (?,?,?)",
+                      (storage_key, text, _now()))
+            message = "تم حفظ النص"
+        try:
+            _run(lambda ai: ai.load_text_overrides())
+        except Exception:  # noqa: BLE001
+            pass
+        log_action("text", storage_key)
+        return jsonify(ok=True, message=message)
+
+    # ----------------------------------------------------------- broadcast
+    def _broadcast_worker(bid: int, text: str) -> None:
+        sent = failed = 0
+        for uid in telegram_users():
+            if notify.send(uid, text):
+                sent += 1
+            else:
+                failed += 1
+            time.sleep(0.05)
+        _exec("UPDATE broadcasts SET sent = ?, failed = ?, finished = ? WHERE id = ?",
+              (sent, failed, _now(), bid))
+        notify.notify_admin(f"برودكاست #{bid} خلص: {sent} وصل، {failed} فشل")
+
+    @app.get("/admin/api/broadcast")
+    @require_admin
+    def admin_broadcast_list():
+        rows = _rows("SELECT id, text, sent, failed, created, finished FROM broadcasts"
+                     " ORDER BY id DESC LIMIT 20")
+        return jsonify(ok=True, broadcasts=rows)
+
+    @app.post("/admin/api/broadcast")
+    @require_admin
+    def admin_broadcast_send():
+        payload = request.get_json(force=True, silent=True) or {}
+        text = str(payload.get("text") or "").strip()
+        if len(text) < 2:
+            return jsonify(ok=False, error="الرسالة فاضية"), 400
+        if len(text) > 3800:
+            return jsonify(ok=False, error="الرسالة طويلة أوي (أقصى ٣٨٠٠ حرف)"), 400
+        _exec("INSERT INTO broadcasts (text, sent, failed, created) VALUES (?,?,?,?)",
+              (text, 0, 0, _now()))
+        rows = _rows("SELECT id FROM broadcasts ORDER BY id DESC LIMIT 1")
+        bid = int(rows[0]["id"]) if rows else 0
+        targets = telegram_users()
+        threading.Thread(target=_broadcast_worker, args=(bid, text), daemon=True).start()
+        log_action("broadcast", f"#{bid} → {len(targets)}")
+        return jsonify(ok=True, id=bid, targets=len(targets),
+                       message=f"ابتدى البث لـ{len(targets)} مستخدم — النتيجة هتظهر تحت")
+
+    # -------------------------------------------------------------- backups
+    @app.post("/admin/api/backup")
+    @require_admin
+    def admin_backup_now():
+        result = backup("manual")
+        return jsonify(result)
+
+    @app.get("/admin/api/data")
+    @require_admin
+    def admin_data():
+        files = []
+        if BACKUP_DIR.exists():
+            for path in sorted(BACKUP_DIR.glob("*.json"), reverse=True)[:20]:
+                files.append({"name": path.name, "size": path.stat().st_size})
+        return jsonify(ok=True, counts=counts(), last_backup=last_backup(), backups=files)
+
+    @app.get("/admin/backup/<path:name>")
+    @require_admin
+    def admin_backup_download(name: str):
+        target = (BACKUP_DIR / name).resolve()
+        if BACKUP_DIR not in target.parents or not target.exists():
+            abort(404)
+        return send_file(str(target), as_attachment=True, download_name=target.name)

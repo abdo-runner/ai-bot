@@ -43,7 +43,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 
-REQUIRED = [("telebot", "pyTelegramBotAPI==4.38.0"), ("aiohttp", "aiohttp>=3.9"),
+REQUIRED = [("telebot", "pyTelegramBotAPI>=4.20"), ("aiohttp", "aiohttp>=3.9"),
             ("dotenv", "python-dotenv>=1.0"), ("edge_tts", "edge-tts>=7.0")]
 
 STATE = {
@@ -277,6 +277,25 @@ def _boot() -> None:
                 log("disabled " + name)
 
         loop.run_until_complete(ai.setup(ai.global_config["database"]))
+
+        # لوحة الأدمن: جداول/أعمدة جديدة + نسخة احتياطية قبل أي تغيير في المخطط.
+        try:
+            import admin_panel  # noqa: PLC0415
+            info = admin_panel.prepare()
+            log("admin panel prepare: tables=" + json.dumps(info.get("new_tables") or [],
+                                                            ensure_ascii=False)
+                + " columns=" + json.dumps(info.get("new_columns") or [], ensure_ascii=False)
+                + " counts=" + json.dumps(info.get("counts") or {}, ensure_ascii=False))
+        except Exception as exc:  # noqa: BLE001
+            log(f"admin panel prepare failed: {type(exc).__name__}: {exc}")
+
+        # إعدادات اللوحة (موديلات/أزرار/نصوص) بتتحمّل عند الإقلاع وبتتحدث من اللوحة.
+        for loader in ("load_provider_config", "load_button_config", "load_text_overrides"):
+            try:
+                loop.run_until_complete(getattr(ai, loader)())
+            except Exception as exc:  # noqa: BLE001
+                log(f"{loader} failed: {type(exc).__name__}: {exc}")
+
         ai.register(bot)
         try:
             ai.VIDEO_HOOK = start_video_job

@@ -28,7 +28,7 @@ PLATFORMS = ("youtube", "facebook", "instagram", "tiktok", "telegram", "x")
 DEFAULT_PLANS = {
     "default_per_day": 1,        # فيديو واحد في اليوم افتراضيًا
     "per_referral_step": 10,     # كل ١٠ إحالات = فيديو زيادة
-    "max_per_day": 3,            # الحد الأقصى ٣ فيديوهات في اليوم
+    "max_per_day": 0,            # 0 = بلا سقف — الإحالات بتزود الفيديوهات من غير حد
     "second_channel_usd": 2,     # القناة التانية بفلوس بس — مفيش إحالات
     "second_channel_referrals": 0,
 }
@@ -83,29 +83,37 @@ def _db():
         return None
     if not _TABLES["ok"]:
         try:
-            for sql in (
-                "CREATE TABLE IF NOT EXISTS accounts (email TEXT PRIMARY KEY, plan TEXT,"
-                " referral_code TEXT, unlocked_at TEXT, created TEXT)",
-                "CREATE TABLE IF NOT EXISTS channels (id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                " email TEXT NOT NULL, platform TEXT, name TEXT, url TEXT, content_type TEXT,"
-                " country TEXT, notes TEXT, slot_hour INTEGER, status TEXT DEFAULT 'active',"
-                " first_published_at TEXT, created TEXT)",
-                "CREATE TABLE IF NOT EXISTS channel_secrets (channel_id INTEGER PRIMARY KEY,"
-                " cipher TEXT, nonce TEXT, tag TEXT, alg TEXT, updated_at TEXT)",
-                "CREATE TABLE IF NOT EXISTS referrals (id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                " owner_email TEXT, referred_email TEXT, created TEXT,"
-                " UNIQUE (owner_email, referred_email))",
-                "CREATE TABLE IF NOT EXISTS video_runs (id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                " channel_id INTEGER, day TEXT, count INTEGER DEFAULT 0,"
-                " UNIQUE (channel_id, day))",
-                "CREATE INDEX IF NOT EXISTS idx_channels_email ON channels (email)",
-            ):
-                conn.execute(sql)
-            conn.commit()
-            _TABLES["ok"] = True
+            _ensure_tables(conn)
         except Exception:  # noqa: BLE001
             return None
     return conn
+
+
+DDL = (
+    "CREATE TABLE IF NOT EXISTS accounts (email TEXT PRIMARY KEY, plan TEXT,"
+    " referral_code TEXT, unlocked_at TEXT, created TEXT)",
+    "CREATE TABLE IF NOT EXISTS channels (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " email TEXT NOT NULL, platform TEXT, name TEXT, url TEXT, content_type TEXT,"
+    " country TEXT, notes TEXT, slot_hour INTEGER, status TEXT DEFAULT 'active',"
+    " first_published_at TEXT, created TEXT)",
+    "CREATE TABLE IF NOT EXISTS channel_secrets (channel_id INTEGER PRIMARY KEY,"
+    " cipher TEXT, nonce TEXT, tag TEXT, alg TEXT, updated_at TEXT)",
+    "CREATE TABLE IF NOT EXISTS referrals (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " owner_email TEXT, referred_email TEXT, created TEXT,"
+    " UNIQUE (owner_email, referred_email))",
+    "CREATE TABLE IF NOT EXISTS video_runs (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " channel_id INTEGER, day TEXT, count INTEGER DEFAULT 0,"
+    " UNIQUE (channel_id, day))",
+    "CREATE INDEX IF NOT EXISTS idx_channels_email ON channels (email)",
+)
+
+
+def _ensure_tables(conn) -> None:
+    """DDL متكرر من غير ضرر — نفس الجداول اللي البوت بيستخدمها."""
+    for sql in DDL:
+        conn.execute(sql)
+    conn.commit()
+    _TABLES["ok"] = True
 
 
 def _rows(conn, sql, params=()):
@@ -325,10 +333,13 @@ def plans() -> dict:
 
 
 def videos_per_day(email: str) -> int:
+    """الافتراضي + إحالات. كل ١٠ إحالات = فيديو زيادة، ومن غير سقف."""
     cfg = plans()
     refs = referral_count(email)
     bonus = refs // max(1, int(cfg["per_referral_step"]))
-    return min(int(cfg["max_per_day"]), int(cfg["default_per_day"]) + bonus)
+    total = int(cfg["default_per_day"]) + bonus
+    cap = int(cfg.get("max_per_day") or 0)
+    return min(cap, total) if cap > 0 else total
 
 
 def videos_used_today(email: str) -> int:
@@ -375,7 +386,7 @@ def second_channel_state(email: str) -> dict:
     return {
         "channels": len(items),
         "completed": len(done),
-        "visible": len(done) >= 1,
+        "visible": len(items) >= 1,
         "unlocked": unlocked,
         "referrals": refs,
         "need_referrals": max(0, need - refs) if need > 0 else 0,

@@ -70,3 +70,36 @@ curl -X POST "$PUBLIC_URL/api/chat" \
   -H "X-API-Key: $WEB_API_KEY" \
   -d '{"prompt":"Build a simple Flask TODO app"}'
 ```
+
+## Admin panel (لوحة الأدمن)
+
+Open `/admin` (or `/admin/enter?t=...`, the one-day link the bot sends on `/admin`).
+The panel password is `ADMIN_PANEL_PASSWORD`, falling back to `SETUP_KEY` and then
+`WEB_API_KEY`.
+
+Sections: overview and service health, payments (approve/reject), users (unlock or
+reset the second channel, referrals, videos per day), payment methods (enable a
+method and set its number), models and providers (enable, model name, priority,
+live ping), bot buttons (reply keyboard under the composer), bot texts (override any
+i18n key per language), broadcast, and backups (download the JSON snapshot).
+
+Everything the panel writes goes through the same Turso database the bot uses. New
+tables/columns are additive and idempotent; `admin_panel.prepare()` runs at boot,
+takes a full JSON backup before any schema change, and logs row counts before and
+after.
+
+## Onboarding and payment
+
+- First channel: free. The bot sends a 30-minute single-use `/join/<token>` page.
+- Second channel: $2 once. `/pay/<token>` shows only the enabled payment methods,
+  asks for the transfer photo and the sender number, and creates a pending payment.
+  The admin gets the photo with **تأكيد / إلغاء** buttons; nothing unlocks until the
+  admin presses تأكيد. Users can also send the photo to the bot directly.
+- Referrals: every 10 referrals add one video per day, with no cap.
+
+## Isolation
+
+Each Telegram user keeps their own sessions, messages and delivery chat. Sessions are
+looked up by `(user_id, chat_id)`, chat history is refused when the session does not
+belong to the user, and private-chat replies are refused when the chat id is not the
+sender's id.

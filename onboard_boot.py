@@ -14,6 +14,11 @@ def _patched_init(self, *args, **kwargs):
         onboard.register(self)
     except Exception:  # noqa: BLE001
         pass
+    try:
+        import admin_panel
+        admin_panel.register(self)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 if flask.Flask.__init__ is not _patched_init:
