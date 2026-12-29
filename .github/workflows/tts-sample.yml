@@ -3,6 +3,7 @@ name: tts-sample
 on:
   push:
     paths:
+      - "gemini_tts.py"
       - "tts_one.py"
       - ".github/workflows/tts-sample.yml"
   workflow_dispatch:
@@ -21,11 +22,12 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: deps
-        run: pip install --quiet edge-tts
-
-      - name: tts one call
-        run: python tts_one.py
+      - name: gemini tts
+        env:
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+        run: |
+          python gemini_tts.py || echo "GEMINI FAILED"
+          ls -l voice_one.wav voice_times.json || true
 
       - name: publish sample
         env:
@@ -34,8 +36,8 @@ jobs:
           mkdir -p samples
           git config user.name zakai-tts
           git config user.email zakai-tts@users.noreply.github.com
-          cp voice_one.mp3 samples/voice_one.mp3
-          cp voice_times.json samples/voice_times.json
+          [ -f voice_one.wav ] && cp voice_one.wav samples/voice_one.wav
+          [ -f voice_times.json ] && cp voice_times.json samples/voice_times.json
           git add -f samples
           git commit -m tts-sample || echo nothing
           git remote set-url origin https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git
