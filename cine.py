@@ -344,6 +344,18 @@ def render_still(clip, ss, dur, txt, hook, work):
     return cmp_path, raw, png
 
 
+def scene_plan(target=None, fast=False):
+    """عدد المشاهد المناسب للمدة المطلوبة (٣ث للمونتاج العالي، ٤ث للعادي)."""
+    if not target:
+        return MAX_SCENES
+    per = 3.0 if fast else 4.0
+    try:
+        want = int(round(float(target) / per))
+    except (TypeError, ValueError):
+        return MAX_SCENES
+    return max(3, min(MAX_SCENES_HARD, want))
+
+
 def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None,
           target=None, fast=False):
     """يبني الفيديو في تمريرة ffmpeg واحدة (إنكوder واحد بدل ستة) ويرجّع (mp4, scenes).
@@ -355,10 +367,7 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None,
     tags = tags_for(topic, script)
     # المونتاج العالي: مشاهد أقصر (٢.٨-٣.٢ث) وعدد مشاهد على قد المدة المطلوبة
     scene_min, scene_max = (2.8, 3.2) if fast else (SCENE_MIN, SCENE_MAX)
-    want = MAX_SCENES
-    if target:
-        per = 3.0 if fast else 4.0
-        want = max(3, min(MAX_SCENES_HARD, int(round(float(target) / per))))
+    want = scene_plan(target, fast)
     lines = split_script(script, want)
     n_scenes = max(3, min(len(lines), want))
     log("خطة: %d مشهد × %.1f-%.1fث" % (n_scenes, scene_min, scene_max))
