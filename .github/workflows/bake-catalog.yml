@@ -31,12 +31,14 @@ jobs:
         run: python prep_catalog.py
 
       - name: commit baked clips
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           git config user.name "zakai-bake"
           git config user.email "zakai-bake@users.noreply.github.com"
           ls -la catalog/prepped | head -20
-          du -sh catalog/prepped
           git add -f catalog/prepped
           git status --short | head -20
           git commit -m "bake: prepped catalog clips" || echo "nothing to commit"
-          git push origin HEAD:main
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          GIT_TERMINAL_PROMPT=0 git push origin HEAD:main
