@@ -2241,19 +2241,28 @@ def _gemini_vision(data: bytes, mime: str, hint: str) -> dict:
         ]}],
         "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4000},
     }
-    req = urllib.request.Request(
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        "gemini-2.5-flash:generateContent?key=" + key,
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            raw = json.loads(resp.read().decode())
-        text = "".join(p.get("text", "") for p in
-                       raw.get("candidates", [{}])[0].get("content", {}).get("parts", []))
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("vision extract failed: %s", type(exc).__name__)
-        return {"error": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
+    last_err = ""
+    text = ""
+    for model in ("gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite",
+                  "gemini-3-flash-preview"):
+        req = urllib.request.Request(
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            + model + ":generateContent?key=" + key,
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                raw = json.loads(resp.read().decode())
+            text = "".join(p.get("text", "") for p in
+                           raw.get("candidates", [{}])[0].get("content", {}).get("parts", []))
+            if text.strip():
+                logger.info("vision ok model=%s", model)
+                break
+        except Exception as exc:  # noqa: BLE001
+            last_err = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+            logger.warning("vision model %s failed: %s", model, last_err)
+    if not text.strip():
+        return {"error": last_err or "مفيش رد من الموديل"}
     text = text.strip()
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
