@@ -2320,6 +2320,63 @@ def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = N
     return job_id
 
 
+@app.route("/api/vision", methods=["POST"])
+def api_vision():
+    """مطابقة لقطة/صورة مع جملة — بوابة الرؤية للـrunner."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    payload = request.get_json(force=True, silent=True) or {}
+    sentence = str(payload.get("sentence") or "").strip()
+    image_url = str(payload.get("image_url") or "").strip()
+    image_b64 = str(payload.get("image_b64") or "").strip()
+    if not sentence:
+        return jsonify(ok=False, error="sentence مطلوب"), 400
+    if not image_url and not image_b64:
+        return jsonify(ok=False, error="image_url أو image_b64 مطلوب"), 400
+    if image_b64 and not image_b64.startswith("data:"):
+        image_b64 = "data:image/jpeg;base64," + image_b64
+    if not GOOGLE_KEY:
+        return jsonify(ok=False, error="GOOGLE_API_KEY مش موجود على الخدمة"), 502
+    prompt = (
+        "أنت مراجع بصري صارم لفيديو كرتوني/سينمائي. عندك جملة واحدة وصورة واحدة.\n"
+        "قرارك: هل الصورة تعبّر عن الجملة فعلًا (نفس الموضوع والفاعل والمشهد)؟\n"
+        "ارفض لو الموضوع مختلف، أو المشهد مش بيوصف الجملة، أو فيه نص/علامة مائية، "
+        "أو الصورة ثابتة مش فيها أي عنصر حركة/حدث واضح.\n"
+        'رد بـJSON فقط: {"match": true|false, "confidence": 0.0-1.0, "reason": "سطر واحد"}\n'
+        "الجملة: " + sentence
+    )
+    body = {
+        "model": GEMINI_MODEL_NAME,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": image_url or image_b64}},
+        ]}],
+        "temperature": 0,
+    }
+    req = urllib.request.Request(
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + GOOGLE_KEY})
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            data = json.loads(resp.read().decode())
+        text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
+    except Exception as exc:
+        log("vision failed: %s: %s" % (type(exc).__name__, exc))
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 502
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        return jsonify(ok=False, error="رد الموديل مش JSON", raw=text[:300]), 502
+    try:
+        verdict = json.loads(m.group(0))
+    except ValueError:
+        return jsonify(ok=False, error="JSON غير صالح", raw=text[:300]), 502
+    return jsonify(ok=True,
+                   match=bool(verdict.get("match")),
+                   confidence=float(verdict.get("confidence") or 0),
+                   reason=str(verdict.get("reason") or "")[:300])
+
+
 @app.route("/api/tts", methods=["GET", "POST"])
 def api_tts():
     """نص -> wav في نداء واحد بصوت واحد.
