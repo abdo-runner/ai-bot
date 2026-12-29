@@ -122,3 +122,7 @@ def synthesize(text: str, voice: str = VOICE, workdir: str | None = None) -> dic
     return {"wav_path": wav_path, "dur": dur, "voice": voice, "rate": rate,
             "sentences": info.get("sentences", []), "method": info.get("method"),
             "words_per_min": round(len(text.split()) / max(dur, 1) * 60)}
+
+
+# جوبات الصوت الجاهزة (job_id -> info) — البوت بيحفظها والـrunner بينزّلها
+REGISTRY: dict = {}

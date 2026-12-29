@@ -287,6 +287,20 @@ def register(app) -> None:
         return send_file(path, mimetype="audio/wav", as_attachment=True,
                          download_name="zakai-voice.wav")
 
+    @app.get("/api/render/voice")
+    def api_render_voice():
+        """يخدم الـwav الجاهز بتاع الجوب للـrunner."""
+        if not _setup_key() or request.args.get("key") != _setup_key():
+            abort(403)
+        import voice as _v  # noqa: PLC0415
+        info = _v.REGISTRY.get(request.args.get("id") or "") or {}
+        path = info.get("wav_path") or ""
+        if not path or not os.path.exists(path):
+            return {"ok": False, "error": "مفيش صوت للجوب ده"}, 404
+        from flask import send_file  # noqa: PLC0415
+        return send_file(path, mimetype="audio/wav", as_attachment=True,
+                         download_name="voice.wav")
+
     @app.get("/r/<code>")
     def referral_page(code: str):
         owner = _owner_for_code(code)

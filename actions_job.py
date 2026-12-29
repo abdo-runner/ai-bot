@@ -15,6 +15,13 @@ import uuid
 import cine
 
 APP_URL = os.environ.get("APP_URL", "").rstrip("/")
+
+def _download(url, path):
+    import urllib.request
+    with urllib.request.urlopen(url, timeout=180) as resp, open(path, "wb") as fh:
+        fh.write(resp.read())
+    return path
+
 APP_KEY = os.environ.get("APP_KEY", "").strip()
 WORK = os.environ.get("RENDER_WORK", "/tmp/zakai-job")
 STARTED = time.time()
@@ -170,7 +177,11 @@ def run_job(job):
     os.makedirs(WORK, exist_ok=True)
     log("job", job_id, "topic:", topic)
 
-    lines = cine.split_script(script, cine.scene_plan(job.get("target"), bool(job.get("fast"))))
+    times = job.get("voice_times") or []
+    if times:
+        lines = [t.get("text", "") for t in times]
+    else:
+        lines = cine.split_script(script, cine.scene_plan(job.get("target"), bool(job.get("fast"))))
     log("lines:", len(lines))
     if len(lines) < 3:
         post_result(job_id, "failed", error="السكربت قصير أوي (%d سطر)" % len(lines))
@@ -178,14 +189,35 @@ def run_job(job):
 
     durations = []
     engines = set()
-    for i, line in enumerate(lines):
-        mp3 = os.path.join(WORK, "v%d.mp3" % i)
-        engine = say(line, mp3, voice, rate)
-        if not engine:
-            post_result(job_id, "failed", error="الصوت فشل على السطر %d" % (i + 1))
-            return 1
-        engines.add(engine)
-        durations.append(cine.media_dur(mp3))
+    pre = job.get("voice_url") or ""
+    used_prebuilt = False
+    if pre and len(times) == len(lines):
+        try:
+            vpath = os.path.join(WORK, "voice.wav")
+            _download(pre, vpath)
+            for i, t in enumerate(times):
+                mp3 = os.path.join(WORK, "v%d.mp3" % i)
+                cine._run([cine.ffmpeg_exe(), "-v", "error", "-y",
+                           "-ss", "%.2f" % float(t.get("start", 0)),
+                           "-to", "%.2f" % float(t.get("end", 0)),
+                           "-i", vpath, "-c:a", "libmp3lame", "-b:a", "128k", mp3])
+                durations.append(cine.media_dur(mp3))
+            engines.add("gemini-prebuilt")
+            used_prebuilt = True
+            log("voice: prebuilt", round(sum(durations), 1), "s")
+        except Exception as exc:  # noqa: BLE001
+            log("prebuilt voice failed:", type(exc).__name__, str(exc)[:150])
+            durations = []
+            engines = set()
+    if not used_prebuilt:
+        for i, line in enumerate(lines):
+            mp3 = os.path.join(WORK, "v%d.mp3" % i)
+            engine = say(line, mp3, voice, rate)
+            if not engine:
+                post_result(job_id, "failed", error="الصوت فشل على السطر %d" % (i + 1))
+                return 1
+            engines.add(engine)
+            durations.append(cine.media_dur(mp3))
     voice_seconds = round(time.time() - STARTED, 1)
     log("voice done:", voice_seconds, "s via", ",".join(sorted(engines)))
 

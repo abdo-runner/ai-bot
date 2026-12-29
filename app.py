@@ -1730,11 +1730,25 @@ def _remote_enqueue(job_id: str, topic: str, chat_id: int | None, kind: str | No
     job["script"] = script
     job["meta"] = meta
     job["caption"] = caption
+    voice_info = None
+    try:
+        import voice as _voice_mod  # noqa: PLC0415
+        voice_info = _voice_mod.synthesize(script)
+        _voice_mod.REGISTRY[job_id] = voice_info
+        job["voice_secs"] = voice_info["dur"]
+        log("voice ok: %ss, %d sentences" % (voice_info["dur"], len(voice_info["sentences"])))
+    except Exception as exc:  # noqa: BLE001
+        log("voice synth failed: %s: %s" % (type(exc).__name__, str(exc)[:200]))
+        voice_info = None
     _render_enqueue({"id": job_id, "topic": topic, "script": script, "chat_id": chat_id,
                      "kind": kind or "", "caption": caption,
                      "voice": spec.get("voice", "ar-EG-ShakirNeural"),
                      "rate": spec.get("rate", "-12%"),
                      "target": target, "fast": fast,
+                     "voice_url": ("%s/api/render/voice?id=%s&key=%s" % (PUBLIC_URL, job_id, SETUP_KEY)
+                                   if voice_info else ""),
+                     "voice_times": (voice_info.get("sentences") if voice_info else []),
+                     "voice_secs": (voice_info.get("dur") if voice_info else 0),
                      "status": "pending", "created": int(time.time())})
     job["steps"] = "remote"
     _log_job("video", topic, "running", "مستني رندر على GitHub Actions",
