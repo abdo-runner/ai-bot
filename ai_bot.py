@@ -1666,16 +1666,22 @@ def language_rows() -> list[list[tuple[str, str, str]]]:
     return [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
 def language_menu(t):
     return inline([*language_rows(), [(t("common.back"), pack("menu", "back"), "primary")]])
+ADMIN_BUTTON_LABEL = "⚙️ لوحة الأدمن"
+
+
 def main_menu(t):
     if not BUTTON_CONFIG:
         return None  # مفيش أزرار — الحوار كلام عادي
     from telebot.types import KeyboardButton, ReplyKeyboardMarkup  # noqa: PLC0415
     keyboard = ReplyKeyboardMarkup(resize_keyboard=True)
+    added = 0
     for item in BUTTON_CONFIG:
         label = str(item.get("label") or "").strip()
-        if label:
+        # زرار اللوحة ما ينفعش يتكرر في كيبورد المستخدمين العاديين حتى لو اتضاف بالغلط في الإعدادات.
+        if label and "لوحة الأدمن" not in label:
             keyboard.add(KeyboardButton(label))
-    return keyboard
+            added += 1
+    return keyboard if added else None
     return inline(
         [
             [(t("start.menu_chat"), pack("menu", "chat"), "primary"), (t("start.menu_image"), pack("menu", "image"), "success")],
@@ -2566,7 +2572,7 @@ def admin_keyboard():
         return None
     from telebot.types import KeyboardButton, ReplyKeyboardMarkup, WebAppInfo  # noqa: PLC0415
     keyboard = ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add(KeyboardButton("⚙️ لوحة الأدمن", web_app=WebAppInfo(url=url)))
+    keyboard.add(KeyboardButton(ADMIN_BUTTON_LABEL, web_app=WebAppInfo(url=url)))
     return keyboard
 
 
@@ -2641,6 +2647,12 @@ def start_command(bot: AsyncTeleBot) -> None:
             }
             await bot.answer_callback_query(call.id, hints.get(action, t("errors.unknown")), show_alert=True)
 def admin_command(bot: AsyncTeleBot) -> None:
+    @bot.message_handler(commands=["admin"],
+                         func=lambda m: not is_sudo(m.from_user.id if m.from_user else 0))
+    async def _(message: Message) -> None:
+        # أي حد غير الأدمن: رفض صريح، ومن غير أي تفاصيل عن اللوحة.
+        await bot.send_message(message.chat.id, "الأمر ده للإدارة بس.")
+
     @bot.message_handler(commands=["admin"], func=filter_sudo(global_config["admin_id"]))
     async def _(message: Message) -> None:
         try:
@@ -3336,7 +3348,7 @@ def payment_handlers(bot: AsyncTeleBot) -> None:
 def admin_button_handler(bot: AsyncTeleBot) -> None:
     """زرار «⚙️ لوحة الأدمن»: لو web_app مش متاح في العميل، بيرد باللينك."""
 
-    @bot.message_handler(func=lambda m: (m.text or "").strip() == "⚙️ لوحة الأدمن")
+    @bot.message_handler(func=lambda m: (m.text or "").strip() == ADMIN_BUTTON_LABEL)
     async def _(message: Message) -> None:
         if not message.from_user or not is_sudo(message.from_user.id):
             await bot.send_message(message.chat.id, "الأمر ده للإدارة بس.")

@@ -612,8 +612,10 @@ def register(app) -> None:
             if admin:
                 button = await bot.get_chat_menu_button(chat_id=admin)
                 menu = getattr(button, "type", None)
+            default_button = await bot.get_chat_menu_button()
             commands = await bot.get_my_commands(scope=None, language_code=None)
             return {"menu_type": menu,
+                    "default_menu_type": getattr(default_button, "type", None),
                     "commands": [getattr(c, "command", "") for c in commands]}
 
         try:
