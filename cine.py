@@ -31,6 +31,7 @@ SCENE_MIN, SCENE_MAX = 3.5, 4.5
 MIN_MOTION = 5.0
 MIN_CONTRAST = 4.5
 MAX_SCENES = int(os.environ.get("CINE_MAX_SCENES", "6"))
+MAX_SCENES_HARD = int(os.environ.get("CINE_MAX_SCENES_HARD", "14"))
 
 PREP_DIR = os.environ.get("PREP_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                    "catalog", "prepped"))
@@ -312,7 +313,7 @@ def split_script(script, n=None):
     parts = []
     for s in sentences(script):
         parts.extend(_cut_long(s))
-    limit = MAX_SCENES if n is None else min(n, MAX_SCENES)
+    limit = MAX_SCENES if n is None else min(n, MAX_SCENES_HARD)
     while len(parts) > limit:                  # لمّ أقصر جملتين مع بعض
         i = min(range(len(parts) - 1), key=lambda k: len(parts[k]) + len(parts[k + 1]))
         parts[i:i + 2] = [parts[i] + " " + parts[i + 1]]
@@ -343,7 +344,8 @@ def render_still(clip, ss, dur, txt, hook, work):
     return cmp_path, raw, png
 
 
-def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None):
+def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None,
+          target=None, fast=False):
     """يبني الفيديو في تمريرة ffmpeg واحدة (إنكوder واحد بدل ستة) ويرجّع (mp4, scenes).
 
     كل مشهد: قص + سكيل + Ken Burns + جرّيد + overlay النص، وبعدين concat لكل المشاهد
@@ -351,14 +353,21 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None)
     """
     os.makedirs(work, exist_ok=True)
     tags = tags_for(topic, script)
-    n_scenes = max(3, min(MAX_SCENES, len(split_script(script))))
-    lines = split_script(script, n_scenes)
+    # المونتاج العالي: مشاهد أقصر (٢.٨-٣.٢ث) وعدد مشاهد على قد المدة المطلوبة
+    scene_min, scene_max = (2.8, 3.2) if fast else (SCENE_MIN, SCENE_MAX)
+    want = MAX_SCENES
+    if target:
+        per = 3.0 if fast else 4.0
+        want = max(3, min(MAX_SCENES_HARD, int(round(float(target) / per))))
+    lines = split_script(script, want)
+    n_scenes = max(3, min(len(lines), want))
+    log("خطة: %d مشهد × %.1f-%.1fث" % (n_scenes, scene_min, scene_max))
 
     durations = []
     for i in range(n_scenes):
-        d = SCENE_MIN
+        d = scene_min
         if voice_lines and i < len(voice_lines):
-            d = max(SCENE_MIN, min(SCENE_MAX, round(voice_lines[i] + 0.55, 2)))
+            d = max(scene_min, min(scene_max, round(voice_lines[i] + 0.55, 2)))
         durations.append(d)
 
     candidates = pick_clips(catalog, tags, n_scenes, used=avoid)
@@ -401,6 +410,7 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None)
         scenes.append({"i": i, "clip": cand["id"], "url": cand["url"], "start": ss,
                        "dur": durations[i], "motion": round(mv, 2), "text": lines[i],
                        "lum": round(lum, 1), "cmp": cmp_path, "raw": raw_path,
+                       "min": scene_min, "max": scene_max,
                        "layer": layer_png, "prepped": local.startswith(PREP_DIR),
                        "src": local})
         log("مشهد %d: %s حركة %.2f مدة %.2f" % (i + 1, cand["id"], mv, durations[i]))
@@ -422,13 +432,14 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None)
         else:
             fc_i = (
                 "[0:v]fps=%d,scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
-                "zoompan=z='min(1.0+0.0006*on,1.04)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                "zoompan=z='min(1.0+%.5f*on,%.2f)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
                 ":s=%dx%d:fps=%d,scale=%d:%d,"
                 "eq=contrast=1.07:brightness=-0.015:saturation=0.90:gamma=0.94,"
                 "colorbalance=rs=.03:gs=.005:bs=-.03:rh=.05:gh=.015:bh=-.05,setsar=1[v];"
                 "[v][1:v]overlay=0:0[o];[o]vignette=PI/4.8[vg];"
                 "[vg][2:v]blend=all_mode=overlay:all_opacity=0.10,format=yuv420p[out]"
-                % (FPS, RW, RH, RW, RH, RW, RH, FPS, W, H))
+                % (0.0016 if fast else 0.0006, 1.12 if fast else 1.04,
+                   FPS, RW, RH, RW, RH, RW, RH, FPS, W, H))
         cmd = [ffmpeg_exe(), "-v", "error", "-y", "-threads", "1", "-filter_threads", "1",
                "-ss", str(s_["start"]), "-t", str(s_["dur"]),
                "-i", s_.get("src") or os.path.join(work, "clip_%s.mp4" % s_["clip"]),
@@ -535,7 +546,7 @@ def verify(mp4, scenes, work, log=print):
                 problems.append("مشهد %d: تباين %.2f أقل من %.1f" % (s["i"] + 1, ratio, MIN_CONTRAST))
         if s["motion"] < MIN_MOTION:
             problems.append("مشهد %d: حركة %.2f أقل من %.1f" % (s["i"] + 1, s["motion"], MIN_MOTION))
-        if not (SCENE_MIN - 0.01 <= s["dur"] <= SCENE_MAX + 0.01):
+        if not (s.get("min", SCENE_MIN) - 0.01 <= s["dur"] <= s.get("max", SCENE_MAX) + 0.01):
             problems.append("مشهد %d: مدة %.2f بره المدى" % (s["i"] + 1, s["dur"]))
         metrics.append(row)
         t += s["dur"]
