@@ -3130,7 +3130,8 @@ DEFAULT_VOICE = "ar-EG-ShakirNeural"
 # (لغة/بلد) → (صوت راجل، صوت ست)
 FEMALE_VOICE_DEFAULT = "5f5a3310ec564e3690c75e38051faeae"  # Fish Audio: بنت رقيقة مصرية
 MALE_VOICE_DEFAULT = "b4be6cb9d15c4bf49972f3f52f2c6b98"    # Fish Audio: شاب مصري ١
-FISH_TIMEOUT = 7  # ثواني — بعدها نروح edge بنفس الجنس
+FISH_TIMEOUT = 20  # سقف نداء Fish نفسه
+FISH_BUDGET = 7   # لو Fish ما خلصش في المدة دي، نبعت edge فورًا (Fish يكمل في الخلفية للكاش)
 
 FEMALE_HINTS = ("انتي", "إنتي", "يا بنت", "حبيبتي", "يا قمر", "بتتكلمي", "عايزة",
                 "قوليلي", "بتعملي", "هتعملي", "خدي", "تعالي")
@@ -3187,12 +3188,25 @@ async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
     if audio:
         _voice_event("cache", voice, 0, text[:40])
         return "cache", voice, audio
-    audio = await asyncio.to_thread(fish_say, text, voice)
-    used = "fish"
+    used, voice_used = "fish", voice
+    task = asyncio.ensure_future(asyncio.to_thread(fish_say, text, voice))
+    try:
+        audio = await asyncio.wait_for(asyncio.shield(task), timeout=FISH_BUDGET)
+    except asyncio.TimeoutError:
+        audio = b""
     if not audio:
-        used = "edge"
-        voice = edge_voice_for(gender)
-        audio = await edge_say(text, voice)
+        used, voice_used = "edge", edge_voice_for(gender)
+        audio = await edge_say(text, voice_used)
+        if not task.done():
+            def _late(t):
+                try:
+                    late = t.result()
+                    if late and len(text) <= 80:
+                        _cache_put((voice, text), late)
+                except Exception:  # noqa: BLE001
+                    pass
+            task.add_done_callback(_late)
+    voice = voice_used
     ms = int((time.time() - t0) * 1000)
     _voice_event(used, voice, ms, "" if used == "fish" else "fish failed/timeout")
     if audio and len(text) <= 80:
