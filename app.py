@@ -1123,8 +1123,8 @@ IMAGE_MODELS = ("gemini-2.5-flash-image", "gemini-2.5-flash-image-preview",
 def _log_job(kind: str, title: str, status: str, detail: str = "", link: str = "",
              user_id: int | None = None) -> None:
     ai = _holder.get("ai")
-    loop = _holder.get("loop")    if not ai or not loop:
-        return
+    loop = _holder.get("loop")
+    if not ai or not loop:        return
     try:
         admin = int(os.environ.get("ADMIN_ID", "0") or 0)
     except Exception:  # noqa: BLE001
