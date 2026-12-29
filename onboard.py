@@ -252,8 +252,40 @@ def register(app) -> None:
         data["ok"] = True
         return data
 
-    @app.get("/r/<code>")
-    def referral_page(code: str):
+    _TTS_LAST = {"path": "", "at": 0}
+
+    @app.get("/api/tts-test")
+    def api_tts_test():
+        """اختبار الصوت: نداء Gemini واحد متصل + توقيتات الجمل (مجاني بس)."""
+        if not _setup_key() or request.args.get("key") != _setup_key():
+            abort(403)
+        import voice  # noqa: PLC0415
+        text = (request.args.get("text") or "").strip()
+        if not text:
+            return {"ok": False, "error": "مفيش نص"}, 400
+        voice_name = (request.args.get("voice") or voice.VOICE).strip()
+        try:
+            info = voice.synthesize(text, voice_name)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}, 502
+        _TTS_LAST["path"] = info["wav_path"]
+        _TTS_LAST["at"] = int(time.time())
+        return {"ok": True, "dur": info["dur"], "wpm": info["words_per_min"],
+                "voice": info["voice"], "sentences": len(info["sentences"]),
+                "first": info["sentences"][:2], "last": info["sentences"][-1:]}
+
+    @app.get("/api/tts-wav")
+    def api_tts_wav():
+        if not _setup_key() or request.args.get("key") != _setup_key():
+            abort(403)
+        path = _TTS_LAST.get("path") or ""
+        if not path or not os.path.exists(path):
+            return {"ok": False, "error": "مفيش ملف"}, 404
+        from flask import send_file  # noqa: PLC0415
+        return send_file(path, mimetype="audio/wav", as_attachment=True,
+                         download_name="zakai-voice.wav")
+
+    @app.get("/r/<code>")    def referral_page(code: str):
         owner = _owner_for_code(code)
         if not owner:
             return BAD % "كود الإحالة مش معروف", 404
