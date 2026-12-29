@@ -89,6 +89,26 @@ def _edge_say(text, voice, rate, path):
     return False
 
 
+def _edge_single(text, voice, rate, path):
+    """صوت واحد للفيلم كله بنداء edge واحد — مفيش تبديل أصوات بين السطور."""
+    import edge_tts
+
+    async def _run(v, r):
+        communicate = edge_tts.Communicate(text, v, rate=r)
+        await communicate.save(path)
+
+    for attempt in range(4):
+        try:
+            asyncio.run(_run(voice, rate))
+            if os.path.exists(path) and os.path.getsize(path) > 1500:
+                log("edge-tts single ok:", voice)
+                return True
+        except Exception as exc:  # noqa: BLE001
+            log("edge-tts single failed:", voice, type(exc).__name__, str(exc)[:120])
+            time.sleep(2 + attempt * 2)
+    return False
+
+
 def _gemini_say(text, path):
     import base64
 
@@ -222,7 +242,18 @@ def run_job(job):
             log("single-call voice failed:", type(exc).__name__, str(exc)[:150])
             durations = []
         if len(durations) != len(lines):
-            # قاعدة صارمة: مفيش فيديو بصوت مختلط. لو نداء الصوت الواحد فشل،
+            # بديل: نداء edge واحد للنص كله بنفس الصوت + تقسيم على الصمت.
+            mp3_all = os.path.join(WORK, "voice_all_edge.mp3")
+            if _edge_single("\n".join(lines), voice, rate, mp3_all):
+                try:
+                    durations = voice_single.split_by_silence(mp3_all, lines, WORK)
+                    engines.add("edge-single")
+                    log("voice: edge نداء واحد ->", len(durations), "مقطع")
+                except Exception as exc:  # noqa: BLE001
+                    log("edge single split failed:", type(exc).__name__, str(exc)[:150])
+                    durations = []
+        if len(durations) != len(lines):
+            # قاعدة صارمة: مفيش فيديو بصوت مختلط. لو كل نداءات الصوت الواحد فشلت،
             # الجوب يفشل ويتعاد بدل ما يتبعت صوت بيغيّر بين السطور.
             post_result(job_id, "failed",
                         error="الصوت: نداء واحد فشل — الجوب هيتعاد ومش هتبعت نسخة بصوت مختلط")
