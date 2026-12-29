@@ -282,7 +282,7 @@ background:linear-gradient(135deg,#2f6bff,#57a0ff);color:#fff;font-size:15px;fon
 .err{margin-top:12px;color:#ff9b9b;font-size:13px}
 </style></head><body>
 <form class="card" method="post">
-<h1>لوحة أدمن زكاي</h1><p>الدخول بكلمة سر الأدمن المضبوطة على السيرفر.</p>
+<h1>لوحة أدمن زكاي</h1><p>لو جالك لينك من البوت (من أمر /admin) افتحه — بيدخلك على طول من غير باسورد.<br>الدخول المباشر هنا بكلمة سر الأدمن.</p>
 <input name="password" type="password" placeholder="كلمة السر" autofocus required>
 <button type="submit">دخول</button>
 {% if error %}<div class="err">{{ error }}</div>{% endif %}

@@ -2668,7 +2668,7 @@ def admin_command(bot: AsyncTeleBot) -> None:
                 f"رسائل: {messages_count}\n"
                 f"مدفوعات مستنية قرار: {pending}\n"
                 f"آخر نشاط: {last or '—'}\n\n"
-                f"لوحة الأدمن: {panel}",
+                f"لوحة الأدمن — افتح اللينك ده على طول (من غير باسورد، صالح اليوم):\n{panel}",
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("admin stats failed")
