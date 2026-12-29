@@ -74,6 +74,7 @@ import secrets
 import sqlite3
 import sys
 import time
+import threading
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -3179,34 +3180,118 @@ def edge_voice_for(gender: str) -> str:
     return EDGE_FOR_GENDER.get(gender if gender in EDGE_FOR_GENDER else "male")
 
 
-async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
-    """ينفّذ مسار الصوت كامل: fish → edge بنفس الجنس. بيرجع (engine, voice, audio)."""
+FISH_LAT: list[float] = []
+_WARMING: set[tuple[str, str]] = set()
+
+
+def _fish_healthy() -> bool:
+    recent = FISH_LAT[-3:]
+    return bool(recent) and max(recent) < 8.0
+
+
+async def _warm(text: str, gender: str) -> None:
+    """توليد Fish في الخلفية وتخزينه في الكاش — بدون بلوك لأي رد."""
     engine, voice = pick_voice(gender)
-    t0 = time.time()
-    ckey = (voice, text)
-    audio = _cache_get(ckey)
-    if audio:
-        _voice_event("cache", voice, 0, text[:40])
-        return "cache", voice, audio
-    used, voice_used = "fish", voice
-    task = asyncio.ensure_future(asyncio.to_thread(fish_say, text, voice))
+    key = (voice, text)
+    if key in _WARMING or key in VOICE_CACHE:
+        return
+    _WARMING.add(key)
     try:
-        audio = await asyncio.wait_for(asyncio.shield(task), timeout=FISH_BUDGET)
-    except asyncio.TimeoutError:
-        audio = b""
-    if not audio:
-        used, voice_used = "edge", edge_voice_for(gender)
-        audio = await edge_say(text, voice_used)
-        if not task.done():
-            def _late(t):
+        t0 = time.time()
+        audio = await asyncio.to_thread(fish_say, text, voice)
+        took = round(time.time() - t0, 1)
+        FISH_LAT.append(took)
+        del FISH_LAT[:-10]
+        if audio:
+            _cache_put(key, audio)
+            logger.info("fish warmed %.1fs chars=%d", took, len(text))
+        else:
+            logger.warning("fish warm failed after %.1fs", took)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("fish warm error: %s", type(exc).__name__)
+    finally:
+        _WARMING.discard(key)
+
+
+WARM_LINES = [
+    "تمام يا صاحبي.",
+    "عايز إيه النهاردة؟",
+    "تحت أمرك.",
+    "أهلاً بيك.",
+    "من عيني.",
+    "ثانية واحدة.",
+    "أيوه، قولي.",
+    "ماشي، هعمله.",
+    "خلاص، تمام.",
+    "بص، أنا معاك.",
+    "قصدك إيه بالظبط؟",
+    "قول لي التفاصيل.",
+    "أنا سامعك.",
+    "تمام، فهمت.",
+    "أوكي، هبدأ.",
+    "في حاجة تانية؟",
+    "لو محتاج حاجة قولي.",
+    "استنى عليّا شوية.",
+    "خد وقتك.",
+    "شكراً يا صاحبي.",
+]
+_WARMER_STARTED = {"on": False}
+
+
+def start_warmer() -> None:
+    """يسخّن كاش Fish بهدوء: سطر كل ٣٠ ثانية، من غير ما نضرب الـthrottle."""
+    if _WARMER_STARTED["on"] or os.environ.get("VOICE_WARM", "1") != "1":
+        return
+    _WARMER_STARTED["on"] = True
+
+    def _loop():
+        time.sleep(90)
+        for line in WARM_LINES:
+            for gender in ("male", "female"):
+                voice = pick_voice(gender)[1]
+                if (voice, line) in VOICE_CACHE:
+                    continue
                 try:
-                    late = t.result()
-                    if late and len(text) <= 80:
-                        _cache_put((voice, text), late)
+                    t0 = time.time()
+                    audio = fish_say(line, voice)
+                    took = round(time.time() - t0, 1)
+                    FISH_LAT.append(took)
+                    del FISH_LAT[:-10]
+                    if audio:
+                        _cache_put((voice, line), audio)
+                        logger.info("warmer ok %.1fs %s", took, gender)
+                    else:
+                        logger.info("warmer miss %.1fs %s", took, gender)
                 except Exception:  # noqa: BLE001
                     pass
-            task.add_done_callback(_late)
-    voice = voice_used
+                time.sleep(30)
+
+    threading.Thread(target=_loop, daemon=True).start()
+
+
+async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
+    """edge فورًا بنفس الجنس، وFish في الخلفية يملا الكاش (hybrid)."""
+    engine, fish_voice = pick_voice(gender)
+    edge_voice = edge_voice_for(gender)
+    t0 = time.time()
+    cached = _cache_get((fish_voice, text))
+    if cached:
+        _voice_event("fish-cache", fish_voice, 0, text[:40])
+        return "fish-cache", fish_voice, cached
+    if _fish_healthy():
+        audio = await asyncio.to_thread(fish_say, text, fish_voice)
+        if audio:
+            ms = int((time.time() - t0) * 1000)
+            _voice_event("fish", fish_voice, ms, text[:40])
+            if len(text) <= 80:
+                _cache_put((fish_voice, text), audio)
+            return "fish", fish_voice, audio
+    audio = await edge_say(text, edge_voice)
+    used, voice = "edge", edge_voice
+    try:
+        asyncio.ensure_future(_warm(text, gender))
+    except Exception:  # noqa: BLE001
+        pass
     ms = int((time.time() - t0) * 1000)
     _voice_event(used, voice, ms, "" if used == "fish" else "fish failed/timeout")
     if audio and len(text) <= 80:

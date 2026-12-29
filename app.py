@@ -2975,6 +2975,11 @@ def stats():
         out["voice_timing"] = dict(timing)
         out["voice_cache"] = len(getattr(ai, "VOICE_CACHE", {}) or {})
         out["voice_events"] = list(getattr(ai, "VOICE_EVENTS", []) or [])
+        out["fish_latency"] = list(getattr(ai, "FISH_LAT", []) or [])
+        try:
+            ai.start_warmer()
+        except Exception:  # noqa: BLE001
+            pass
     return jsonify(out)
 
 
