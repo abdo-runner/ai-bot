@@ -1859,14 +1859,37 @@ def fish_voices(language: str = "ar", query: str = "") -> dict:
 
 
 def _voice_fish(text: str, path: str, voice: str):
-    """Fish Audio TTS — موديل s3-pro-free."""
+    """Fish Audio TTS — موديل s3-pro-free. بيقيس أول بايت (TTFB) والزمن الكلي."""
+    import urllib.error as _ue
+    key = _provider_key("fish")
+    if not key:
+        return False, "مفتاح Fish مش محفوظ"
+    body = {"text": text, "format": "mp3", "language": "ar", "normalize": True}
+    if voice:
+        body["reference_id"] = voice
+    req = urllib.request.Request(
+        "https://api.fish.audio/v1/tts",
+        data=json.dumps(body).encode(),
+        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json",
+                 "model": "s3-pro-free"})
+    t0 = time.time()
     try:
-        body = {"text": text, "format": "mp3", "language": "ar", "normalize": True}
-        if voice:
-            body["reference_id"] = voice
-        blob = _fish_call("/v1/tts", body, raw=True)
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            head = resp.read(1)
+            ttfb = int((time.time() - t0) * 1000)
+            blob = head + resp.read()
+    except _ue.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode()[:300]
+        except Exception:  # noqa: BLE001
+            pass
+        return False, "HTTP %s: %s" % (exc.code, detail)
     except Exception as exc:  # noqa: BLE001
         return False, "%s: %s" % (type(exc).__name__, str(exc)[:300])
+    LAST_TTS_META.clear()
+    LAST_TTS_META.update(engine="fish", voice=voice, ttfb_ms=ttfb,
+                         total_ms=int((time.time() - t0) * 1000), bytes=len(blob))
     if len(blob) < 2000:
         return False, "رد صوتي صغير أوي (%d بايت)" % len(blob)
     with open(path, "wb") as fh:
