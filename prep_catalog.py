@@ -12,6 +12,8 @@ import cine
 OUT_DIR = os.environ.get("PREP_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                    "catalog", "prepped"))
 LIMIT = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get("PREP_LIMIT", "0"))
+# سقف صلب: تجهيز أكتر من ١٢ لقطة بيطوّل البناء من غير فايدة (أقصى فيديو ١٠ مشاهد)
+LIMIT = min(LIMIT, 12) if LIMIT else 12
 
 
 def bake(src, dst, seconds=8.0):
@@ -77,7 +79,7 @@ def one(cid, catalog):
         return cid, "cached"
     tmp = os.path.join(OUT_DIR, "_src_%s.mp4" % cid)
     try:
-        cine.download_clip(catalog[cid]["url"], tmp)
+        cine.download_clip(catalog[cid]["url"], tmp, timeout=45)
         bake(tmp, dst)
         return cid, "ok"
     except Exception as exc:  # noqa: BLE001
