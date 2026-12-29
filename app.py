@@ -2320,6 +2320,39 @@ def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = N
     return job_id
 
 
+@app.get("/api/tts")
+def api_tts():
+    """نص -> wav في نداء واحد بصوت واحد.
+
+    GET /api/tts?key=SETUP_KEY&text=...&voice=ar-EG-SalmaNeural
+    200 = audio/wav خام، 400 = نص فاضي/طويل، 502 = فشل التوليد.
+    """
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    text = (request.args.get("text") or "").strip()
+    if not text:
+        return jsonify(ok=False, error="text فاضي"), 400
+    if len(text) > 4000:
+        return jsonify(ok=False, error="النص طويل أوي (أقصى 4000 حرف)"), 400
+    voice = (request.args.get("voice") or "ar-EG-SalmaNeural").strip()
+    started = time.time()
+    try:
+        import tempfile
+        work = tempfile.mkdtemp(prefix="tts-")
+        mp3 = os.path.join(work, "all.mp3")
+        if not _voice_line(text, mp3, voice):
+            return jsonify(ok=False, error="tts failed"), 502
+        wav = os.path.join(work, "all.wav")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", mp3, wav], capture_output=True)
+        if not os.path.exists(wav):
+            return jsonify(ok=False, error="convert failed"), 502
+        log("tts ok: %d chars in %ss voice=%s" % (len(text), round(time.time() - started, 1), voice))
+        return send_file(wav, mimetype="audio/wav", as_attachment=False)
+    except Exception as exc:
+        log("tts failed: %s: %s" % (type(exc).__name__, exc))
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 502
+
+
 @app.get("/api/render/voice")
 def api_render_voice():
     """بيدي الـrunner ملف الصوت الجاهز (نداء Gemini واحد) بدل ما يعمل TTS بنفسه."""
