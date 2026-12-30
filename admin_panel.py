@@ -478,7 +478,7 @@ document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{
  document.getElementById(b.dataset.t).classList.add('on');load(b.dataset.t)});
 function load(t){({ov:loadOverview,pay:loadPayments,users:loadUsers,points:loadPoints,methods:loadMethods,
  models:loadProviders,buttons:loadButtons,texts:loadTexts,cast:loadCasts,data:loadData}[t]||(()=>{}))()}
-const PT_LABELS={welcome:"رصيد الترحيب",daily:"الرصيد اليومي",cost_image:"تكلفة الصورة",cost_video:"تكلفة الفيديو",cost_file:"تكلفة ملف/تطبيق كامل",daily_cap:"الحد اليومي للمخرجات (شامل كل الخدمات)",low_at:"تحذير إن الرصيد قرّب يخلص عند",referral_points:"نقاط الإحالة لكل طرف",channel_extra_refs:"إحالات تفتح قناة زيادة",channel_extra_points:"نقاط تفتح قناة زيادة",channel_daily_refs:"إحالات تزوّد حد القناة اليومي",channel_daily_points:"نقاط تزوّد حد القناة اليومي"};
+const PT_LABELS={welcome:"رصيد الترحيب",daily:"الرصيد اليومي",trial_hours:"ساعات مجانية بعد التسجيل",cost_image:"تكلفة الصورة",cost_video:"تكلفة الفيديو",cost_file:"تكلفة الملف/المستند",cost_app:"تكلفة تطبيق أو موقع كامل",cost_channel_month:"تكلفة إدارة قناة (شهر)",cost_channel_daily_bonus:"تكلفة زيادة حد القناة اليومي",daily_cap:"الحد اليومي الشامل (نقاط)",cap_channel_day:"أقصى قنوات جديدة في اليوم",cap_app_day:"أقصى تطبيقات/مواقع في اليوم",cap_video_day:"أقصى فيديوهات في اليوم",cap_channel_daily_day:"أقصى زيادة لحد القناة في اليوم",low_at:"تحذير إن الرصيد قرّب يخلص عند",referral_points:"نقاط الإحالة (للمُحيل)",channel_extra_refs:"إحالات تفتح قناة زيادة",channel_extra_points:"نقاط تفتح قناة زيادة",channel_daily_refs:"إحالات تزوّد حد القناة اليومي",channel_daily_points:"نقاط تزوّد حد القناة اليومي"};
 let PT={};
 async function loadPoints(){try{const d=await api('/admin/api/points');
  PT=d.points;document.getElementById('ptForm').innerHTML=Object.keys(PT_LABELS).map(k=>
@@ -717,13 +717,13 @@ def register(app) -> None:
     @app.get("/admin/api/points")
     @require_admin
     def admin_points():
-        import points as pts  # noqa: PLC0415
+        import points_core as pts  # noqa: PLC0415
         return jsonify(ok=True, points=pts.config())
 
     @app.post("/admin/api/points")
     @require_admin
     def admin_points_save():
-        import points as pts  # noqa: PLC0415
+        import points_core as pts  # noqa: PLC0415
         data = request.get_json(silent=True) or {}
         cfg = pts.save_config(data)
         log_action("points_config", json.dumps({k: v for k, v in cfg.items() if k != "topups"},

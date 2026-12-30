@@ -19,35 +19,46 @@ DEFAULT_POINTS = {
     # الرصيد
     "welcome": 20,            # أول ما يسجّل
     "daily": 10,              # كل يوم ينزل له
-    "trial_hours": 48,        # أول ٤٨ ساعة مجاني بالكامل: مفيش نقاط ولا خصم ولا حد
+    "trial_hours": 24,        # أول ٢٤ ساعة مجاني بالكامل: صفر نقاط وصفر حد
     # تكلفة المخرجات
     "cost_image": 1,
     "cost_video": 3,
     "cost_file": 5,
-    # الحد اليومي على المخرجات (شامل كل الخدمات مع بعض)
-    "daily_cap": 12,
+    "cost_app": 20,
+    "cost_channel_month": 100,
+    "cost_channel_daily_bonus": 40,
+    # الحد اليومي على المخرجات (شامل كل الخدمات مع بعض، من غير فتح القنوات)
+    "daily_cap": 120,
+    # سقوف عددية لكل نوع في اليوم (حماية حقيقية للسيرفر)
+    "cap_channel_day": 1,
+    "cap_app_day": 3,
+    "cap_video_day": 20,
+    "cap_channel_daily_day": 1,
     # التحذير إن الرصيد قرّب يخلص (من غير أي كلام فلوس)
     "low_at": 5,
-    # الإحالة
-    "referral_points": 20,
+    # الإحالة: المُحيل بس، والمُحال ماياخدش حاجة
+    "referral_points": 25,
     # القنوات
     "channel_extra_refs": 10,
-    "channel_extra_points": 200,
+    "channel_extra_points": 300,
     "channel_daily_refs": 5,
     "channel_daily_points": 100,
-    # الشحن — نفس الشكل قابل للتوسع، والسوق مصري بس دلوقتي
+    # الشحن — السوق مصري بس دلوقتي، والعملة جزء من الإعداد
     "topups": [
-        {"points": 100, "price": 50, "currency": "EGP"},
-        {"points": 300, "price": 120, "currency": "EGP"},
-        {"points": 700, "price": 250, "currency": "EGP"},
+        {"points": 100, "price": 60, "currency": "EGP"},
+        {"points": 300, "price": 180, "currency": "EGP"},
+        {"points": 600, "price": 360, "currency": "EGP"},
     ],
 }
 
 KV_KEY = "config:points"
 _TABLES = {"ok": False}
 
-KIND_COST = {"image": "cost_image", "video": "cost_video", "file": "cost_file"}
-KIND_LABEL = {"image": "صورة", "video": "فيديو", "file": "ملف/تطبيق"}
+KIND_COST = {"image": "cost_image", "video": "cost_video", "file": "cost_file",
+             "app": "cost_app", "channel": "cost_channel_month",
+             "channel_daily": "cost_channel_daily_bonus"}
+KIND_LABEL = {"image": "صورة", "video": "فيديو", "file": "ملف", "app": "تطبيق",
+              "channel": "قناة شهر", "channel_daily": "زيادة حد القناة"}
 
 
 def _now() -> str:
@@ -70,6 +81,8 @@ def _db():
             " tg_id TEXT, delta INTEGER, reason TEXT, ref TEXT, created TEXT)",
             "CREATE TABLE IF NOT EXISTS point_daily (tg_id TEXT, day TEXT,"
             " spent INTEGER DEFAULT 0, PRIMARY KEY (tg_id, day))",
+            "CREATE TABLE IF NOT EXISTS point_kind_daily (tg_id TEXT, day TEXT, kind TEXT,"
+            " n INTEGER DEFAULT 0, PRIMARY KEY (tg_id, day, kind))",
             "CREATE TABLE IF NOT EXISTS point_flags (tg_id TEXT PRIMARY KEY,"
             " low_day TEXT, empty_day TEXT, daily_day TEXT)",
             "CREATE TABLE IF NOT EXISTS point_channels (tg_id TEXT, slot INTEGER,"
@@ -144,6 +157,18 @@ def save_config(data: dict) -> dict:
                              " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                        (KV_KEY, json.dumps(cfg, ensure_ascii=False)))
     return cfg
+
+
+def seed_once() -> bool:
+    """بيكتب الأرقام الافتراضية مرة واحدة بس لو مفيش إعداد محفوظ — بعد كده اللوحة هي المصدر."""
+    conn = _db()
+    if conn is None:
+        return False
+    rows = accounts._rows(conn, "SELECT value FROM key_values WHERE key = ?", (KV_KEY,))
+    if rows:
+        return False
+    save_config(DEFAULT_POINTS)
+    return True
 
 
 # ------------------------------------------------------------------ balance
@@ -241,6 +266,15 @@ def daily_tick(tg_id: int | str) -> int:
     return grant(tg, int(cfg["daily"]), "daily", ref=today)
 
 
+def kind_today(tg_id: int | str, kind: str) -> int:
+    conn = _db()
+    if conn is None:
+        return 0
+    rows = accounts._rows(conn, "SELECT n FROM point_kind_daily WHERE tg_id = ? AND day = ?"
+                                " AND kind = ?", (str(tg_id), _day(), kind))
+    return int(rows[0]["n"]) if rows else 0
+
+
 def spent_today(tg_id: int | str) -> int:
     conn = _db()
     if conn is None:
@@ -276,8 +310,13 @@ def can_spend(tg_id: int | str, kind: str) -> tuple[bool, dict]:
         return True, dict(st, cost=0, reason="free")
     if st["balance"] < cost:
         return False, dict(st, cost=cost, reason="balance")
-    if st["daily_left"] < cost:
+    if kind in ("image", "video", "file", "app") and st["daily_left"] < cost:
         return False, dict(st, cost=cost, reason="daily")
+    cap = int(cfg.get("cap_%s_day" % kind, 0) or 0)
+    if cap > 0:
+        used = kind_today(tg_id, kind)
+        if used >= cap:
+            return False, dict(st, cost=cost, reason="kind-cap", cap=cap, used=used)
     return True, dict(st, cost=cost, reason="ok")
 
 
@@ -305,17 +344,24 @@ def spend(tg_id: int | str, kind: str, ref: str = "") -> tuple[bool, dict]:
     else:
         accounts._exec(conn, "INSERT INTO point_daily (tg_id, day, spent) VALUES (?,?,?)",
                        (tg, day, cost))
+    krows = accounts._rows(conn, "SELECT n FROM point_kind_daily WHERE tg_id = ? AND day = ?"
+                                 " AND kind = ?", (tg, day, kind))
+    if krows:
+        accounts._exec(conn, "UPDATE point_kind_daily SET n = n + 1 WHERE tg_id = ? AND day = ?"
+                             " AND kind = ?", (tg, day, kind))
+    else:
+        accounts._exec(conn, "INSERT INTO point_kind_daily (tg_id, day, kind, n) VALUES (?,?,?,1)",
+                       (tg, day, kind))
     return True, state(tg)
 
 
 # ------------------------------------------------------------------ referral
-def referral_pair(tg_a: int | str, tg_b: int | str) -> dict:
-    """الإحالة: الطرفين بياخدوا نفس النقاط."""
+def referral_pair(tg_owner: int | str, tg_joined: int | str) -> dict:
+    """الإحالة: المُحيل بس بياخد النقاط. المُحال بيدخل عادي وياخد فترته المجانية."""
     cfg = config()
     pts = int(cfg["referral_points"])
-    return {"owner": grant(tg_a, pts, "referral-owner", ref=str(tg_b)),
-            "joined": grant(tg_b, pts, "referral-joined", ref=str(tg_a)),
-            "points": pts}
+    return {"owner": grant(tg_owner, pts, "referral", ref=str(tg_joined)),
+            "joined": balance(tg_joined), "points": pts}
 
 
 # ------------------------------------------------------------------ channels

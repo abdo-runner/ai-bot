@@ -1695,6 +1695,7 @@ async def get_user(account: Any) -> User:
     await ProviderSetting.seed(user.id, manager.names())
     try:
         import points_core as _pts  # noqa: PLC0415
+        _pts.seed_once()
         _pts.ensure(user.id)
     except Exception as _exc:  # noqa: BLE001
         logger.warning("points ensure failed: %s", type(_exc).__name__)
@@ -2127,10 +2128,34 @@ async def stream_answer(
     enabled: list[str],
     *,
     old_message_id: int | None = None,
+    silent: bool = False,
 ) -> str | None:
-    """ Streams one answer; the old message is replaced so rich text always applies."""
+    """ Streams one answer; the old message is replaced so rich text always applies.
+
+    silent=True: من غير ما يبعت نص خالص — الرد بيتبعت صوت بس، والنص بيتحفظ للـfallback.
+    """
     if old_message_id is not None:
         await safe_delete(bot, chat_id, old_message_id)
+    if silent:
+        try:
+            async with typing_indicator(bot, chat_id):
+                reply = await manager.chat(messages, enabled=enabled)
+            text = (reply.text or "").strip()
+            if text:
+                return text
+        except Exception:  # noqa: BLE001
+            logger.warning("silent answer failed, retrying once")
+        try:
+            await asyncio.sleep(1.5)
+            retry = await manager.chat(messages, enabled=enabled)
+            text = (retry.text or "").strip()
+            if text:
+                return text
+        except Exception:  # noqa: BLE001
+            logger.warning("silent retry failed as well")
+        await Usage.bump(user.id, "errors")
+        await bot.send_message(chat_id, t("errors.providers_down"))
+        return None
     # زرار «إعادة التوليد» اتشال بطلب من صاحب البوت — الردود من غير كيبورد
     markup = None
     private = chat_type == "private"
@@ -2498,6 +2523,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
             message.chat.type,
             await history_for(user, session),
             enabled,
+            silent=True,
         )
         if answer is None:
             return
@@ -2516,9 +2542,10 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 _spoken = _spoken_short(answer) or answer
                 _used, _uv, _audio = await speak(_spoken, _g)
                 if _audio:
+                    # صوت بس: مفيش نص جنب الـvoice note
                     await bot.send_voice(message.chat.id, InputFile(io.BytesIO(_audio), "zakai.mp3"))
                 else:
-                    asyncio.create_task(_voice_later(message.chat.id, _spoken, _g))
+                    asyncio.create_task(_voice_later(message.chat.id, _spoken, _g, answer))
             except Exception:  # noqa: BLE001
                 logger.exception("text->voice failed")
         await Usage.bump(user.id)
@@ -3767,7 +3794,10 @@ def start_warmer() -> None:
     threading.Thread(target=_loop, daemon=True).start()
 
 
-async def _voice_later(chat_id: int, spoken: str, gender: str) -> None:
+VOICE_FAIL_NOTE = "الصوت مش راضي يطلع دلوقتي — هرد عليك نص."
+
+
+async def _voice_later(chat_id: int, spoken: str, gender: str, full_text: str = "") -> None:
     """الصوت البعيد لو رجع بسرعة، وإلا Fish بصوت صاحب البوت — نفس الصوت، متأخر شوية."""
     for attempt in range(2):
         await asyncio.sleep(2.0)
@@ -3801,7 +3831,13 @@ async def _voice_later(chat_id: int, spoken: str, gender: str) -> None:
         except Exception:  # noqa: BLE001
             logger.exception("fish late voice send failed")
         return
+    # الصوت وقع: نص بس، وقبلها سطر واحد يقول إن الصوت مش راضي يطلع
     logger.warning("no voice available — text only")
+    try:
+        await bot.send_message(chat_id, VOICE_FAIL_NOTE + "\n\n" + (full_text or spoken))
+        _voice_event("text-fallback", "female", 0, spoken[:40])
+    except Exception:  # noqa: BLE001
+        logger.exception("text fallback send failed")
 
 
 async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
