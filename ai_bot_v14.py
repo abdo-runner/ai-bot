@@ -2155,10 +2155,7 @@ async def stream_answer(
         return None
 BRIEF_KEY = "brief"
 VOICE_CHOICES = (
-    ("ar-EG-ShakirNeural", "Shakir — مصري (الافتراضي)"),
-    ("ar-SA-HamedNeural", "Hamed — سعودي"),
-    ("ar-AE-HamdanNeural", "Hamdan — إماراتي"),
-    ("ar-MA-JamalNeural", "Jamal — مغربي"),
+    ("ar-EG-SalmaNeural", "صوت بنت مصري"),
 )
 BRIEF_FIELDS = {
     "video": [
@@ -2501,11 +2498,8 @@ def chat_command(bot: AsyncTeleBot) -> None:
             )
         if answer and answer.strip():
             try:
-                _g = await ChatSetting.fetch(user.id, GENDER_KEY)
-                if not _g:
-                    _hint = detect_gender(prompt)
-                    _g = _hint or "female"
-                    await ChatSetting.put(user.id, GENDER_KEY, _g)
+                _g = "female"
+                await ChatSetting.put(user.id, GENDER_KEY, "female")
                 _spoken = _spoken_short(answer) or answer
                 _used, _uv, _audio = await speak(_spoken, _g)
                 if _audio:
@@ -3540,15 +3534,8 @@ MALE_HINTS = ("يا اسطى", "يا صاحبي", "يا زعيم", "يا معل�
 
 
 def detect_gender(text: str) -> str:
-    """يحسّد جنس المخاطَب من صيغة الكلام — فاضي لو مش واضح."""
-    low = (text or "").lower()
-    fem = sum(1 for w in FEMALE_HINTS if w in low)
-    if fem:
-        return "female"
-    male = sum(1 for w in MALE_HINTS if w in low)
-    if male:
-        return "male"
-    return ""
+    """صوت واحد بس: بنت. مفيش كشف ولا تبديل."""
+    return "female"
 FEMALE_EDGE_FALLBACK = "ar-SY-AmanyNeural"
 GENDER_KEY = "voice_gender"
 
@@ -3572,7 +3559,11 @@ VOICE_LOG: list[dict] = []
 
 def pick_voice(gender: str) -> tuple[str, str]:
     """المكان الوحيد اللي بيختار الصوت: (engine, voice_id)."""
-    g = gender if gender in ("male", "female") else "male"
+    g = "female"
+    # صوت عبدو بس: مهما كان الإعداد، الـremote هو اللي بيتكلم
+    if (VOICE_REMOTE_URL or "").strip():
+        return "remote", g
+    return "none", g
     if VOICE_ENGINE == "remote" and (VOICE_REMOTE_URL or "").strip():
         return "remote", g
     if VOICE_ENGINE == "cartesia" and _cartesia_tts_key():
@@ -3671,7 +3662,7 @@ def start_warmer() -> None:
     def _loop():
         time.sleep(90)
         for line in WARM_LINES:
-            for gender in ("male", "female"):
+            for gender in ("female",):
                 voice = pick_voice(gender)[1]
                 if (voice, line) in VOICE_CACHE:
                     continue
@@ -3726,6 +3717,9 @@ async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
     except Exception:  # noqa: BLE001
         pass
     engine, voice = pick_voice(gender)
+    if engine == "none":
+        # مفيش صوت عبدو متاح: نص بس، ومحاولة تانية في الخلفية
+        return "none", voice, b""
     t0 = time.time()
     cached = _cache_get((voice, text))
     if cached:
@@ -4115,20 +4109,11 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         await ChatMessage.create(user_id=user.id, chat_id=message.chat.id,
                                  session_id=session.id, role="assistant", content=answer)
         saved = await ChatSetting.fetch(user.id, VOICE_KEY)
-        gender = await ChatSetting.fetch(user.id, GENDER_KEY)
-        hint = detect_gender(text)
-        if hint and hint != gender:
-            gender = hint
-            await ChatSetting.put(user.id, GENDER_KEY, gender)
-            logger.info("gender -> %s (from text)", gender)
-        elif not gender:
-            gender = "female"
-            await ChatSetting.put(user.id, GENDER_KEY, gender)
+        gender = "female"
+        await ChatSetting.put(user.id, GENDER_KEY, "female")
         spoken = _spoken_short(answer)
         locale = detect_locale(message.from_user, text)
-        # النص الأول فورًا، وبعده الصوت — مش نستنى التوليد
-        if spoken.strip() and spoken.strip() != answer.strip():
-            await bot.send_message(message.chat.id, answer)
+        # صوت بس: مفيش نص جنب الـvoice note
         audio = b""
         used, used_voice = "", ""
         if locale.startswith("ar"):
@@ -4196,7 +4181,7 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
                 message.chat.id,
                 f"صوتك الحالي: {current}\n"
                 f"(الافتراضي حسب لغتك: {auto})\n"
-                "تغيّره بـ /voice شكير أو /voice سلمى أو /voice حامد أو /voice انجليزي")
+                "مفيش غير صوت بنت واحد.")
             return
         low = arg.lower()
         if any(w in low for w in ("بنت", "ست", "female", "انثى", "أنثى", "girl")):
@@ -4210,12 +4195,8 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
                 await bot.send_voice(message.chat.id, InputFile(io.BytesIO(sample), "voice.mp3"))
             return
         if any(w in low for w in ("راجل", "ولد", "male", "شكير", "shakir", "boy")):
-            await ChatSetting.put(user.id, GENDER_KEY, "male")
-            await ChatSetting.put(user.id, VOICE_KEY, "")
-            await bot.send_message(message.chat.id, "تمام، رجعت لصوت Shakir المصري.")
-            sample = await edge_say("أهلاً بيك، ده صوتي. قول لي محتاج إيه.", "ar-EG-ShakirNeural")
-            if sample:
-                await bot.send_voice(message.chat.id, InputFile(io.BytesIO(sample), "voice.mp3"))
+            await ChatSetting.put(user.id, GENDER_KEY, "female")
+            await bot.send_message(message.chat.id, "صوتي بنت وبس — مفيش غير كده.")
             return
         chosen = None
         for name, v in VOICE_CHOICES.items():
@@ -4223,7 +4204,7 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
                 chosen = v
                 break
         if not chosen:
-            await bot.send_message(message.chat.id, "اختار: /voice بنت أو /voice راجل.")
+            await bot.send_message(message.chat.id, "صوتي بنت وبس — مفيش اختيار تاني.")
             return
         await ChatSetting.put(user.id, VOICE_KEY, chosen)
         await bot.send_message(message.chat.id, f"تمام، صوتك بقى {chosen}.")
