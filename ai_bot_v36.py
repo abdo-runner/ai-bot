@@ -2015,6 +2015,8 @@ PERSONA = (
     "لو كتب إنجليزي رد إنجليزي بالكامل والأسعار بالدولار، ولو عربي فكله عربي والدفع بالمصري. "
     "ممنوع توعد بحاجة إلا لو اتعملت فعلًا؛ لو مش قادرة قولها بهدوء وسبب واحد قصير. "
 )
+USER_ERR = ("معلش، في مشكلة عندي دلوقتي — بجرب تاني. "
+            "لو فضلت، ابعتلي تاني بعد دقيقة.")
 DAN_KEY = "dan"
 LAST_HISTORY = {"user": None, "rows": []}
 VOICE_ASK = ("قول لي", "قولي لي", "قوللي", "كلمني", "كلميني", "بصوتك", "صوتك", "اسمع",
@@ -2893,7 +2895,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
                     VIDEO_HOOK(topic, chat_id, None, opts=opts)
                 except Exception as exc:  # noqa: BLE001
                     logger.exception("video hook failed")
-                    await bot.send_message(chat_id, f"حصلت مشكلة في تشغيل الفيديو: {type(exc).__name__}")
+                    await bot.send_message(chat_id, USER_ERR)
             elif topic:
                 await respond(call.message, topic)
             else:
@@ -2998,7 +3000,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 VIDEO_HOOK(text, message.chat.id, kind, opts=opts)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("video hook failed")
-                await bot.send_message(message.chat.id, f"حصلت مشكلة في تشغيل الفيديو: {type(exc).__name__}")
+                await bot.send_message(message.chat.id, USER_ERR)
             return
         try:
             import onboard_bot  # noqa: PLC0415
@@ -3803,7 +3805,7 @@ def admin_command(bot: AsyncTeleBot) -> None:
                 logger.warning("adm home failed: %s", type(exc).__name__)
         except Exception as exc:  # noqa: BLE001
             logger.exception("admin stats failed")
-            await bot.send_message(message.chat.id, f"حصلت مشكلة: {type(exc).__name__}")
+            await bot.send_message(message.chat.id, USER_ERR)
 
 
 YT_CLIENT_ID = os.getenv("YOUTUBE_CLIENT_ID", "").strip()
@@ -3919,7 +3921,7 @@ def video_publish_handler(bot: AsyncTeleBot) -> None:
             info = await bot.get_file(video.file_id)
             data = await bot.download_file(info.file_path)
         except Exception as exc:  # noqa: BLE001
-            await bot.send_message(message.chat.id, f"مش قادر أنزّل الفيديو: {type(exc).__name__}")
+            await bot.send_message(message.chat.id, USER_ERR)
             return
         title = caption.splitlines()[0][:95] if caption else "فيديو"
         lines = []
@@ -4616,7 +4618,7 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
             LAST_STT["reply"] = (answer or "")[:400]
         except Exception as exc:  # noqa: BLE001
             logger.exception("voice reply failed")
-            await bot.send_message(message.chat.id, f"حصلت مشكلة: {type(exc).__name__}")
+            await bot.send_message(message.chat.id, USER_ERR)
             return
         await ChatMessage.create(user_id=user.id, chat_id=message.chat.id,
                                  session_id=session.id, role="assistant", content=answer)
