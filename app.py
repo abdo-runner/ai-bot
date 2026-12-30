@@ -3286,7 +3286,7 @@ def api_jobs():
     if jobs_db is None:
         return jsonify(ok=False, error="jobs_db مش متحمّل"), 500
     rows = jobs_db.recent(int(request.args.get("limit", 20) or 20))
-    return jsonify(ok=True, count=len(rows), rows=rows)
+    return jsonify(ok=True, count=len(rows), rows=rows, diag=jobs_db.diag())
 
 
 @app.get("/api/video/status")
@@ -3297,7 +3297,10 @@ def api_video_status():
     job = VIDEO_JOBS.get(job_id)
     if not job:
         return jsonify(ok=False, error="مفيش job بالآيدي ده", jobs=list(VIDEO_JOBS.keys())), 404
-    return jsonify(ok=True, job=job)
+    # _tell دالة مش JSON — لازم تتشال قبل الرد
+    safe = {k: v for k, v in job.items()
+            if not str(k).startswith("_") and isinstance(v, (str, int, float, bool, list, dict, type(None)))}
+    return jsonify(ok=True, job=safe)
 
 
 @app.get("/api/render/pending")

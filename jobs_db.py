@@ -13,6 +13,7 @@ import time
 
 _TABLE = {"ok": False}
 _LOCK = threading.Lock()
+DIAG = {"last_error": "", "connects": 0, "writes": 0, "read_errors": 0}
 
 _CREATE = ("CREATE TABLE IF NOT EXISTS jobs ("
            "id TEXT PRIMARY KEY, tg_id TEXT, kind TEXT, params TEXT, status TEXT,"
@@ -26,18 +27,22 @@ _WRITABLE = ("tg_id", "kind", "params", "status", "started_at", "finished_at",
 def _connect():
     url = os.environ.get("TURSO_DATABASE_URL", "").strip()
     if not url:
+        DIAG["last_error"] = "TURSO_DATABASE_URL فاضي"
         return None
     try:
         import libsql_experimental as libsql
         conn = libsql.connect(url, auth_token=os.environ.get("TURSO_AUTH_TOKEN", "").strip())
-    except Exception:  # noqa: BLE001
+        DIAG["connects"] += 1
+    except Exception as exc:  # noqa: BLE001
+        DIAG["last_error"] = "connect: " + type(exc).__name__ + ": " + str(exc)[:160]
         return None
     if not _TABLE["ok"]:
         try:
             conn.execute(_CREATE)
             conn.commit()
             _TABLE["ok"] = True
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            DIAG["last_error"] = "create: " + type(exc).__name__ + ": " + str(exc)[:160]
             return None
     return conn
 
@@ -64,8 +69,10 @@ def open_job(job_id: str, kind: str, tg_id=None, params=None, status: str = "pen
                 (str(job_id), str(tg_id or ""), str(kind or ""), _params_text(params),
                  status, now, now))
             conn.commit()
+            DIAG["writes"] += 1
         return True
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        DIAG["last_error"] = "open_job: " + type(exc).__name__ + ": " + str(exc)[:160]
         return False
 
 
@@ -170,7 +177,9 @@ def recent(limit: int = 20) -> list:
                            " started_at, finished_at, error, attempts FROM jobs"
                            " ORDER BY created_at DESC LIMIT ?", (int(limit),))
         return _rows(cur)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        DIAG["read_errors"] += 1
+        DIAG["last_error"] = "recent: " + type(exc).__name__ + ": " + str(exc)[:160]
         return []
 
 
@@ -186,3 +195,11 @@ def get(job_id: str) -> dict:
         return rows[0] if rows else {}
     except Exception:  # noqa: BLE001
         return {}
+
+
+def diag() -> dict:
+    """حالة الاتصال بالداتابيز — للتشخيص بس."""
+    return {"table_ok": _TABLE["ok"], "url_len": len(os.environ.get("TURSO_DATABASE_URL", "").strip()),
+            "token_len": len(os.environ.get("TURSO_AUTH_TOKEN", "").strip()),
+            "connects": DIAG["connects"], "writes": DIAG["writes"],
+            "read_errors": DIAG["read_errors"], "last_error": DIAG["last_error"]}
