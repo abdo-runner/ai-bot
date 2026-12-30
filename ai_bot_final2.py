@@ -971,17 +971,55 @@ class Gemini(OpenAIProvider):
         super().__init__(api_key or os.getenv("GOOGLE_API_KEY"))
         self.vision_model = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
 
+    def keys(self) -> list[str]:
+        """كل مفاتيح جوجل من البيئة بترتيب الأولوية، من غير تكرار."""
+        out: list[str] = []
+        names = ["GOOGLE_API_KEY", "GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3"]
+        names += sorted(n for n in os.environ if n.startswith("GEMINI_API_KEY_")
+                        and n not in names)
+        for name in names:
+            value = (os.environ.get(name) or "").strip()
+            if value and value not in out:
+                out.append(value)
+        return out
+
+    def ready(self) -> bool:
+        return bool(self.keys())
+
+    def _ordered_keys(self) -> list[tuple[str, str]]:
+        """المفتاح الجاهز الأول؛ اللي في cooldown بيرجع لآخر الطابور وبعدين يتجرب لوحده."""
+        import provider_health as _ph  # noqa: PLC0415
+        scored = []
+        for key in self.keys():
+            tag = "gkey:" + key[-6:]
+            scored.append((_ph.cooldown_left(tag), tag, key))
+        scored.sort(key=lambda item: item[0])
+        return [(tag, key) for _left, tag, key in scored]
+
     async def chat(self, messages: Messages, *, model: str | None = None) -> str:
-        """موديل قوي الأول، ولو رجع 429/timeout ننزل فورًا للـflash — المستخدم مش هيشوف خطأ."""
-        try:
-            return await super().chat(messages, model=model)
-        except Exception as exc:  # noqa: BLE001
-            low = str(exc).lower()
-            if ("429" in low or "quota" in low or "timeout" in low
-                    or "timed out" in low or "502" in low or "503" in low):
-                logger.warning("gemini fallback to flash: %s", str(exc)[:80])
-                return await super().chat(messages, model="gemini-3-flash-preview")
-            raise
+        """كل المفاتيح في نفس الطلب: 429 على مفتاح → اللي بعده فورًا، من غير أي رسالة للمستخدم."""
+        import provider_health as _ph  # noqa: PLC0415
+        last: Exception | None = None
+        for tag, key in self._ordered_keys():
+            self.api_key = key
+            for chosen in (model, "gemini-3-flash-preview"):
+                try:
+                    text = await super().chat(messages, model=chosen)
+                    if text and text.strip():
+                        _ph.note_ok(tag)
+                        return text
+                except Exception as exc:  # noqa: BLE001
+                    last = exc
+                    low = str(exc).lower()
+                    logger.warning("gemini key %s model %s failed: %s", tag, chosen, str(exc)[:90])
+                    if ("429" in low or "quota" in low or "exhaust" in low
+                            or "402" in low or "401" in low or "403" in low):
+                        _ph.note_fail(tag, str(exc)[:120])
+                        break  # المفتاح ده خلص — نروح للي بعده
+                    if chosen == model:
+                        continue  # خطأ غير كوتة: جرّب موديل الاحتياطي على نفس المفتاح
+                    break
+        raise last or ProviderError("gemini: no usable key")
 gemini = Gemini()
 class Gemini2(Gemini):
     """مفتاح Gemini تاني — بياخد الكلمة لما الأول يرجع 429."""
@@ -2228,6 +2266,13 @@ PERSONA = (
     "ممنوع أي نداء رجالي لنفسك أو «أنا راجل»؛ لو كلّمك بصيغة بنت رد بالبنت، ولو بصيغة ولد رد بالولد، ومش واضح خليك محايد. "
     "طبعك هادي ومتفهم: مبتزعلش ومبتتعصبش ومبتاخدش موقف دفاعي؛ الزعل استثناء نادر لو هو قسى فعلًا، سطر واحد وبعدها طبيعية. "
     "ممنوع «أنا معاك» أو «تحت أمرك» من غير فعل، وممنوع تعمل قوائم أو نقاط أو عناوين. "
+    "إنت ذكية وبتفهمي في كل حاجة، مش بس في شغل معيّن: لو حد سألك في رياضة أو طبخ أو رأي أو أي موضوع عام، "
+    "ردي بجواب مفيد ومحدد ومفصّل على قد ما السؤال محتاج — مش كلام عام. "
+    "ردّك على اللي المستخدم قاله بالظبط: لو سأل عن معلومة اديها، لو طلب رأي قولي رأيك بصراحة، "
+    "ولو قال حاجة علّقي عليها. لو مش فاهمة قصده اسأليه سؤال محدد عن آخر حاجة قالها — مش سؤال عام. "
+    "ممنوع تمامًا الردود الجاهزة: «كيف أقدر أساعدك»، «أنا هنا لخدمتك»، «تحت أمرك»، "
+    "«أنا بخير وإنت أخبارك إيه»، «إزيك»، «أهلاً بك» — أي واحدة من دول علامة إنك مش شايفة اللي اتقال. "
+    "بيني إنك فاهمة اللي اتقال قبل ما تردي، وكل كلمة وليها ردها. "
     "الصوت بيتبعت لوحده على الرسالة الصوتية — متتكلمش عن الصوت خالص. "
     "متفتحش ألعاب أو تحديات من نفسك؛ لو هو طلبها اتكلم عنها بس. "
     "لو مش واضح عايز إيه، اسأل سؤال واحد محدد بدل ما تخمّن. "
@@ -2240,7 +2285,9 @@ USER_ERR = ("معلش، في مشكلة عندي دلوقتي — بجرب تا�
 DAN_KEY = "dan"
 LAST_HISTORY = {"user": None, "rows": []}
 VOICE_ASK = ("قول لي", "قولي لي", "قوللي", "كلمني", "كلميني", "بصوتك", "صوتك", "اسمع",
-             "أسمع", "اتكلم", "اتكلمي", "قول حاجة", "قولي حاجة", "انطق", "قولها")
+             "أسمع", "اتكلم", "اتكلمي", "قول حاجة", "قولي حاجة", "انطق", "قولها",
+             "صوت", "فويس", "voice", "رد عليا بصوت", "رد عليّ بصوت", "عايز أسمعك",
+             "عايز اسمعك", "عاوز اسمعك", "أسمعك", "بصوت", "كلمني صوت", "كلمينى صوت")
 
 
 def _with_persona(messages: Messages) -> Messages:
@@ -2255,6 +2302,10 @@ def _with_persona(messages: Messages) -> Messages:
     except Exception:  # noqa: BLE001
         head = PERSONA
     return [{"role": "system", "content": head}] + list(messages)
+
+
+VOICE_DIRECTIVE = ("المستخدم طالب رد صوتي. رد على آخر موضوع اتكلمتوا فيه بالتفصيل، "
+                   "متسألش عن حاله ومتبدأش بمجاملة، وخلي الرد ٢-٤ جمل مصرية طبيعية.")
 
 
 def _wants_voice(text: str) -> bool:
@@ -3049,6 +3100,39 @@ def chat_command(bot: AsyncTeleBot) -> None:
             role="user",
             content=prompt,
         )
+        if _wants_voice(prompt):
+            # طلب صوت صريح: نرد فويس على آخر موضوع، مش رد مكتوب ومش مجاملة
+            msgs = list(await history_for(user, session)) + [
+                {"role": "system", "content": VOICE_DIRECTIVE}]
+            answer = ""
+            try:
+                result = await manager.chat(msgs, enabled=list(enabled))
+                answer = result.text or ""
+            except Exception:  # noqa: BLE001
+                logger.exception("voice-intent reply failed")
+            if answer.strip():
+                await ChatMessage.create(
+                    user_id=user.id,
+                    chat_id=message.chat.id,
+                    session_id=session.id,
+                    role="assistant",
+                    content=answer,
+                )
+            audio = b""
+            if answer.strip():
+                try:
+                    async with typing_indicator(bot, message.chat.id, "record_voice"):
+                        used, used_voice, audio = await speak(_spoken_short(answer), "female")
+                    log_voice(user.id, "female", used or "none", used_voice,
+                              len(answer), int(VOICE_TIMING.get("tts", 0) * 1000))
+                except Exception:  # noqa: BLE001
+                    logger.exception("voice-intent tts failed")
+            if audio:
+                await bot.send_voice(message.chat.id, InputFile(io.BytesIO(audio), "zakai.mp3"))
+            elif answer.strip():
+                await bot.send_message(message.chat.id, answer)
+            await Usage.bump(user.id)
+            return
         answer = await stream_answer(
             bot,
             user,
