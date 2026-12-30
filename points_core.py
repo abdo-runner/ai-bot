@@ -45,9 +45,9 @@ DEFAULT_POINTS = {
     "channel_daily_points": 100,
     # الشحن — السوق مصري بس دلوقتي، والعملة جزء من الإعداد
     "topups": [
-        {"points": 100, "price": 60, "currency": "EGP"},
-        {"points": 300, "price": 180, "currency": "EGP"},
-        {"points": 600, "price": 360, "currency": "EGP"},
+        {"points": 100, "price": 60, "currency": "EGP", "usd": 1.2},
+        {"points": 300, "price": 180, "currency": "EGP", "usd": 3.6},
+        {"points": 600, "price": 360, "currency": "EGP", "usd": 7.2},
     ],
 }
 
@@ -122,7 +122,8 @@ def config() -> dict:
                         try:
                             clean.append({"points": int(item["points"]),
                                           "price": float(item["price"]),
-                                          "currency": str(item.get("currency") or "EGP")})
+                                          "currency": str(item.get("currency") or "EGP"),
+                                          "usd": float(item.get("usd") or 0)})
                         except (KeyError, TypeError, ValueError):
                             continue
                     if clean:
@@ -146,7 +147,8 @@ def save_config(data: dict) -> dict:
             try:
                 clean.append({"points": int(item["points"]),
                               "price": float(item["price"]),
-                              "currency": str(item.get("currency") or "EGP")})
+                              "currency": str(item.get("currency") or "EGP"),
+                              "usd": float(item.get("usd") or 0)})
             except (KeyError, TypeError, ValueError):
                 continue
         if clean:
