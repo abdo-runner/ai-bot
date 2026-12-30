@@ -5028,6 +5028,18 @@ async def transcribe_voice(data: bytes, mime: str = "audio/ogg") -> str:
     """
     STT_TIMING.clear()
     started = time.time()
+
+    # الأول: Google Web Speech — مجاني ومقاس على تسجيلات حقيقية بـ١.٠٧ ثانية (٨.٦ ث صوت)
+    # و٠.٥٨ ثانية (٤ ث صوت)، وجواه تحويل ffmpeg بـ٠.٠٣ ثانية. مش بياخد من كوتة Gemini.
+    t1 = time.time()
+    text = await asyncio.to_thread(_google_stt, data, mime)
+    STT_TIMING["google"] = round(time.time() - t1, 2)
+    if text:
+        STT_TIMING["engine"] = "google"
+        STT_TIMING["total"] = round(time.time() - started, 2)
+        return text
+
+    # الاحتياطي: Gemini بموديل خفيف، مفتاحين بالكتير
     keys: list[str] = []
     try:
         keys = [key for _tag, key in gemini._ordered_keys()]
@@ -5035,7 +5047,7 @@ async def transcribe_voice(data: bytes, mime: str = "audio/ogg") -> str:
         keys = []
     if not keys:
         keys = [os.environ.get("GOOGLE_API_KEY", "").strip()]
-    keys = [k for k in keys if k][:2]  # مفتاحين بالكتير — مش نلف على مفاتيح ميتة
+    keys = [k for k in keys if k][:2]
 
     for key in keys:
         t0 = time.time()
@@ -5046,12 +5058,9 @@ async def transcribe_voice(data: bytes, mime: str = "audio/ogg") -> str:
             STT_TIMING["total"] = round(time.time() - started, 2)
             return text
 
-    t1 = time.time()
-    text = await asyncio.to_thread(_google_stt, data, mime)  # جواه تحويل ffmpeg
-    STT_TIMING["google"] = round(time.time() - t1, 2)
-    STT_TIMING["engine"] = "google" if text else "none"
+    STT_TIMING["engine"] = "none"
     STT_TIMING["total"] = round(time.time() - started, 2)
-    return text
+    return ""
 
 
 def voice_chat_handler(bot: AsyncTeleBot) -> None:
