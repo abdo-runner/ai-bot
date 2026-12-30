@@ -23,6 +23,7 @@ def _setup_key() -> str:
 
 def register(app) -> None:
     register_test(app)
+    register_bench(app)
 
     @app.get("/api/points/check")
     def api_points_check():
@@ -150,3 +151,30 @@ def register_test(app) -> None:
             removed[table] = True
         return jsonify(ok=True, tg_id=tg_id, cleared=removed,
                        balance=pts.balance(tg_id))
+
+
+def register_bench(app) -> None:
+    """اختبار موديلات على نفس البرومبت الحقيقي — SETUP_KEY بس."""
+
+    @app.get("/api/chat-bench")
+    def api_chat_bench():
+        key = _setup_key()
+        if not key or request.args.get("key") != key:
+            abort(403)
+        import sys  # noqa: PLC0415
+        ai = sys.modules.get("ai_bot")
+        if ai is None:
+            return jsonify(ok=False, error="ai_bot مش متحمّل"), 503
+        model = (request.args.get("model") or "").strip()
+        text = (request.args.get("text") or "").strip()
+        if not text:
+            return jsonify(ok=False, error="text فاضي"), 400
+        import asyncio as _a  # noqa: PLC0415
+        persona = getattr(ai, "PERSONA", "")
+        msgs = [{"role": "system", "content": persona},
+                {"role": "user", "content": text}]
+        try:
+            reply = _a.run(ai.manager.chat(msgs, model=model or None))
+        except Exception as exc:  # noqa: BLE001
+            return jsonify(ok=False, model=model, error="%s: %s" % (type(exc).__name__, str(exc)[:200]))
+        return jsonify(ok=True, model=model, text=text, reply=(reply or "").strip()[:600])
