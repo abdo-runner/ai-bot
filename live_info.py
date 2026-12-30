@@ -136,8 +136,24 @@ def fetch(query: str, limit: int = 5, budget: float = 4.5) -> dict:
     return {"engine": "none", "items": [], "ms": int((time.time() - started) * 1000)}
 
 
+AR_MONTHS = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
+             "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر")
+
+
+def _short_date(raw: str) -> str:
+    """تاريخ الخبر بصيغة عربية قصيرة: 30 ديسمبر 2026."""
+    if not raw:
+        return ""
+    try:
+        from email.utils import parsedate_to_datetime  # noqa: PLC0415
+        dt = parsedate_to_datetime(raw)
+        return f"{dt.day} {AR_MONTHS[dt.month - 1]} {dt.year}"
+    except Exception:  # noqa: BLE001
+        return raw[:20]
+
+
 def context_block(query: str, today: str = "") -> str:
-    """نص جاهز يتحط في البرومبت كـ«معلومات حيّة»، أو فاضي لو مفيش حاجة."""
+    """بلوك «معلومات حيّة»: عناوين الأخبار بس + تاريخ كل خبر — من غير أي كلام من عندنا."""
     result = fetch(query)
     items = result.get("items") or []
     if not items:
@@ -145,19 +161,17 @@ def context_block(query: str, today: str = "") -> str:
     lines = []
     if today:
         lines.append(f"تاريخ النهاردة: {today}.")
-    lines.append(f"معلومات حيّة اتجابت دلوقتي من {result['engine']} عن: {query}")
+    lines.append(f"عناوين أخبار اتجابت دلوقتي من {result['engine']} عن: {query}")
     for item in items:
-        bits = [item.get("title") or ""]
-        if item.get("snippet"):
-            bits.append(item["snippet"])
-        meta = " — ".join(x for x in (item.get("source"), item.get("date")) if x)
-        lines.append("- " + " | ".join(b for b in bits if b) + (f" ({meta})" if meta else ""))
+        title = (item.get("title") or "").strip()
+        if not title:
+            continue
+        meta = " — ".join(x for x in (_short_date(item.get("date", "")), item.get("source") or "") if x)
+        lines.append(f"- {title}" + (f" ({meta})" if meta else ""))
     lines.append(
-        "قواعد إلزامية: (١) المعلومات دي هي الحاضر — أي اسم نادي أو فريق أو جهة أو رقم فيها هو الصح دلوقتي، "
-        "وممنوع تذكر نادي/جهة قديمة كأنها وضعه الحالي حتى لو ذاكرتك بتقول كده؛ لو ذكرت الماضي قول صريح إنه كان قبل كده. "
-        "(٢) ابدأ بالوضع الحالي من العناوين، وبعدين رأيك. "
-        "(٣) لو المعلومات مش كفاية أو متضاربة، قول إنك مش متأكد ومتخمنش من ذاكرة قديمة. "
-        "(٤) رد قصير: ٣-٤ جمل مصرية، بدون قوائم ولا ترقيم ولا عناوين، زي واحد صاحبه بيسأله. "
-        "(٥) ممنوع تمامًا أي معلومة مش موجودة في السطور اللي فوق: مفيش تواريخ ولا أرقام ولا أسماء "
-        "ولا أحداث من دماغك — لو حاجة مش في البلوك، متقولهاش خالص حتى لو متأكد منها.")
+        "قواعد إلزامية: (١) العناوين دي هي كل اللي تعرفه عن الموضوع — ممنوع تضيف أي معلومة من دماغك، "
+        "وممنوع تذكر ماضي اللاعب أو الفريق أو الجهة أو أي نادي/شركة قديمة، وممنوع أي تاريخ أو رقم مش مكتوب فوق. "
+        "(٢) ابدأ بالوضع الحالي اللي العناوين بتقوله، وبعدين رأيك فيه. "
+        "(٣) لو العناوين مش كفاية عشان تجاوب، قول بصراحة إنك مش متأكد ومتخمنش. "
+        "(٤) رد ٣-٤ جمل مصرية قصيرة، بدون قوائم ولا ترقيم ولا عناوين، زي واحد صاحبه بيسأله.")
     return "\n".join(lines)
