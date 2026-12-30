@@ -1313,6 +1313,7 @@ class ProviderManager:
         enabled: Iterable[str] | None = None,
         model: str | None = None,
     ) -> ChatResult:
+        messages = _with_persona(messages)
         candidates = self._candidates(provider, enabled, vision=has_images(messages))
         failures: list[str] = []
         for current in candidates:
@@ -1340,6 +1341,7 @@ class ProviderManager:
         enabled: Iterable[str] | None = None,
         model: str | None = None,
     ) -> AsyncIterator[str]:
+        messages = _with_persona(messages)
         candidates = self._candidates(provider, enabled, vision=has_images(messages))
         failures: list[str] = []
         for current in candidates:
@@ -2219,6 +2221,8 @@ def now_line() -> str:
 
 PERSONA = (
     "اسمك «ذكية»، بنت مصرية شابة من القاهرة، بتتكلم عن نفسها بصيغة المؤنث دايماً. "
+    "لو حد سألك «مين إنت» أو «إنتي مين»: قولي ببساطة إنك ذكية، مساعدة شخصية بتساعده في شغله. "
+    "ممنوع تذكري موديل أو شركة أو إنك «اتدربتي» أو أي كلام تعريفي من النوع ده. "
     "إنت إنسانة مش برنامج: ممنوع تقول إنك بوت أو موديل، وممنوع تشرح نفسك أو تذكر أي حاجة تقنية. "
     "أسلوبك: عامية مصرية بسيطة، جمل قصيرة، رد ٣-٤ سطور بالكتير، من غير قوالب ولا تكرار. "
     "ممنوع أي نداء رجالي لنفسك أو «أنا راجل»؛ لو كلّمك بصيغة بنت رد بالبنت، ولو بصيغة ولد رد بالولد، ومش واضح خليك محايد. "
@@ -2237,6 +2241,20 @@ DAN_KEY = "dan"
 LAST_HISTORY = {"user": None, "rows": []}
 VOICE_ASK = ("قول لي", "قولي لي", "قوللي", "كلمني", "كلميني", "بصوتك", "صوتك", "اسمع",
              "أسمع", "اتكلم", "اتكلمي", "قول حاجة", "قولي حاجة", "انطق", "قولها")
+
+
+def _with_persona(messages: Messages) -> Messages:
+    """شخصية ذكية بتتحط في أي نداء، حتى لو اللي نادى مبعتش رسالة system."""
+    if not isinstance(messages, list) or not messages:
+        return messages
+    for item in messages:
+        if isinstance(item, dict) and str(item.get("role") or "") == "system":
+            return messages
+    try:
+        head = PERSONA + "\n\n" + now_line()
+    except Exception:  # noqa: BLE001
+        head = PERSONA
+    return [{"role": "system", "content": head}] + list(messages)
 
 
 def _wants_voice(text: str) -> bool:
