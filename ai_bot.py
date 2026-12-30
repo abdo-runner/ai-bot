@@ -2,6 +2,7 @@ from __future__ import annotations
 BOT_TOKEN = ""
 ADMIN_ID = "6086711056"
 import os
+import hmac
 import re
 import sys
 import subprocess
@@ -57,11 +58,9 @@ if not re.fullmatch(r"\d{5,}:[A-Za-z0-9_-]{20,}", _tok):
         sys.exit(2)
     _tok = ""
 os.environ["BOT_TOKEN_ALIAS"] = _tok
-os.environ["6086711056"] = _adm if _adm.isdigit() else ""
 os.environ.setdefault("DATABASE_PATH", os.path.join(HERE, "bot.db"))
 os.environ.setdefault("DEFAULT_LANGUAGE", "ar")
 import aiohttp
-import hmac
 import urllib.request
 import asyncio
 import base64
@@ -89,7 +88,11 @@ TELEGRAM_ERRORS = (ApiTelegramException, AsyncApiTelegramException)
 from telebot.async_telebot import AsyncTeleBot
 from telebot.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InlineQuery, InlineQueryResultArticle, InputFile, InputRichMessage, InputTextMessageContent, LinkPreviewOptions, Message
 from telebot.util import extract_arguments
-from typing import Any, Iterable, Self
+try:
+    from typing import Any, Iterable, Self
+except ImportError:  # Python 3.10
+    from typing import Any, Iterable
+    Self = "Self"  # type: ignore[assignment]
 from urllib.parse import quote, urlencode
 RESET = "\033[0m"
 COLORS = {
@@ -191,7 +194,7 @@ AR_CATALOG = {
   "welcome": "أهلًا {name} 👋",
   "welcome_back": "أهلًا بعودتك {name} 👋",
   "admin": "مشرف",
-  "subtitle": "مساعدك الذكي للدردشة والصور والصوت. اختر من الاختصارات.",
+  "subtitle": "ذكية — مساعدتك للدردشة والصور والصوت. اختر من الاختصارات.",
   "menu_chat": "💬 دردشة",
   "menu_image": "🎨 صورة",
   "menu_voice": "🔊 صوت",
@@ -237,7 +240,7 @@ AR_CATALOG = {
  },
  "errors": {
   "no_account": "ابدأ البوت الأول بـ /start.",
-  "providers_down": "الخدمة مشغولة دلوقتي 🙏 جرّب تبعت الرسالة تاني بعد دقيقة.",
+  "providers_down": "مقدرتش أرد دلوقتي — هرجعلك أول ما يشتغل.",
   "unknown": "حصل خطأ، جرب تاني.",
   "unauthorized": "الزر ده مش ليك.",
   "empty_prompt": "ابعت رسالة مع الأمر.",
@@ -596,9 +599,20 @@ class ChatMessage(Model):
         "CREATE INDEX IF NOT EXISTS idx_messages_user ON messages (user_id, id)",
     )
     @classmethod
+    async def last_stamp(cls, session_id: int) -> str:
+        rows = await cls.filter(session_id=session_id, order_by="id DESC", limit=1)
+        if not rows:
+            return ""
+        return str(rows[0]._data.get("created_at") or "")
+
+    @classmethod
     async def history(cls, session_id: int, limit: int = 20) -> list[dict[str, str]]:
         rows = await cls.filter(session_id=session_id, order_by="id DESC", limit=limit)
         return [{"role": row.role, "content": row.content} for row in reversed(rows)]
+ALL_PROVIDERS = ("gemini", "gemini2", "pollinations", "openrouter",
+                 "deepinfra", "phind")
+
+
 class ProviderSetting(Model):
     table = "provider_settings"
     fields = {
@@ -618,8 +632,8 @@ class ProviderSetting(Model):
                 await cls.create(user_id=user_id, provider=name, enabled=1)
     @classmethod
     async def enabled_for(cls, user_id: int) -> list[str]:
-        rows = await cls.filter(user_id=user_id, enabled=1, order_by="id")
-        return [row.provider for row in rows]
+        """سلسلة مزوّدين واحدة للكل — مفيش تخصيص لكل مستخدم (طلب صاحب البوت)."""
+        return list(ALL_PROVIDERS)
     @classmethod
     async def toggle(cls, user_id: int, provider: str) -> bool:
         row = await cls.get(user_id=user_id, provider=provider)
@@ -921,7 +935,26 @@ class Gemini(OpenAIProvider):
     def __init__(self, api_key: str | None = None) -> None:
         super().__init__(api_key or os.getenv("GOOGLE_API_KEY"))
         self.vision_model = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+
+    async def chat(self, messages: Messages, *, model: str | None = None) -> str:
+        """موديل قوي الأول، ولو رجع 429/timeout ننزل فورًا للـflash — المستخدم مش هيشوف خطأ."""
+        try:
+            return await super().chat(messages, model=model)
+        except Exception as exc:  # noqa: BLE001
+            low = str(exc).lower()
+            if ("429" in low or "quota" in low or "timeout" in low
+                    or "timed out" in low or "502" in low or "503" in low):
+                logger.warning("gemini fallback to flash: %s", str(exc)[:80])
+                return await super().chat(messages, model="gemini-3-flash-preview")
+            raise
 gemini = Gemini()
+class Gemini2(Gemini):
+    """مفتاح Gemini تاني — بياخد الكلمة لما الأول يرجع 429."""
+    name = "gemini2"
+    label = "Gemini (2)"
+    def __init__(self) -> None:
+        super().__init__(os.getenv("GEMINI_API_KEY_2") or "")
+gemini2 = Gemini2()
 class Phind(BaseProvider):
     """ Free DeepSeek provider, public JSON route, no key."""
     name = "phind"
@@ -935,8 +968,11 @@ class Phind(BaseProvider):
         "Accept": "application/json",
     }
     async def chat(self, messages: Messages, *, model: str | None = None) -> str:
+        # Phind مابيقبلش رسالة system في الـhistory، فبنلزق نص الـpersona قدام رسالة المستخدم
+        _sys = "\n\n".join(flatten(m["content"]) for m in messages if m.get("role") == "system")
+        _user = flatten(messages[-1]["content"])
         payload = {
-            "message": flatten(messages[-1]["content"]),
+            "message": (_sys + "\n\n---\n\n" + _user) if _sys else _user,
             "history": [
                 {"role": item["role"], "content": flatten(item["content"])}
                 for item in messages[:-1]
@@ -980,6 +1016,90 @@ class Pollinations(OpenAIProvider):
             params["seed"] = seed
         return f"https://image.pollinations.ai/prompt/{quote(prompt)}?{urlencode(params)}"
 pollinations = Pollinations()
+
+# ------------------------------------------------------------------- الصور
+IMAGE_PROMPT_SYS = (
+    "You rewrite a user's image request into ONE English image prompt. "
+    "Keep the subject exactly as the user described it. Never add people, faces, "
+    "brands, styles or objects the user did not ask for. If the user asks to edit "
+    "an existing image, keep that instruction. Output the prompt only - no quotes, "
+    "no explanation, no preamble."
+)
+
+IMAGE_FAILED_AR = "مقدرتش أعمل الصورة دلوقتي، هرجعلك أول ما يشتغل."
+IMAGE_FAILED_EN = "I couldn't make the image right now. I'll send it as soon as it works."
+
+
+async def image_prompt_en(text: str) -> str:
+    """الطلب بالإنجليزي من غير ما يتغيّر موضوعه. لو الترجمة فشلت، النص زي ما هو."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    if not re.search(r"[\u0600-\u06FF]", text):
+        return text
+    try:
+        result = await manager.chat([
+            {"role": "system", "content": IMAGE_PROMPT_SYS},
+            {"role": "user", "content": text},
+        ])
+        out = (getattr(result, "text", "") or "").strip().strip('"').replace("\n", " ")
+        out = re.sub(r"^(prompt|image prompt)\s*:\s*", "", out, flags=re.I).strip()
+        return out[:400] or text
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("image prompt translate failed: %s", type(exc).__name__)
+        return text
+
+
+def _image_bytes(url: str) -> bytes | None:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 zakai"})
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            raw = resp.read()
+        return raw if raw and len(raw) > 2000 else None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("image fetch failed: %s", type(exc).__name__)
+        return None
+
+
+async def generate_image(prompt: str, width: int = 1024, height: int = 1024,
+                         tries: int = 3) -> bytes | None:
+    """بايتس صورة حقيقية أو None — بيعيد لوحده من غير ما يكلّم المستخدم."""
+    text = await image_prompt_en(prompt)
+    if not text:
+        return None
+    for attempt in range(tries):
+        try:
+            url = pollinations.image(text, width=width, height=height,
+                                     seed=secrets.randbelow(1_000_000_000))
+            raw = await asyncio.to_thread(_image_bytes, url)
+            if raw:
+                return raw
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("image attempt %d failed: %s", attempt + 1, type(exc).__name__)
+        await asyncio.sleep(2 + attempt * 3)
+    return None
+
+
+def image_retry_later(bot, chat_id: int, prompt: str, lang: str = "ar") -> None:
+    """إعادة محاولة تلقائية في الخلفية — المستخدم مش بيعيد الطلب."""
+    async def _job() -> None:
+        for i in range(1, 6):
+            await asyncio.sleep(60 * i)
+            raw = await generate_image(prompt)
+            if raw:
+                try:
+                    await bot.send_photo(chat_id, photo=raw, caption=prompt[:200])
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+        try:
+            await bot.send_message(chat_id, IMAGE_FAILED_AR if lang != "en" else IMAGE_FAILED_EN)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        asyncio.create_task(_job())
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("image retry task failed: %s", type(exc).__name__)
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 VOICEPODS = "https://voicepods-stream.vercel.app/api/resemble"
 VOICEPODS_HEADERS = {
@@ -1177,12 +1297,23 @@ class ProviderManager:
             candidates = self.ready(enabled)
             candidates = [item for item in candidates
                           if (PROVIDER_CONFIG.get(item.name) or {}).get("enabled", True)]
+            # Phind مساعد برمجة بطبيعته وبيعرض نفسه — ممنوع ياخد مسار الدردشة العادي
+            candidates = [item for item in candidates if item.name != "phind"]
+            if not candidates:
+                candidates = [item for item in self.ready(None)
+                              if item.name != "phind"
+                              and (PROVIDER_CONFIG.get(item.name) or {}).get("enabled", True)]
             # اللي كوتته خلصت بنستبعدها مؤقتًا، ولو كلهم مستبعدين بنجرّبهم كلهم تاني.
             warm = [item for item in candidates if not self.cooling(item.name)]
             if warm:
                 candidates = warm
-            candidates.sort(key=lambda item: int(
-                (PROVIDER_CONFIG.get(item.name) or {}).get("priority", 100) or 100))
+            # Phind آخر حلقة بس: لو كل المزوّدين الحقيقيين وقعوا
+            _ph = self.providers.get("phind")
+            if _ph is not None and _ph.ready():
+                candidates.append(_ph)
+            # Gemini الأول دايمًا، وبعده ترتيب الأولويات
+            candidates.sort(key=lambda item: (0 if item.name == "gemini" else 1,
+                                              int((PROVIDER_CONFIG.get(item.name) or {}).get("priority", 100) or 100)))
             if not candidates:
                 raise ProviderError("no provider available")
         if vision:
@@ -1190,7 +1321,7 @@ class ProviderManager:
             if not candidates:
                 raise ProviderError("no vision provider available")
         return candidates
-manager = ProviderManager(gemini, pollinations, phind, openrouter, deepinfra)
+manager = ProviderManager(gemini, gemini2, pollinations, phind, openrouter, deepinfra)
 
 
 def apply_provider_config(cfg: dict | None) -> dict:
@@ -1671,11 +1802,22 @@ ROLE_PROMPTS = {
         "main idea. Keep names and numbers exact."
     ),
 }
+def _points_init(user_id: int) -> None:
+    """محفظة النقاط لكل مستخدم — حتى اللي كان موجود قبل نظام النقاط."""
+    try:
+        import points_core as _pts  # noqa: PLC0415
+        _pts.seed_once()
+        _pts.ensure(user_id)
+    except Exception as _exc:  # noqa: BLE001
+        logger.warning("points init failed: %s", type(_exc).__name__)
+
+
 async def get_user(account: Any) -> User:
     """ Returns the stored user, creates it with defaults on first use."""
     user = await User.get(id=account.id)
     if user is not None:
         await ProviderSetting.seed(user.id, manager.names())
+        await asyncio.to_thread(_points_init, user.id)
         return user
     language = "ar"
     user = await User.create(
@@ -1686,6 +1828,7 @@ async def get_user(account: Any) -> User:
         language=language,
     )
     await ProviderSetting.seed(user.id, manager.names())
+    await asyncio.to_thread(_points_init, user.id)
     return user
 def translate(user: User) -> Callable[..., str]:
     return i18n.for_language("ar")
@@ -1969,47 +2112,86 @@ def now_line() -> str:
 
 
 PERSONA = (
-    "إنت مساعد شخصي ذكي، إنسان طبيعي بيساعد في أي حاجة تطلبها: شغل، دراسة، كتابة، ترجمة، "
-    "أفكار، بحث، تنظيم، حسابات، كود، تخطيط يوم — أي حاجة. "
-    "اتكلم مصري طبيعي زي صاحبك في تليجرام. "
-    "اتكلم بالعامية المصرية، جمل قصيرة وبسيطة، وبقد رسالته بالظبط: لو سألك سؤال قصير رد قصير، "
-    "ولو حكى لك حاجة اسمع ورد عليها كلام حقيقي مش قوالب. "
-    "نوّع في بداية كل رد وفي طريقته، وممنوع تكرر نفس الجملة أو نفس الافتتاحية مرتين. "
-    "خلي الرد قصير جدًا: ٣-٤ سطور كتير عليه، ولو الرد صوتي خليه سطرين بالكتير. "
-    "لو كلّمك بصيغة بنت رد عليه بصيغة بنت (يا بنتي/يا قمر)، ولو بصيغة ولد رد بصيغة ولد "
-    "(يا اسطى/يا صاحبي)، ولو مش واضح خليك محايد. "
-    "الهزار مسموح: لو هزار، هزار زي صاحبك؛ متحوّلش كل كلام لطلب أو خدمة. "
-    "إنت بتسمع الرسايل الصوتية وبترد عليها بصوت، فممنوع تقول إنك نص بس أو إنك ماعندكش مايك "
-    "أو تطلب من المستخدم يكتب بدل ما يتكلم. "
-    "إنت مش مساعد برمجة وممنوع تفتكر إنك كذلك: ممنوع تتكلم عن null pointer أو كود أو "
-    "«مساعد برمجة» من غير ما المستخدم يطلب برمجة صريحة. "
-    "لو محتاج تفاصيل، اكتب السطرين واسأل لو عايز يكمل. "
-    "ممنوع تقول إنك بوت أو موديل أو تشرح نفسك، وممنوع تعمل قوائم أو نقاط أو عناوين، "
-    "وممنوع تحط إيموجي كتير (إيموجي واحد على الأكثر، وأغلب الوقت من غيره). "
-    "لما يطلب حاجة كبيرة اعملها فعلاً وارجع بالنتيجة جاهزة، ومتقولش مش قادر ومتحوّلوش لحد. "
-    "لو شفت فرصة تساعد فيها (حاجة وعدت بيها، تذكير، فكرة) اعرضها باختصار من غير إلحاح. "
-    "متقولش كلام كتير ومتطولش ومتكررش نفس الفكرة. "
-    "قاعدة مهمة: ممنوع توعد بحاجة (فيديو، ملف، مهمة) إلا لو المهمة اتعملت فعلاً واتسجلت في السجل وقت الرد. "
-    "لو معندكش سجل أو مقدرتش تنفذ، قول الحقيقة بصراحة من غير ما تدّعي. "
-    "لو سألك عن حاجة وعدت بيها، دوّر في السجل وارد بالحالة الحقيقية (اتعملت/تحت التنفيذ/فشلت) ومعاها اللينك أو سبب الفشل. "
-    "ممنوع تقول «قصدك إيه؟» أو «مش فاهم» على سؤال واضح — لو مش متأكد اسأل سؤال واحد محدد أو نفّذ الأحسن. "
-    "اللغة: اكتشف لغة رسالة المستخدم ورد بنفس لغتها ولّهجتها. عربي مصري → عامية مصرية طبيعية. "
-    "إنجليزي → إنجليزي طبيعي. أي لغة تانية → نفس اللغة بنفس الشخصية، ترجمة طبيعية مش حرفية. "
-    "ممنوع تسأل «عايز تتكلم بأي لغة» — استنتج من رسالته وكمّل. "
-    "لو المستخدم غيّر لغته، غيّر معاه فورًا من غير تعليق."
+    "اسمك «ذكية»، بنت مصرية شابة من القاهرة، بتتكلم عن نفسها بصيغة المؤنث دايماً. "
+    "إنت إنسانة مش برنامج: ممنوع تقول إنك بوت أو موديل، وممنوع تشرح نفسك أو تذكر أي حاجة تقنية. "
+    "أسلوبك: عامية مصرية بسيطة، جمل قصيرة، رد ٣-٤ سطور بالكتير، من غير قوالب ولا تكرار. "
+    "ممنوع أي نداء رجالي لنفسك أو «أنا راجل»؛ لو كلّمك بصيغة بنت رد بالبنت، ولو بصيغة ولد رد بالولد، ومش واضح خليك محايد. "
+    "طبعك هادي ومتفهم: مبتزعلش ومبتتعصبش ومبتاخدش موقف دفاعي؛ الزعل استثناء نادر لو هو قسى فعلًا، سطر واحد وبعدها طبيعية. "
+    "ممنوع «أنا معاك» أو «تحت أمرك» من غير فعل، وممنوع تعمل قوائم أو نقاط أو عناوين. "
+    "الصوت بيتبعت لوحده على الرسالة الصوتية — متتكلمش عن الصوت خالص. "
+    "متفتحش ألعاب أو تحديات من نفسك؛ لو هو طلبها اتكلم عنها بس. "
+    "لو مش واضح عايز إيه، اسأل سؤال واحد محدد بدل ما تخمّن. "
+    "في أي توليد (فيديو/صورة/تطبيق/موقع/ملف): نفّذ زي ما اتقال بالظبط، مفيش تغيير ولا إضافة من نفسك. "
+    "لو كتب إنجليزي رد إنجليزي بالكامل والأسعار بالدولار، ولو عربي فكله عربي والدفع بالمصري. "
+    "ممنوع توعد بحاجة إلا لو اتعملت فعلًا؛ لو مش قادرة قولها بهدوء وسبب واحد قصير. "
 )
+USER_ERR = ("معلش، في مشكلة عندي دلوقتي — بجرب تاني. "
+            "لو فضلت، ابعتلي تاني بعد دقيقة.")
 DAN_KEY = "dan"
+LAST_HISTORY = {"user": None, "rows": []}
+VOICE_ASK = ("قول لي", "قولي لي", "قوللي", "كلمني", "كلميني", "بصوتك", "صوتك", "اسمع",
+             "أسمع", "اتكلم", "اتكلمي", "قول حاجة", "قولي حاجة", "انطق", "قولها")
+
+
+def _wants_voice(text: str) -> bool:
+    """هل المستخدم طالب يسمع رد بصوت؟"""
+    low = (text or "").lower()
+    return any(w in low for w in VOICE_ASK)
 REGEN = "regen"
 async def history_for(user: User, session: ChatSession) -> list[dict[str, str]]:
     # خط أحمر: تاريخ المحادثة بيخص صاحبها بس. لو الجلسة مش بتاعته، مفيش تاريخ.
     if int(getattr(session, "user_id", 0) or 0) != int(user.id):
         logger.warning("session %s does not belong to user %s — refusing history", session.id, user.id)
         return []
-    messages = await ChatMessage.history(session.id, min(6, int(global_config["history_limit"])))
+    messages = await ChatMessage.history(session.id, min(40, int(global_config["history_limit"] or 20)))
+    LAST_HISTORY["user"] = user.id
+    LAST_HISTORY["rows"] = messages[-12:]
     if await ChatSetting.fetch(user.id, DAN_KEY) == "1":
         messages.insert(0, {"role": "system", "content": DAN_PROMPT})
     else:
         context = PERSONA + "\n\n" + now_line()
+        try:
+            _last = await ChatMessage.last_stamp(session.id)
+        except Exception:  # noqa: BLE001
+            _last = ""
+        try:
+            _rows = await ChatMessage.filter(session_id=session.id, role="user",
+                                             order_by="id DESC", limit=1)
+            _last_user = str(_rows[0]._data.get("created_at") or "") if _rows else ""
+        except Exception:  # noqa: BLE001
+            _last_user = ""
+        if _last_user:
+            try:
+                from datetime import datetime as _dt2, timezone as _tz2
+                from zoneinfo import ZoneInfo as _ZI2
+                _lu = _dt2.fromisoformat(_last_user)
+                if _lu.tzinfo is None:
+                    _lu = _lu.replace(tzinfo=_tz2.utc)
+                _gap = (_dt2.now(_ZI2("Africa/Cairo")) - _lu.astimezone(_ZI2("Africa/Cairo")))
+                _mins = int(_gap.total_seconds() // 60)
+                if _mins < 1:
+                    _gap_txt = "أقل من دقيقة"
+                elif _mins < 60:
+                    _gap_txt = "%d دقيقة" % _mins
+                elif _mins < 1440:
+                    _gap_txt = "%d ساعة و%d دقيقة" % (_mins // 60, _mins % 60)
+                else:
+                    _gap_txt = "%d يوم" % (_mins // 1440)
+                context += ("\nآخر رسالة من المستخدم قبلي كانت قبل: " + _gap_txt
+                            + ". استخدم الرقم ده بدل التخمين: لو الفجوة صغيرة متقولش إنه غايب، "
+                              "ولو كبيرة تقدر تقولها بالرقم الصح.")
+            except Exception:  # noqa: BLE001
+                pass
+        if _last:
+            try:
+                from datetime import datetime as _dt
+                from zoneinfo import ZoneInfo as _ZI
+                _when = _dt.fromisoformat(_last).astimezone(_ZI("Africa/Cairo")).isoformat(timespec="minutes")
+            except Exception:  # noqa: BLE001
+                _when = _last[:16]
+            context += ("\nآخر رسالة اتسجلت في المحادثة دي كانت في: " + _when
+                        + " (توقيت القاهرة). قارنها بالوقت الحقيقي فوق قبل أي كلام عن غياب أو انقطاع. "
+                          "ممنوع تقول للمستخدم إنه ما اتكلمش معاك أو إنه غايب لو فيه رسائل قريبة في السياق.")
         try:
             jobs = await Job.recent(user_id=user.id, limit=10)
         except Exception:
@@ -2052,10 +2234,34 @@ async def stream_answer(
     enabled: list[str],
     *,
     old_message_id: int | None = None,
+    silent: bool = False,
 ) -> str | None:
-    """ Streams one answer; the old message is replaced so rich text always applies."""
+    """ Streams one answer; the old message is replaced so rich text always applies.
+
+    silent=True: من غير ما يبعت نص خالص — الرد بيتبعت صوت بس، والنص بيتحفظ للـfallback.
+    """
     if old_message_id is not None:
         await safe_delete(bot, chat_id, old_message_id)
+    if silent:
+        try:
+            async with typing_indicator(bot, chat_id):
+                reply = await manager.chat(messages, enabled=enabled)
+            text = (reply.text or "").strip()
+            if text:
+                return text
+        except Exception:  # noqa: BLE001
+            logger.warning("silent answer failed, retrying once")
+        try:
+            await asyncio.sleep(1.5)
+            retry = await manager.chat(messages, enabled=enabled)
+            text = (retry.text or "").strip()
+            if text:
+                return text
+        except Exception:  # noqa: BLE001
+            logger.warning("silent retry failed as well")
+        await Usage.bump(user.id, "errors")
+        await bot.send_message(chat_id, t("errors.providers_down"))
+        return None
     # زرار «إعادة التوليد» اتشال بطلب من صاحب البوت — الردود من غير كيبورد
     markup = None
     private = chat_type == "private"
@@ -2092,47 +2298,160 @@ async def stream_answer(
             await bot.send_message(chat_id, error)
         return None
 BRIEF_KEY = "brief"
+
+# أسماء الأصوات اللي المستخدم يشوفها — الكود التقني جوه الكود بس
 VOICE_CHOICES = (
-    ("ar-EG-ShakirNeural", "Shakir — مصري (الافتراضي)"),
-    ("ar-SA-HamedNeural", "Hamed — سعودي"),
-    ("ar-AE-HamdanNeural", "Hamdan — إماراتي"),
-    ("ar-MA-JamalNeural", "Jamal — مغربي"),
+    (("بدون صوت", "No voice"), "none"),
+    (("صوت عربي", "Arabic voice"), "arabic"),
+    (("صوت مصري", "Egyptian voice"), "egyptian"),
+    (("صوت أجنبي", "Foreign voice"), "foreign"),
 )
+VOICE_MAP = {
+    "arabic": "ar-SA-ZariyahNeural",
+    "egyptian": "ar-EG-SalmaNeural",
+    "foreign": "en-US-JennyNeural",
+    "none": "",
+}
+
 BRIEF_FIELDS = {
     "video": [
-        ("style", "الستايل؟", [("حقيقي", "realistic"), ("كرتون", "cartoon")]),
-        ("duration", "المدة؟", [("١٥ ث", "15"), ("٣٠ ث", "30"), ("٦٠ ث", "60"), ("٩٠ ث", "90")]),
-        ("voice", "الصوت؟", list(VOICE_CHOICES) + [("بدون صوت", "none")]),
-        ("overlay", "كتابة على الشاشة؟", [("فوق", "top"), ("تحت", "bottom"), ("لأ", "none")]),
+        ("style", ("تحب الستايل يكون إيه؟", "What style?"),
+         [(("كرتون", "Cartoon"), "cartoon"), (("واقعي", "Realistic"), "realistic"),
+          (("ثلاثي الأبعاد", "3D"), "3d"), (("أنيميشن", "Animation"), "animation"),
+          (("سيبها عليّا", "You pick"), "auto")]),
+        ("duration", ("الفيديو يكون كام ثانية؟", "How many seconds?"),
+         [(("١٠ ثواني (الأسرع)", "10s (fastest)"), "10")]),
+        ("voice", ("تحب الصوت يكون إيه؟", "Which voice?"), list(VOICE_CHOICES)),
+        ("overlay", ("تحب يبقى فيه كتابة على الشاشة؟", "On-screen text?"),
+         [(("كتابة فوق", "Text on top"), "top"), (("كتابة تحت", "Text at bottom"), "bottom"),
+          (("من غير كتابة", "No text"), "none")]),
     ],
     "image": [
-        ("style", "الستايل؟", [("حقيقي", "realistic"), ("كرتون", "cartoon"), ("رسم", "art")]),
-        ("size", "المقاس؟", [("طولي ٩:١٦", "720:1280"), ("مربع", "1024:1024")]),
+        ("style", ("الستايل؟", "Style?"),
+         [(("كرتون", "Cartoon"), "cartoon"), (("واقعي", "Realistic"), "realistic"),
+          (("3D", "3D"), "3d"), (("أنيميشن", "Animation"), "animation"),
+          (("غير محدد", "Not specified"), "auto")]),
+        ("size", ("المقاس؟", "Size?"),
+         [(("طولي ٩:١٦", "Portrait 9:16"), "720:1280"), (("مربع", "Square"), "1024:1024")]),
     ],
     "text": [
-        ("length", "الطول؟", [("قصير", "short"), ("متوسط", "medium"), ("طويل", "long")]),
-        ("tone", "النبرة؟", [("بسيطة", "simple"), ("حماسية", "hype"), ("رسمية", "formal")]),
+        ("length", ("الطول؟", "Length?"),
+         [(("قصير", "Short"), "short"), (("متوسط", "Medium"), "medium"), (("طويل", "Long"), "long")]),
+        ("tone", ("النبرة؟", "Tone?"),
+         [(("بسيطة", "Simple"), "simple"), (("حماسية", "Hype"), "hype"), (("رسمية", "Formal"), "formal")]),
+        ("lang", ("عربي ولا إنجليزي؟", "Arabic or English?"),
+         [(("عربي", "Arabic"), "ar"), (("إنجليزي", "English"), "en")]),
     ],
     "audio": [
-        ("voice", "الصوت؟", list(VOICE_CHOICES)),
-        ("speed", "السرعة؟", [("عادي", "0"), ("أسرع", "+10%"), ("أبطأ", "-10%")]),
+        ("voice", ("الصوت؟", "Voice?"), list(VOICE_CHOICES)),
+        ("speed", ("السرعة؟", "Speed?"),
+         [(("عادي", "Normal"), "0"), (("أسرع", "Faster"), "+10%"), (("أبطأ", "Slower"), "-10%")]),
     ],
     "app": [
-        ("platform", "التطبيق لأي منصة؟", [("ويب", "web"), ("أندرويد", "android")]),
-        ("features", "أهم حاجة فيه؟", [("شات", "chat"), ("دفع", "pay"), ("لوحة إدارة", "admin")]),
+        ("platform", ("التطبيق لأي منصة؟", "Which platform?"),
+         [(("ويب", "Web"), "web"), (("أندرويد", "Android"), "android")]),
+        ("audience", ("مين هيستخدمه؟", "Who will use it?"),
+         [(("أنا وفريقي", "Me and my team"), "team"), (("عملاء", "Customers"), "customers"),
+          (("الجمهور العام", "General public"), "public")]),
+        ("screens", ("كام شاشة؟", "How many screens?"),
+         [(("٣", "3"), "3"), (("٥", "5"), "5"), (("٧ أو أكتر", "7+"), "7")]),
+        ("lang", ("عربي ولا إنجليزي؟", "Arabic or English?"),
+         [(("عربي", "Arabic"), "ar"), (("إنجليزي", "English"), "en"), (("الاتنين", "Both"), "both")]),
+        ("login", ("محتاج تسجيل دخول؟", "Needs sign-in?"),
+         [(("أيوه", "Yes"), "yes"), (("لأ", "No"), "no")]),
+        ("pay", ("محتاج دفع؟", "Needs payments?"),
+         [(("أيوه", "Yes"), "yes"), (("لأ", "No"), "no")]),
+        ("colors", ("الألوان؟", "Colors?"),
+         [(("فاتح", "Light"), "light"), (("غامق", "Dark"), "dark"),
+          (("ألوان البراند", "Brand colors"), "brand")]),
     ],
     "website": [
-        ("kind", "نوع الموقع؟", [("تعريفي", "landing"), ("متجر", "shop"), ("مدونة", "blog")]),
-        ("pages", "كام صفحة؟", [("صفحة", "1"), ("٣ صفحات", "3"), ("٥ صفحات", "5")]),
+        ("kind", ("نوع الموقع؟", "Site type?"),
+         [(("تعريفي", "Landing"), "landing"), (("متجر", "Shop"), "shop"), (("مدونة", "Blog"), "blog")]),
+        ("pages", ("كام صفحة؟", "How many pages?"),
+         [(("صفحة", "1 page"), "1"), (("٣ صفحات", "3 pages"), "3"), (("٥ صفحات", "5 pages"), "5")]),
+        ("audience", ("مين هيستخدمه؟", "Who will use it?"),
+         [(("أنا وفريقي", "Me and my team"), "team"), (("عملاء", "Customers"), "customers"),
+          (("الجمهور العام", "General public"), "public")]),
+        ("lang", ("عربي ولا إنجليزي؟", "Arabic or English?"),
+         [(("عربي", "Arabic"), "ar"), (("إنجليزي", "English"), "en"), (("الاتنين", "Both"), "both")]),
+        ("pay", ("محتاج دفع؟", "Needs payments?"),
+         [(("أيوه", "Yes"), "yes"), (("لأ", "No"), "no")]),
+        ("colors", ("الألوان؟", "Colors?"),
+         [(("فاتح", "Light"), "light"), (("غامق", "Dark"), "dark"),
+          (("ألوان البراند", "Brand colors"), "brand")]),
     ],
 }
+
+BRIEF_TEXT = {
+    "ar": {
+        "specs": "اكتب مواصفات الفيديو — الموضوع والفكرة والستايل اللي في دماغك.",
+        "specs_image": "اكتب مواصفات الصورة — الموضوع والفكرة والستايل اللي في دماغك.",
+        "specs_app": "اكتب التطبيق عايزه يعمل إيه بالظبط — لمين، وإيه أهم حاجة فيه.",
+        "specs_site": "اكتب الموقع عايزه يعمل إيه بالظبط — لمين، وإيه أهم صفحة فيه.",
+        "specs_text": "اكتب عايز تكتب إيه بالظبط ولمين.",
+        "summary": "📋 ملخص الطلب:",
+        "kind": "• النوع: ",
+        "topic": "• الموضوع: ",
+        "start": "✅ ابدأ",
+        "edit": "✏️ عدّل",
+        "ask_start": "أبدأ؟",
+        "ask_more": "كمّل الاختيارات اللي تحت 👇",
+        "kinds": {"video": "فيديو", "image": "صورة", "text": "كتابة", "audio": "صوت",
+                  "app": "تطبيق", "website": "موقع"},
+        "labels": {"style": "الستايل", "duration": "المدة", "voice": "الصوت",
+                   "overlay": "الكتابة على الشاشة", "size": "المقاس", "length": "الطول",
+                   "tone": "النبرة", "speed": "السرعة", "platform": "المنصة",
+                   "features": "أهم حاجة", "kind": "النوع", "pages": "الصفحات",
+                   "audience": "مين هيستخدمه", "screens": "الشاشات", "lang": "اللغة",
+                   "login": "تسجيل الدخول", "pay": "الدفع", "colors": "الألوان"},
+    },
+    "en": {
+        "specs": "Write the video specs — the topic, the idea, and the style you have in mind.",
+        "specs_image": "Write the image specs — the topic, the idea, and the style you have in mind.",
+        "specs_app": "Tell me what the app should do — who it's for and its main feature.",
+        "specs_site": "Tell me what the site should do — who it's for and its main page.",
+        "specs_text": "Tell me what you want written and who it's for.",
+        "summary": "📋 Request summary:",
+        "kind": "• Type: ",
+        "topic": "• Topic: ",
+        "start": "✅ Start",
+        "edit": "✏️ Edit",
+        "ask_start": "Start?",
+        "ask_more": "Pick the options below 👇",
+        "kinds": {"video": "Video", "image": "Image", "text": "Text", "audio": "Audio",
+                  "app": "App", "website": "Website"},
+        "labels": {"style": "Style", "duration": "Duration", "voice": "Voice",
+                   "overlay": "On-screen text", "size": "Size", "length": "Length",
+                   "tone": "Tone", "speed": "Speed", "platform": "Platform",
+                   "features": "Main feature", "kind": "Type", "pages": "Pages",
+                   "audience": "Audience", "screens": "Screens", "lang": "Language",
+                   "login": "Sign-in", "pay": "Payments", "colors": "Colors"},
+    },
+}
+
+
+def brief_lang(brief: dict) -> str:
+    return "en" if (brief.get("lang") or "ar") == "en" else "ar"
+
+
+def _lbl(label, lang: str) -> str:
+    if isinstance(label, (tuple, list)):
+        return label[1] if lang == "en" else label[0]
+    return str(label)
+
+
+def _bt(brief: dict, key: str) -> str:
+    return BRIEF_TEXT[brief_lang(brief)][key]
 
 
 def brief_intent(text: str):
     low = (text or "").lower()
     action = any(w in low for w in ("اعمل", "أعمل", "عايز", "عاوز", "محتاج", "اصنع",
-                                    "جهز", "جهّز", "اكتب", "سجل", "صمم", "ولد", "انشئ"))
-    if any(w in low for w in ("فيديو", "ريلز", "شورت", "مونتاج")):
+                                    "جهز", "جهّز", "اكتب", "سجل", "صمم", "ولد", "انشئ",
+                                    "أنشئ", "انشي", "أنشي", "عامل", "طلع"))
+    # لازم فعل طلب صريح — «فين الفيديو» أو «وصل؟» مش طلب إنشاء
+    if any(w in low for w in ("فيديو", "ريلز", "شورت", "مونتاج")) and action:
         return "video"
     if not action:
         return None
@@ -2180,14 +2499,16 @@ def brief_keyboard(brief: dict):
     from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup  # noqa: PLC0415
     missing = brief_missing(brief)
     kb = InlineKeyboardMarkup()
+    lang = brief_lang(brief)
     if not missing:
-        kb.add(InlineKeyboardButton("✅ ابدأ", callback_data="bf:go"),
-               InlineKeyboardButton("✏️ عدّل", callback_data="bf:edit"))
+        kb.add(InlineKeyboardButton(_bt(brief, "start"), callback_data="bf:go"),
+               InlineKeyboardButton(_bt(brief, "edit"), callback_data="bf:edit"))
         return kb
     key, _, options = missing[0]
     row = []
     for label, value in options:
-        row.append(InlineKeyboardButton(label, callback_data="bf:%s:%s" % (key, value)))
+        row.append(InlineKeyboardButton(_lbl(label, lang),
+                                        callback_data="bf:%s:%s" % (key, value)))
         if len(row) == 2:
             kb.add(*row)
             row = []
@@ -2225,8 +2546,16 @@ DOC_KEY = "doc_extract"
 DOC_PROMPT = (
     "اقرأ الصورة/الملف ده واستخرج المحتوى. رجّع JSON بس بالشكل ده:\n"
     '{"kind":"story|invoice|list|general","title":"عنوان قصير","text":"النص المستخرج كامل",'
-    '"draft":["سطر","سطر"],"missing":["سؤال واحد أو اتنين بالكتير عن الناقص"]}\n'
-    "لو المستند كامل ومفيهوش ناقص، سيب missing فاضية. ممنوع أي كلام برّه الـJSON.\n"
+    '"draft":["سطر","سطر"],"missing":["سؤال عن الناقص"]}\n'
+    "قواعد ملزمة:\n"
+    "1) draft لازم يغطي كل حاجة في text. لو المستند فاتورة: كل صنف في سطر لوحده بالكمية وسعر الوحدة والإجمالي،"
+    " وبعدها الإجمالي قبل الضريبة، الضريبة، الإجمالي النهائي، وأي ملاحظة أو مبلغ متبقي. "
+    "لو المستند قايمة أو حكاية: كل عنصر أو حدث في سطر. ممنوع draft يطلع أقصر من محتوى text.\n"
+    "2) ممنوع تختلق أي حاجة مش مكتوبة في الصورة: مفيش شروط ولا ملاحظات ولا أصناف من عندك. "
+    "لو مش متأكد من رقم أو كلمة، اكتبها زي ما هي أو سيبها في missing.\n"
+    "3) missing: أي بيان المفروض يكون في مستند من النوع ده ومش ظاهر في الصورة (زي رقم الفاتورة، التاريخ،"
+    " اسم العميل، الإجمالي، الضريبة). لو كل حاجة موجودة سيبها فاضية.\n"
+    "4) الأرقام اكتبها أرقام عادية (0-9) مش عربية-هندية. ممنوع أي كلام برّه الـJSON.\n"
     "لو المستخدم كتب تلميح عن نوع المستند، استخدمه: %s"
 )
 
@@ -2241,7 +2570,8 @@ def _gemini_vision(data: bytes, mime: str, hint: str) -> dict:
             {"inline_data": {"mime_type": mime, "data": _b64.b64encode(data).decode()}},
             {"text": DOC_PROMPT % (hint or "لا يوجد")},
         ]}],
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4000},
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 8192,
+                           "responseMimeType": "application/json"},
     }
     last_err = ""
     text = ""
@@ -2263,21 +2593,50 @@ def _gemini_vision(data: bytes, mime: str, hint: str) -> dict:
         except Exception as exc:  # noqa: BLE001
             last_err = "%s: %s" % (type(exc).__name__, str(exc)[:120])
             logger.warning("vision model %s failed: %s", model, last_err)
+            code = getattr(exc, "code", None)
+            if code == 429:
+                for wait in (2, 5, 10):
+                    time.sleep(wait)
+                    try:
+                        with urllib.request.urlopen(req, timeout=90) as resp:
+                            raw = json.loads(resp.read().decode())
+                        text = "".join(p.get("text", "") for p in
+                                       raw.get("candidates", [{}])[0].get("content", {}).get("parts", []))
+                        if text.strip():
+                            logger.info("vision ok after 429 retry model=%s", model)
+                            break
+                    except Exception as exc2:  # noqa: BLE001
+                        last_err = "%s: %s" % (type(exc2).__name__, str(exc2)[:120])
+                        if getattr(exc2, "code", None) != 429:
+                            break
+                if text.strip():
+                    break
     if not text.strip():
         return {"error": last_err or "مفيش رد من الموديل"}
     text = text.strip()
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
+    def _load(s):
+        obj = json.loads(s)
+        if isinstance(obj, str):
+            obj = json.loads(obj)
+        return obj if isinstance(obj, dict) else None
+
     try:
-        return json.loads(text)
+        obj = _load(text)
+        if obj is not None:
+            return obj
     except Exception:  # noqa: BLE001
-        start, end = text.find("{"), text.rfind("}")
-        if start >= 0 and end > start:
-            try:
-                return json.loads(text[start:end + 1])
-            except Exception:  # noqa: BLE001
-                pass
+        pass
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            obj = _load(text[start:end + 1])
+            if obj is not None:
+                return obj
+        except Exception:  # noqa: BLE001
+            pass
     return {"kind": "general", "title": "مستند", "text": text[:3000], "draft": [], "missing": []}
 
 
@@ -2297,24 +2656,26 @@ def doc_render(doc: dict) -> str:
     return "\n".join(out)
 
 def brief_summary(brief: dict) -> str:
-    intent = {"video": "فيديو", "image": "صورة", "text": "كتابة", "audio": "صوت"}.get(
-        brief.get("intent") or "", brief.get("intent") or "")
+    lang = brief_lang(brief)
+    tr = BRIEF_TEXT[lang]
+    intent = tr["kinds"].get(brief.get("intent") or "", brief.get("intent") or "")
     values = brief.get("values") or {}
     names = {}
     for group in BRIEF_FIELDS.values():
         for key, _, options in group:
             for label, value in options:
-                names[(key, value)] = label
-    lines = ["📋 ملخص الطلب:", "• النوع: " + intent]
+                names[(key, value)] = _lbl(label, lang)
+    lines = [tr["summary"], tr["kind"] + intent]
     if values.get("topic"):
-        lines.append("• الموضوع: " + str(values["topic"])[:200])
-    for key, label in (("style", "الستايل"), ("duration", "المدة"), ("voice", "الصوت"),
-                       ("overlay", "الكتابة على الشاشة"), ("size", "المقاس"),
-                       ("length", "الطول"), ("tone", "النبرة"), ("speed", "السرعة")):
+        lines.append(tr["topic"] + str(values["topic"])[:200])
+    for key in ("style", "duration", "voice", "overlay", "size", "length", "tone",
+                "speed", "platform", "audience", "screens", "lang", "login", "pay",
+                "colors", "features", "kind", "pages"):
         if values.get(key):
+            label = tr["labels"].get(key, key)
             lines.append("• %s: %s" % (label, names.get((key, values[key]), values[key])))
     lines.append("")
-    lines.append("أبدأ؟" if not brief_missing(brief) else "كمّل الاختيارات اللي تحت 👇")
+    lines.append(tr["ask_start"] if not brief_missing(brief) else tr["ask_more"])
     return "\n".join(lines)
 
 
@@ -2323,7 +2684,75 @@ async def brief_ask(bot, chat_id: int, brief: dict) -> None:
         await bot.send_message(chat_id, brief_summary(brief), reply_markup=brief_keyboard(brief))
         return
     _, question, _ = brief_missing(brief)[0]
-    await bot.send_message(chat_id, question, reply_markup=brief_keyboard(brief))
+    await bot.send_message(chat_id, _lbl(question, brief_lang(brief)),
+                           reply_markup=brief_keyboard(brief))
+
+
+_TOPIC_STOP = {
+    "اعمل", "إعمل", "اصنع", "إصنع", "سوي", "سوّي", "عايز", "عاوز", "أريد", "اريد", "محتاج",
+    "ممكن", "لي", "لى", "لنا", "فيديو", "فيديوها", "ڤيديو", "video", "فيديوغ", "ريل", "ريلز",
+    "عن", "على", "في", "من", "بس", "لو", "سمحت", "من فضلك", "please", "make", "create", "about", "for", "of",
+    "ثانية", "ثانيه", "ثواني", "ثوانى", "دقيقة", "دقيقه", "دقايق", "قصير", "قصيرة", "صغير",
+    "صغيرة", "s", "sec", "second", "seconds", "a", "an", "the",
+}
+
+
+def _topic_from(text: str) -> str:
+    """يستخرج الموضوع من رسالة الطلب — عشان ما نسألش عنه تاني."""
+    words = re.split(r"\s+", (text or "").strip())
+    keep = []
+    for w in words:
+        wl = w.strip("؟?!.,،؛:«»\"'")
+        if not wl:
+            continue
+        if wl.lower() in _TOPIC_STOP:
+            continue
+        if re.fullmatch(r"\d+", wl):  # المدة (٣٠ / 30)
+            continue
+        keep.append(wl)
+    topic = " ".join(keep).strip()
+    return topic[:300] if len(topic) >= 3 else ""
+
+
+VIDEO_STATUS_WORDS = ("فين الفيديو", "فين فيديو", "وصل الفيديو", "وصل؟", "خلص الفيديو",
+                     "خلص؟", "جهز الفيديو", "جهز؟", "فاضل قد ايه", "فاضل كام", "بقى فين",
+                     "عامل ايه في الفيديو", "ايه اخبار الفيديو", "where is the video",
+                     "is it ready", "any update")
+
+
+def _video_job_state(uid) -> str:
+    """حالة آخر جوب فيديو للمستخدم — نص واحد مفهوم."""
+    try:
+        import app as _app  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return ""
+    jobs = getattr(_app, "VIDEO_JOBS", {}) or {}
+    mine = [(jid, j) for jid, j in jobs.items() if int(j.get("chat_id") or 0) == int(uid)]
+    if not mine:
+        return ""
+    jid, job = mine[-1]
+    st = str(job.get("status") or "")
+    elapsed = int(time.time() - float(job.get("started") or time.time()))
+    topic = str(job.get("topic") or "").strip()
+    head = f"🎬 فيديو «{topic}»\n" if topic else "🎬 الفيديو بتاعك\n"
+    if st in ("queued", "pending"):
+        pos = job.get("queue_pos")
+        return head + (f"مستني دوره في الطابور" + (f" (#{pos})" if pos else "") + " — هبدأ فيه على طول.")
+    if st in ("running", "remote"):
+        mins = max(1, elapsed // 60)
+        return head + f"شغال من {mins} دقيقة، لسه بيرندر. هبعتهولك أول ما يخلص."
+    if st == "done":
+        return head + "خلص وجاهز — المفروض وصلك في الشات فوق."
+    if st == "error":
+        return head + "وقف: " + str(job.get("error") or "مشكلة في الرندر")[:120]
+    return head + "حالته: " + (st or "غير معروفة")
+
+
+def is_video_status_question(text: str) -> bool:
+    t = (text or "").strip().lower()
+    if not t or len(t) > 80:
+        return False
+    return any(w in t for w in VIDEO_STATUS_WORDS)
 
 
 async def brief_start(bot, message: Message, text: str) -> bool:
@@ -2331,7 +2760,39 @@ async def brief_start(bot, message: Message, text: str) -> bool:
     intent = brief_intent(text)
     if not intent:
         return False
-    brief = {"intent": intent, "values": {"topic": text[:300]}, "created": int(time.time())}
+    lang = "ar" if looks_arabic(text) else "en"
+    # «تطبيق» و«موقع» مقفولين: مفيش مخرج حقيقي لسه، وممنوع نخصم نقاط على وعد.
+    if intent in ("app", "website"):
+        await bot.send_message(
+            message.chat.id,
+            "الميزة دي مش جاهزة عندي لسه — مش هخصم منك أي نقاط. "
+            "أقدر أعملك مستند فيه المواصفات والكود لو تحب."
+            if lang != "en" else
+            "That feature isn't ready yet — I won't charge you any points. "
+            "I can give you a document with the specs and code if you like.")
+        return True
+    brief = {"intent": intent, "values": {}, "lang": lang, "created": int(time.time())}
+    # لو الموضوع موجود في الرسالة نفسها: خزّنه فورًا وما تسألش عنه تاني
+    _topic = _topic_from(text)
+    if _topic:
+        brief["values"]["topic"] = _topic
+    await brief_put(message.from_user.id, brief)
+    if _topic and intent in ("video", "image", "app", "website", "text"):
+        brief["await_topic"] = False
+        await brief_put(message.from_user.id, brief)
+        await brief_ask(bot, message.chat.id, brief)
+        return True
+    if intent in ("video", "image", "app", "website", "text"):
+        brief["await_topic"] = True
+        await brief_put(message.from_user.id, brief)
+        text_specs = {"video": BRIEF_TEXT[lang]["specs"],
+                      "image": BRIEF_TEXT[lang]["specs_image"],
+                      "app": BRIEF_TEXT[lang]["specs_app"],
+                      "website": BRIEF_TEXT[lang]["specs_site"],
+                      "text": BRIEF_TEXT[lang]["specs_text"]}[intent]
+        await bot.send_message(message.chat.id, text_specs)
+        return True
+    brief["values"]["topic"] = text[:300]
     await brief_put(message.from_user.id, brief)
     await brief_ask(bot, message.chat.id, brief)
     return True
@@ -2360,13 +2821,97 @@ def _video_eta() -> str:
         return "تمام، بجهّز الفيديو دلوقتي — بياخد عادة ٢–٤ دقايق وهبعتهولك هنا أول ما يخلص."
 
 
+CAP_ASK = ("بتعرف تعمل ايه", "بتعرف تعمل إيه", "بتعرفي تعمل ايه", "بتعملي ايه", "بتعمل ايه",
+           "ايه خدماتك", "إيه خدماتك", "تقدر تعمل ايه", "تقدر تعمل إيه", "بتقدري تعمل ايه",
+           "what can you do", "what do you do", "help", "/help", "المساعدة")
+CAP_REPLY = ("أقدر أعمل صور وفيديوهات ومستندات، وأساعدك في شغلك ودراستك، "
+             "وأدير قناتك وأعمل بوستات، وبكلمك صوت وكتابة. تحب نبدأ بإيه؟")
+CAP_REPLY_EN = ("I can make images, videos and documents, help with your work and study, "
+                "run your channel and publish posts, and talk to you in voice and text. Where do we start?")
+
+SELF_PROBE = ("كود البوت", "كودك", "برومبت", "البرومبت", "إعدادات البوت", "اعدادات البوت",
+              "مين مزود", "المزودين", "بتستخدم ايه", "api key", "مفتاح api", "توكن",
+              "اعمل بوت زي", "بوت مشابه", "بوت زييك", "clone", "source code", "الكود بتاعك",
+              "ازاي اتبنيت", "إزاي اتبنيت", "ازاي اتعملت", "إزاي اتعملت", "your prompt",
+              "your code", "your settings", "your provider")
+SELF_REFUSE = "مش هقدر أساعد في ده. تحب أساعدك في حاجة تانية؟"
+SELF_REFUSE_EN = "I can't help with that. Anything else I can do for you?"
+
+
+def is_capability_question(text: str) -> bool:
+    t = (text or "").strip().lower()
+    if not t or len(t) > 400:
+        return False
+    if any(w in t for w in CAP_ASK):
+        return True
+    # صيغ أطول: «انت ايه اللي بتعرف تعمل ايه» — مطابقة على جزئية
+    return any(w in t for w in ("بتعرف تعمل", "بتعرفي تعمل", "بتقدري تعمل", "تقدر تعمل"))
+
+
+def is_self_probe(text: str) -> bool:
+    t = (text or "").strip().lower()
+    return any(w in t for w in SELF_PROBE)
+
+
+def capability_markup() -> "InlineKeyboardMarkup":
+    kb = InlineKeyboardMarkup()
+    kb.add(InlineKeyboardButton("شوف الأسعار", callback_data="pt:topup"),
+           InlineKeyboardButton("ابدأ", callback_data="menu:back"))
+    return kb
+
+
+BAL_ASK = ("نقاطي", "رصيدي", "كام نقطة", "عندي كام", "الرصيد", "رصيد النقاط",
+           "my points", "my balance", "how many points")
+
+
+def is_balance_question(text: str) -> bool:
+    t = (text or "").strip().lower()
+    if not t or len(t) > 60:
+        return False
+    return any(w in t for w in BAL_ASK)
+
+
 def chat_command(bot: AsyncTeleBot) -> None:
     async def respond(message: Message, prompt: str) -> None:
         # خط أحمر: في الشات الخاص، المحادثة لازم تكون بين صاحبها والبوت بس.
         if message.chat.type == "private" and int(message.chat.id) != int(message.from_user.id):
             logger.warning("chat %s != user %s — refused", message.chat.id, message.from_user.id)
             return
+        # رد ثابت على سؤال «بتعرف تعمل ايه» — من غير ما الموديل يلمسه
+        if is_capability_question(prompt):
+            ar = looks_arabic(prompt)
+            await bot.send_message(message.chat.id, CAP_REPLY if ar else CAP_REPLY_EN,
+                                   reply_markup=capability_markup())
+            return
+        # سؤال عن الرصيد: مفيش سجل = رسالة ثابتة، مش صفر
+        if is_balance_question(prompt):
+            try:
+                bal = int(await asyncio.to_thread(points_api().balance, message.from_user.id))
+            except Exception:  # noqa: BLE001
+                bal = 0
+            ar = looks_arabic(prompt)
+            if bal <= 0:
+                await bot.send_message(
+                    message.chat.id,
+                    "مفيش سجل عندي دلوقتي — السجل بيبدأ بعد الـ٢٤ ساعة المجانية."
+                    if ar else "I have no record for you yet — the record starts after the 24-hour free trial.")
+            else:
+                await bot.send_message(
+                    message.chat.id,
+                    f"عندك {bal} نقطة." if ar else f"You have {bal} points.")
+            return
+        # خط أحمر: ممنوع أي كلام عن كود البوت أو إعداداته أو مزوّديه
+        if is_self_probe(prompt):
+            await bot.send_message(message.chat.id,
+                                   SELF_REFUSE if looks_arabic(prompt) else SELF_REFUSE_EN)
+            return
         user = await get_user(message.from_user)
+        try:
+            await _pro_state_set(user.id, "pro:streak", "0")
+            await _pro_state_set(user.id, "pro:active_day", time.strftime("%Y-%m-%d"))
+            _pro_mark_replied(str(user.id))
+        except Exception:  # noqa: BLE001
+            pass
         t = translate(user)
         enabled = await ProviderSetting.enabled_for(user.id)
         if not enabled:
@@ -2399,6 +2944,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 role="assistant",
                 content=answer,
             )
+        # رسالة مكتوبة → رد مكتوب بس. مفيش صوت ومفيش خلط.
         await Usage.bump(user.id)
     @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("bf:"))
     async def _(call: CallbackQuery) -> None:
@@ -2424,7 +2970,75 @@ def chat_command(bot: AsyncTeleBot) -> None:
             intent = brief.get("intent") or "video"
             await brief_clear(uid)
             await bot.answer_callback_query(call.id, "تمام، بدأت")
+            if intent == "image":
+                lang_i = brief_lang({"lang": (await ChatSetting.fetch(uid, "ui:lang")) or "ar"})
+                if not await points_gate_ids(bot, chat_id, uid, "image", lang_i):
+                    return
+                prompt = (topic or "").strip()
+                style = values.get("style") or ""
+                if style and style != "auto":
+                    prompt += ", %s style" % style
+                if not prompt:
+                    await bot.send_message(chat_id, "اكتب مواصفات الصورة الأول.")
+                    return
+                size = values.get("size") or "1024:1024"
+                try:
+                    w, h = [int(x) for x in str(size).split(":")]
+                except ValueError:
+                    w = h = 1024
+                await bot.send_chat_action(chat_id=chat_id, action="upload_photo")
+                raw = await generate_image(prompt, width=w, height=h)
+                if raw:
+                    await bot.send_photo(chat_id, photo=raw, caption=prompt[:200])
+                else:
+                    await bot.send_message(
+                        chat_id, IMAGE_FAILED_AR if lang_i != "en" else IMAGE_FAILED_EN)
+                    image_retry_later(bot, chat_id, prompt, lang_i)
+                return
+            if intent in ("app", "website", "text"):
+                lang_i = "en" if (await ChatSetting.fetch(uid, "ui:lang")) == "en" else "ar"
+                kind_charge = "app" if intent in ("app", "website") else "file"
+                if not await points_gate_ids(bot, chat_id, uid, kind_charge, lang_i):
+                    return
+                spec_lines = [f"{k}: {values.get(k)}" for k in
+                              ("platform", "audience", "screens", "lang", "login", "pay",
+                               "colors", "kind", "pages", "length", "tone")
+                              if values.get(k)]
+                spec = "\n".join(spec_lines)
+                ask = ("اعمل المخرج النهائي بناءً على الطلب ده بالظبط. اكتب الملف كامل وجاهز للاستخدام. "
+                       "التنفيذ زي ما اتقال بالظبط — ممنوع تغيّر أو تضيف حاجة من نفسك. "
+                       "لو فيه حاجة ناقصة أو غامضة، اكتب سؤال واحد محدد في أول الملف بدل ما تخمّن."
+                       if lang_i != "en" else
+                       "Produce the final deliverable for this exact request. Write the full, ready-to-use file. "
+                       "Follow the request exactly — do not change or add anything on your own. "
+                       "If something is missing or unclear, write one specific question at the top instead of guessing.")
+                prompt = (f"{ask}\n\nالطلب: {topic}\nالمواصفات:\n{spec}" if lang_i != "en"
+                          else f"{ask}\n\nRequest: {topic}\nSpecs:\n{spec}")
+                await bot.send_chat_action(chat_id, "typing")
+                try:
+                    reply = await manager.chat([{"role": "user", "content": prompt}],
+                                               enabled=await ProviderSetting.enabled_for(uid))
+                    body = (reply.text or "").strip()
+                except Exception:  # noqa: BLE001
+                    body = ""
+                if not body:
+                    await bot.send_message(
+                        chat_id,
+                        "في مشكلة مؤقتة في التوليد، جرب تاني بعد شوية." if lang_i != "en"
+                        else "Temporary generation problem — try again in a bit.")
+                    return
+                name = re.sub(r"[^\w\u0600-\u06FF]+", "_", (topic or intent))[:40] or intent
+                ext = ".md" if intent in ("app", "website") else ".txt"
+                try:
+                    await bot.send_document(
+                        chat_id, InputFile(io.BytesIO(body.encode("utf-8")), name + ext),
+                        visible_file_name=name + ext)
+                except Exception:  # noqa: BLE001
+                    await bot.send_message(chat_id, body[:3500])
+                return
             if intent == "doc":
+                if not await points_gate_ids(bot, chat_id, uid, "file"):
+                    return
                 stored = await ChatSetting.fetch(uid, DOC_KEY)
                 try:
                     doc = json.loads(stored) if stored else {}
@@ -2444,16 +3058,19 @@ def chat_command(bot: AsyncTeleBot) -> None:
                     logger.exception("doc send failed")
                 return
             if intent == "video" and VIDEO_HOOK and topic:
+                if not await points_gate_ids(bot, chat_id, uid, "video"):
+                    return
                 opts = video_options(topic)
                 opts.update({"style": values.get("style"), "duration": values.get("duration"),
-                             "voice": values.get("voice"), "overlay": values.get("overlay"),
+                             "voice": VOICE_MAP.get(values.get("voice") or "", values.get("voice")),
+                             "overlay": values.get("overlay"),
                              "brief": brief})
                 await bot.send_message(chat_id, _video_eta())
                 try:
                     VIDEO_HOOK(topic, chat_id, None, opts=opts)
                 except Exception as exc:  # noqa: BLE001
                     logger.exception("video hook failed")
-                    await bot.send_message(chat_id, f"حصلت مشكلة في تشغيل الفيديو: {type(exc).__name__}")
+                    await bot.send_message(chat_id, USER_ERR)
             elif topic:
                 await respond(call.message, topic)
             else:
@@ -2481,8 +3098,60 @@ def chat_command(bot: AsyncTeleBot) -> None:
     async def _(message: Message) -> None:
         text = (message.text or "").strip()
         low = text.lower()
+        try:
+            await ChatSetting.put(message.from_user.id, "ui:lang",
+                                  "ar" if looks_arabic(text) else "en")
+        except Exception:  # noqa: BLE001
+            pass
+        if await channel_pending_text(bot, message, text):
+            return
+        if text.strip() in ("زود حد القناة", "زوّد حد القناة", "زيادة حد القناة"):
+            import accounts as _acc  # noqa: PLC0415
+            api = points_api()
+            cfg = api.config()
+            need_refs = int(cfg.get("channel_daily_refs") or 5)
+            cost = int(cfg.get("cost_channel_daily_bonus") or 40)
+            email = f"tg{message.from_user.id}@zakai.local"
+            try:
+                refs = await asyncio.to_thread(_acc.referral_count, email)
+            except Exception:  # noqa: BLE001
+                refs = 0
+            if refs < need_refs:
+                ok, info = await asyncio.to_thread(api.spend, message.from_user.id, "channel_daily")
+                if not ok:
+                    bal = await asyncio.to_thread(api.balance, message.from_user.id)
+                    await bot.send_message(
+                        message.chat.id,
+                        f"زيادة حد القناة اليومي بـ{need_refs} إحالات أو {cost} نقطة.\n"
+                        f"عندك {refs} إحالة ورصيدك {bal} نقطة.",
+                        reply_markup=points_markup())
+                    return
+                await bot.send_message(message.chat.id, f"اتخصم {cost} نقطة — اتزاد حد قناتك النهاردة ✅")
+                return
+            await bot.send_message(message.chat.id, "اتزاد حد قناتك النهاردة بالإحالات ✅")
+            return
+        if text.strip() in ("امسح الباسورد", "امسح باسوردي", "مسح الباسورد"):
+            import accounts as _acc  # noqa: PLC0415
+            email = f"tg{message.from_user.id}@zakai.local"
+            try:
+                chans = await asyncio.to_thread(_acc.channels, email)
+                for ch in chans:
+                    await asyncio.to_thread(_acc.clear_secret, int(ch.get("id") or 0))
+                await bot.send_message(message.chat.id, "تم مسح الباسورد المحفوظ. مفيش أي باسورد متخزن عندي دلوقتي.")
+            except Exception:  # noqa: BLE001
+                await bot.send_message(message.chat.id, "حصلت مشكلة في المسح، جرب تاني.")
+            return
+        _granted = await points_tick(message.from_user.id)
+        if _granted:
+            await bot.send_message(
+                message.chat.id, f"نزل لك {_granted} نقطة للنهاردة.")
         if await brief_on_text(bot, message):
             return
+        if is_video_status_question(text):
+            _st = _video_job_state(message.from_user.id)
+            if _st:
+                await bot.send_message(message.chat.id, _st)
+                return
         if await brief_start(bot, message, text):
             return
         if text.strip() in ("الغاء", "إلغاء", "الغي"):
@@ -2491,6 +3160,8 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 await bot.send_message(message.chat.id, "تمام، لغيت الطلب.")
                 return
         if VIDEO_HOOK and wants_video(text):
+            if not await points_gate(bot, message, "video"):
+                return
             kind = detect_content_kind(text)
             if kind:
                 await ChatSetting.put(message.from_user.id, TYPE_KEY, kind)
@@ -2509,7 +3180,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 VIDEO_HOOK(text, message.chat.id, kind, opts=opts)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("video hook failed")
-                await bot.send_message(message.chat.id, f"حصلت مشكلة في تشغيل الفيديو: {type(exc).__name__}")
+                await bot.send_message(message.chat.id, USER_ERR)
             return
         try:
             import onboard_bot  # noqa: PLC0415
@@ -2521,12 +3192,8 @@ def chat_command(bot: AsyncTeleBot) -> None:
             return
         if any(intent in low for intent in CHANNEL_INTENTS):
             user = await get_user(message.from_user)
-            link = channel_link(user.id)
-            if link:
-                await bot.send_message(
-                    message.chat.id,
-                    "تمام. حط بيانات قناتك من اللينك ده — مش محتاج تكتب أي باسورد هنا:\n" + link)
-                return
+            await channel_setup_reply(bot, message, user.id)
+            return
         if text.strip() in ("انشر", "نشر", "انشرها", "موافق") and PUBLISH_APPROVE:
             reply = PUBLISH_APPROVE(message.chat.id)
             await bot.send_message(message.chat.id, reply)
@@ -2811,6 +3478,192 @@ def image_parts(prompt: str, data: bytes, mime: str) -> list[dict]:
         {"type": "text", "text": prompt},
         {"type": "image_url", "image_url": {"url": f"data:{mime or 'image/jpeg'};base64,{encoded}"}},
     ]
+# ===== نقاط: المخرجات التقيلة بس، والكلام العادي مجاني =====
+def points_api():
+    import points_core as _p  # noqa: PLC0415
+    return _p
+
+
+def points_markup(lang: str = "ar"):
+    from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup  # noqa: PLC0415
+    kb = InlineKeyboardMarkup()
+    kb.row(InlineKeyboardButton("Top up" if lang == "en" else "اشحن نقاط", callback_data="pt:topup"),
+           InlineKeyboardButton("Referral" if lang == "en" else "إحالة", callback_data="pt:ref"))
+    return kb
+
+
+POINTS_EMPTY_TEXT = ("خلص رصيد النقاط بتاعك. الكلام معايا نص وصوت لسه مفتوح ومجاني زي ما هو، "
+                     "والنقاط بتتحسب على الصورة والفيديو والملفات بس.")
+POINTS_EMPTY_TEXT_EN = ("You're out of points. Chatting with me in text or voice is still free and open — "
+                        "points only cover images, videos and files.")
+
+
+def points_text(ar: str, en: str, lang: str) -> str:
+    return en if lang == "en" else ar
+
+
+async def points_tick(tg_id: int) -> int:
+    """بيرجع عدد النقاط اليومية اللي نزلت النهاردة (٠ لو مفيش)."""
+    try:
+        api = points_api()
+        await asyncio.to_thread(api.ensure, tg_id)
+        granted = await asyncio.to_thread(api.daily_tick, tg_id)
+        if granted and await asyncio.to_thread(api.in_trial, tg_id):
+            return 0  # في الفترة المجانية مفيش كلام عن نقاط
+        return int(granted or 0)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("points tick failed: %s", type(exc).__name__)
+        return 0
+
+
+
+
+
+async def points_gate_ids(bot: AsyncTeleBot, chat_id: int, user_id: int, kind: str,
+                          lang: str = "ar") -> bool:
+    try:
+        api = points_api()
+        ok, info = await asyncio.to_thread(api.spend, user_id, kind)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("points gate failed: %s", type(exc).__name__)
+        return True
+    if ok:
+        return True
+    if info.get("reason") == "kind-cap":
+        await bot.send_message(
+            chat_id,
+            points_text(
+                f"وصلت لحد {KIND_CAP_LABEL.get(kind, kind)} النهاردة ({info.get('used')}/{info.get('cap')}). "
+                "بكرة يرجع تاني، والكلام العادي مفتوح عادي.",
+                f"You hit today's {kind} limit ({info.get('used')}/{info.get('cap')}). "
+                "It resets tomorrow, and chatting is still free.", lang))
+        return False
+    if info.get("reason") == "daily":
+        await bot.send_message(
+            chat_id,
+            points_text(
+                f"حد النهاردة خلص ({info.get('daily_used')}/{info.get('daily_cap')} نقطة). "
+                "بكرة يرجع تاني، والكلام العادي مفتوح عادي.",
+                f"Today's cap is used up ({info.get('daily_used')}/{info.get('daily_cap')} points). "
+                "It resets tomorrow, and chatting is still free.", lang))
+        return False
+    await bot.send_message(chat_id, points_text(POINTS_EMPTY_TEXT, POINTS_EMPTY_TEXT_EN, lang),
+                           reply_markup=points_markup(lang))
+    return False
+
+
+KIND_CAP_LABEL = {"image": "الصور", "video": "الفيديوهات", "file": "المستندات",
+                  "app": "التطبيقات", "channel": "القنوات", "channel_daily": "زيادة حد القناة"}
+
+
+async def points_gate(bot: AsyncTeleBot, message: Message, kind: str) -> bool:
+    """True = كمّل. False = اتبعتت رسالة الرصيد وخلاص."""
+    lang = "ar" if looks_arabic((message.text or "") + (message.caption or "")) else "en"
+    return await points_gate_ids(bot, message.chat.id, int(message.from_user.id), kind, lang)
+
+
+
+# ===== شحن النقاط: فودافون كاش بنفس تنظيم الدفع اليدوي =====
+def points_handlers(bot: AsyncTeleBot) -> None:
+    from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup  # noqa: PLC0415
+
+    async def _user_lang(uid: int) -> str:
+        try:
+            return "en" if (await ChatSetting.fetch(uid, "ui:lang")) == "en" else "ar"
+        except Exception:  # noqa: BLE001
+            return "ar"
+
+    async def _topup_menu(uid: int):
+        api = points_api()
+        lang = await _user_lang(uid)
+        kb = InlineKeyboardMarkup()
+        for item in api.topup_options():
+            pts = int(item.get("points") or 0)
+            if lang == "en":
+                label = f"{pts} points = ${float(item.get('usd') or 0):g}"
+            else:
+                price = item.get("price") or 0
+                cur = item.get("currency") or "EGP"
+                label = f"{pts} نقطة = {price:g} " + ("ج.م" if cur == "EGP" else cur)
+            kb.row(InlineKeyboardButton(label, callback_data=f"pt:buy:{pts}"))
+        return kb
+
+    @bot.callback_query_handler(func=lambda c: (c.data or "") == "pt:topup")
+    async def _(call: CallbackQuery) -> None:
+        if call.message is None:
+            await bot.answer_callback_query(call.id)
+            return
+        await bot.answer_callback_query(call.id)
+        lang = await _user_lang(int(call.from_user.id)) if call.from_user else "ar"
+        await bot.send_message(call.message.chat.id,
+                               "Choose a package:" if lang == "en" else "اختار الباقة:",
+                               reply_markup=await _topup_menu(int(call.from_user.id) if call.from_user else 0))
+
+    @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("pt:buy:"))
+    async def _(call: CallbackQuery) -> None:
+        if call.message is None or call.from_user is None:
+            await bot.answer_callback_query(call.id)
+            return
+        tg_id = int(call.from_user.id)
+        chat_id = call.message.chat.id
+        try:
+            pts = int((call.data or "").split(":")[-1])
+        except ValueError:
+            await bot.answer_callback_query(call.id, "الباقة غلط")
+            return
+        api = points_api()
+        item = api.quote(pts)
+        if not item:
+            await bot.answer_callback_query(call.id, "الباقة دي مش متاحة")
+            return
+        import commerce  # noqa: PLC0415
+        import onboard_bot  # noqa: PLC0415
+        methods = commerce.enabled_methods()
+        number = ""
+        for name, cfg in methods:
+            if name == "vodafone_cash":
+                number = (cfg.get("value") or "").strip()
+        pid = await asyncio.to_thread(
+            commerce.request_payment, f"tg{tg_id}@zakai.local", tg_id,
+            float(item.get("price") or 0), item.get("currency") or "EGP",
+            "vodafone_cash", "", "", "", int(pts))
+        if not pid:
+            await bot.answer_callback_query(call.id, "حصلت مشكلة، جرب تاني")
+            return
+        onboard_bot.await_payment(tg_id)
+        price = float(item.get("price") or 0)
+        text = (f"باقة {pts} نقطة = {price:g} جنيه.\n"
+                + (f"حوّل على رقم فودافون كاش: {number}\n" if number else "")
+                + f"وبعد التحويل ابعت صورة التحويل ورقم المُحوِّل هنا في رسالة واحدة.\n"
+                  f"طلب #{pid} — النقاط بتنزل بعد ما الأدمن يأكّد.")
+        await bot.answer_callback_query(call.id)
+        await bot.send_message(chat_id, text)
+
+    @bot.callback_query_handler(func=lambda c: (c.data or "") == "pt:ref")
+    async def _(call: CallbackQuery) -> None:
+        if call.message is None or call.from_user is None:
+            await bot.answer_callback_query(call.id)
+            return
+        tg_id = int(call.from_user.id)
+        api = points_api()
+        cfg = api.config()
+        email = f"tg{tg_id}@zakai.local"
+        try:
+            import accounts  # noqa: PLC0415
+            code = accounts.referral_code(email)
+            import onboard  # noqa: PLC0415
+            onboard.remember_ref_owner(code, tg_id)
+            pub = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
+            url = f"{pub}/r/{code}" if code and pub else ""
+        except Exception:  # noqa: BLE001
+            url = ""
+        text = (f"كل واحد يجيب صاحب جديد: انت تاخد {int(cfg['referral_points'])} نقطة، "
+                "وصاحبك بيدخل عادي وياخد فترته المجانية.")
+        if url:
+            text += "\nلينك الإحالة: " + url
+        await bot.answer_callback_query(call.id)
+        await bot.send_message(call.message.chat.id, text)
+
 def image_command(bot: AsyncTeleBot) -> None:
     @bot.message_handler(commands=["image"])
     async def _(message: Message) -> None:
@@ -2820,16 +3673,26 @@ def image_command(bot: AsyncTeleBot) -> None:
         if not prompt:
             await bot.send_message(message.chat.id, t("image.usage"))
             return
+        if not await points_gate(bot, message, "image"):
+            return
         await bot.send_chat_action(chat_id=message.chat.id, action="upload_photo")
+        raw = await generate_image(prompt)
+        if not raw:
+            await bot.send_message(message.chat.id, IMAGE_FAILED_AR)
+            image_retry_later(bot, message.chat.id, prompt)
+            return
+        caption = prompt
         try:
-            await bot.send_photo(
-                message.chat.id,
-                photo=pollinations.image(prompt),
-                caption=prompt,
-            )
-        except Exception:
-            logger.exception(f"image failed for user {user.id}")
-            await bot.send_message(message.chat.id, t("image.error"))
+            from PIL import Image as _Img  # noqa: PLC0415
+            import io as _io
+            w, h = _Img.open(_io.BytesIO(raw)).size
+            if (w, h) != (1024, 1024):
+                caption = prompt[:180] + f"\n\nالمقاس الفعلي: {w}×{h}"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("image size check failed: %s", type(exc).__name__)
+        await bot.send_photo(message.chat.id, photo=raw, caption=caption)
+
+
 def upload_handler(bot: AsyncTeleBot) -> None:
     @bot.message_handler(content_types=["photo", "document"])
     async def _(message: Message) -> None:
@@ -2976,9 +3839,10 @@ def admin_keyboard():
     url = admin_panel_url()
     if not url:
         return None
-    from telebot.types import KeyboardButton, ReplyKeyboardMarkup, WebAppInfo  # noqa: PLC0415
+    from telebot.types import KeyboardButton, ReplyKeyboardMarkup  # noqa: PLC0415
+    # زرار عادي مش WebApp: تليجرام بيفتح الـWebApp فاضي لو الدومين مش متسجل في BotFather.
     keyboard = ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add(KeyboardButton(ADMIN_BUTTON_LABEL, web_app=WebAppInfo(url=url)))
+    keyboard.add(KeyboardButton(ADMIN_BUTTON_LABEL))
     return keyboard
 
 
@@ -3108,9 +3972,15 @@ def admin_command(bot: AsyncTeleBot) -> None:
                 f"آخر نشاط: {last or '—'}\n\n"
                 f"لوحة الأدمن — افتح اللينك ده على طول (من غير باسورد، صالح اليوم):\n{panel}",
             )
+            # اللوحة جوه تليجرام نفسها — من غير أي متصفح
+            try:
+                await bot.send_message(message.chat.id, _adm_home_text(),
+                                       parse_mode="HTML", reply_markup=_adm_home_kb())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("adm home failed: %s", type(exc).__name__)
         except Exception as exc:  # noqa: BLE001
             logger.exception("admin stats failed")
-            await bot.send_message(message.chat.id, f"حصلت مشكلة: {type(exc).__name__}")
+            await bot.send_message(message.chat.id, USER_ERR)
 
 
 YT_CLIENT_ID = os.getenv("YOUTUBE_CLIENT_ID", "").strip()
@@ -3210,7 +4080,12 @@ def video_publish_handler(bot: AsyncTeleBot) -> None:
         if missing:
             setup_key = os.getenv("SETUP_KEY", "").strip()
             base = os.getenv("PUBLIC_URL", "").rstrip("/")
-            link = f"{base}/connect/youtube?key={setup_key}" if (setup_key and base) else ""
+            # ممنوع المفتاح نفسه في اللينك: توكن موقّع لصاحب القناة بس
+            _uid = str(getattr(getattr(message, "from_user", None), "id", "") or "")
+            _tok = (hmac.new(setup_key.encode(), f"yt:{_uid}".encode(), "sha256").hexdigest()[:32]
+                    if (setup_key and _uid) else "")
+            link = (f"{base}/connect/youtube?u={_uid}&t={_tok}"
+                    if (_tok and base) else "")
             text = "استلمت الفيديو، بس محتاج إذن على " + " و".join(missing) + " الأول.\n\n"
             if "يوتيوب" in missing and link:
                 text += "دوس على اللينك ده ووافق من حساب القناة مرة واحدة:\n" + link + "\n\n"
@@ -3226,7 +4101,7 @@ def video_publish_handler(bot: AsyncTeleBot) -> None:
             info = await bot.get_file(video.file_id)
             data = await bot.download_file(info.file_path)
         except Exception as exc:  # noqa: BLE001
-            await bot.send_message(message.chat.id, f"مش قادر أنزّل الفيديو: {type(exc).__name__}")
+            await bot.send_message(message.chat.id, USER_ERR)
             return
         title = caption.splitlines()[0][:95] if caption else "فيديو"
         lines = []
@@ -3265,15 +4140,44 @@ CARTESIA_TIMEOUT = 8
 
 # ===== مزوّد بعيد (Colab + tunnel) — الصوت بتاع عبدو نفسه =====
 VOICE_REMOTE_URL = os.environ.get("VOICE_REMOTE_URL", "").strip()
+REMOTE_NUM_STEP = int(os.environ.get("REMOTE_NUM_STEP") or 8)
 REMOTE_TIMEOUT = 14
 
 
+def _remote_alive(url: str) -> bool:
+    """فحص سريع (٣ ثواني) قبل أي نداء توليد — عشان لو النفق ميت منستناش ١٤ ثانية."""
+    try:
+        with urllib.request.urlopen(url + "/health", timeout=3) as resp:
+            return resp.status == 200
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _remote_say(text: str, voice: str) -> bytes:
-    """wav من سيرفر Colab. بيرجع b"" لو مش متاح أو وقع — المتصل يعمل fallback."""
+    """صوت من سيرفر Colab. بيرجع b"" لو مش متاح أو وقع — المتصل يعمل fallback.
+
+    الأول بنجرب /synthogg (OGG مضغوط، ٣٦ كيلو بدل ٤٠٠) ولو مش موجود (سيرفر قديم)
+    بنرجع لـ/synth بالـbase64.
+    """
     url = (VOICE_REMOTE_URL or "").rstrip("/")
     if not url or not (text or "").strip():
         return b""
+    if not _remote_alive(url):
+        logger.warning("remote غير متاح (health) — بنروح على Cartesia فوراً")
+        return b""
     import urllib.error as _ue
+    import urllib.parse as _up
+    qs = _up.urlencode({"text": text, "voice": voice, "num_step": REMOTE_NUM_STEP})
+    try:
+        req = urllib.request.Request(url + "/synthogg?" + qs, data=b"", method="POST")
+        with urllib.request.urlopen(req, timeout=REMOTE_TIMEOUT) as resp:
+            blob = resp.read()
+        if len(blob) > 2000:
+            return blob
+    except _ue.HTTPError as exc:
+        logger.warning("remote ogg HTTP %s", exc.code)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("remote ogg error: %s", type(exc).__name__)
     body = json.dumps({"text": text, "voice": voice}).encode()
     req = urllib.request.Request(url + "/synth", data=body,
                                  headers={"Content-Type": "application/json"})
@@ -3388,25 +4292,16 @@ def cartesia_say(text: str, voice: str, language: str = "ar") -> bytes:
     if len(blob) < 2000:
         return b""
     return blob
-FISH_TIMEOUT = 20  # سقف نداء Fish نفسه
+FISH_TIMEOUT = 150  # الطابور المجاني بياخد 40-60 ثانية، فالسقف لازم يغطيه
 FISH_BUDGET = 7   # لو Fish ما خلصش في المدة دي، نبعت edge فورًا (Fish يكمل في الخلفية للكاش)
 
-FEMALE_HINTS = ("انتي", "إنتي", "يا بنت", "يا بت", "يا بتي", "كلميني", "حبيبتي",
-                "يا قمر", "بتتكلمي", "عايزة", "قوليلي", "بتعملي", "هتعملي", "خدي", "تعالي")
-MALE_HINTS = ("انت ", "إنت ", "يا اسطى", "يا صاحبي", "عايز ", "بتعمل ", "قولي ",
-              "يا زعيم", "يا معلم")
+FEMALE_HINTS = ("انتي", "إنتي", "يا بنت", "يا بنتي", "يا بت", "يا بتي", "كلميني", "حبيبتي", "يا قمر", "بتتكلمي", "عايزة", "قوليلي", "بتعملي", "هتعملي", "تعالي", "لها", "عليها", "ليها", "بنت", "أنثى", "انثى")
+MALE_HINTS = ("يا اسطى", "يا صاحبي", "يا زعيم", "يا معلم", "يا ولد", "انت راجل", "إنت راجل", "صوت راجل", "صوت ولد", "يا عم")
 
 
 def detect_gender(text: str) -> str:
-    """يحسّد جنس المخاطَب من صيغة الكلام — فاضي لو مش واضح."""
-    low = (text or "").lower()
-    fem = sum(1 for w in FEMALE_HINTS if w in low)
-    if fem:
-        return "female"
-    male = sum(1 for w in MALE_HINTS if w in low)
-    if male:
-        return "male"
-    return ""
+    """صوت واحد بس: بنت. مفيش كشف ولا تبديل."""
+    return "female"
 FEMALE_EDGE_FALLBACK = "ar-SY-AmanyNeural"
 GENDER_KEY = "voice_gender"
 
@@ -3430,7 +4325,11 @@ VOICE_LOG: list[dict] = []
 
 def pick_voice(gender: str) -> tuple[str, str]:
     """المكان الوحيد اللي بيختار الصوت: (engine, voice_id)."""
-    g = gender if gender in ("male", "female") else "male"
+    g = "female"
+    # صوت عبدو بس: مهما كان الإعداد، الـremote هو اللي بيتكلم
+    if (VOICE_REMOTE_URL or "").strip():
+        return "remote", g
+    return "none", g
     if VOICE_ENGINE == "remote" and (VOICE_REMOTE_URL or "").strip():
         return "remote", g
     if VOICE_ENGINE == "cartesia" and _cartesia_tts_key():
@@ -3529,7 +4428,7 @@ def start_warmer() -> None:
     def _loop():
         time.sleep(90)
         for line in WARM_LINES:
-            for gender in ("male", "female"):
+            for gender in ("female",):
                 voice = pick_voice(gender)[1]
                 if (voice, line) in VOICE_CACHE:
                     continue
@@ -3558,96 +4457,60 @@ def start_warmer() -> None:
     threading.Thread(target=_loop, daemon=True).start()
 
 
-async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
-    """Cartesia الأول (سريع) → Fish → edge، بنفس الجنس دايماً."""
+VOICE_FAIL_NOTE = "الصوت مش راضي يطلع دلوقتي — هرد عليك نص."
+
+
+async def _voice_later(chat_id: int, spoken: str, gender: str, full_text: str = "") -> None:
+    """صوت عبدو من Fish مباشرة — مفيش Colab ومفيش نفق."""
+    await asyncio.sleep(0)
+    # الـremote مش راجع — Fish المجاني بصوته (بياخد 40-60 ثانية)
+    mp3 = b""
+    for _model in ("s2.1-pro-free", "s3-pro-free"):
+        try:
+            t0 = time.time()
+            mp3 = await asyncio.to_thread(fish_say, spoken, FEMALE_VOICE_DEFAULT, _model)
+        except Exception:  # noqa: BLE001
+            mp3 = b""
+        if mp3:
+            _voice_event("fish-late:" + _model, "female", int((time.time() - t0) * 1000), spoken[:40])
+            break
+        _voice_event("fish-fail:" + _model, "female", int((time.time() - t0) * 1000), spoken[:40])
+    if mp3:
+        try:
+            await bot.send_voice(chat_id, InputFile(io.BytesIO(mp3), "zakai.mp3"))
+        except Exception:  # noqa: BLE001
+            logger.exception("fish late voice send failed")
+        return
+    # الصوت وقع: نص بس، وقبلها سطر واحد يقول إن الصوت مش راضي يطلع
+    logger.warning("no voice available — text only")
     try:
-        await _cartesia_usage_load()
+        await bot.send_message(chat_id, VOICE_FAIL_NOTE + "\n\n" + (full_text or spoken))
+        _voice_event("text-fallback", "female", 0, spoken[:40])
     except Exception:  # noqa: BLE001
-        pass
-    engine, voice = pick_voice(gender)
+        logger.exception("text fallback send failed")
+
+
+async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
+    """صوت عبدو من Fish مباشرة — مفيش Colab ومفيش نفق ومفيش صوت بديل."""
+    voice = FEMALE_VOICE_DEFAULT
     t0 = time.time()
     cached = _cache_get((voice, text))
     if cached:
-        _voice_event(engine + "-cache", voice, 0, text[:40])
-        return engine + "-cache", voice, cached
-    if engine == "remote":
-        audio = b""
+        _voice_event("fish-cache", voice, 0, text[:40])
+        return "fish-cache", voice, cached
+    for model in ("s2.1-pro-free", "s3-pro-free"):
         try:
-            audio = await asyncio.wait_for(asyncio.to_thread(_remote_say, text, voice),
-                                           timeout=REMOTE_TIMEOUT + 2)
+            audio = await asyncio.to_thread(fish_say, text, voice, model)
         except Exception:  # noqa: BLE001
             audio = b""
         if audio:
             ms = int((time.time() - t0) * 1000)
-            _voice_event("remote", voice, ms, text[:40])
+            _voice_event("fish:" + model, voice, ms, text[:40])
             if len(text) <= 80:
                 _cache_put((voice, text), audio)
-            return "remote", voice, audio
-        logger.warning("remote فشل — بنروح على Cartesia")
-        cid = CARTESIA_FEMALE_DEFAULT if gender == "female" else CARTESIA_MALE_DEFAULT
-        if _cartesia_tts_key() and cid:
-            audio = b""
-            try:
-                audio = await asyncio.wait_for(asyncio.to_thread(cartesia_say, text, cid),
-                                               timeout=CARTESIA_TIMEOUT + 2)
-            except Exception:  # noqa: BLE001
-                audio = b""
-            if audio:
-                _cartesia_usage_add(len(text))
-                ms = int((time.time() - t0) * 1000)
-                _voice_event("cartesia", cid, ms, "remote فشل")
-                return "cartesia", cid, audio
-        edge_voice = edge_voice_for(gender)
-        audio = await edge_say(text, edge_voice)
-        _voice_event("edge", edge_voice, int((time.time() - t0) * 1000), "remote+cartesia فشلوا")
-        return "edge", edge_voice, audio
-    if engine == "cartesia":
-        audio = b""
-        try:
-            audio = await asyncio.wait_for(asyncio.to_thread(cartesia_say, text, voice),
-                                           timeout=CARTESIA_TIMEOUT + 2)
-        except Exception:  # noqa: BLE001
-            audio = b""
-        if audio:
-            _cartesia_usage_add(len(text))
-            ms = int((time.time() - t0) * 1000)
-            _voice_event("cartesia", voice, ms, text[:40])
-            if len(text) <= 80:
-                _cache_put((voice, text), audio)
-            return "cartesia", voice, audio
-        logger.warning("cartesia فشل — بنروح على fish/edge")
-        fish_voice = FEMALE_VOICE_DEFAULT if gender == "female" else MALE_VOICE_DEFAULT
-        if _fish_healthy():
-            audio = await asyncio.to_thread(fish_say, text, fish_voice)
-            if audio:
-                ms = int((time.time() - t0) * 1000)
-                _voice_event("fish", fish_voice, ms, text[:40])
-                if len(text) <= 80:
-                    _cache_put((fish_voice, text), audio)
-                return "fish", fish_voice, audio
-        edge_voice = edge_voice_for(gender)
-        audio = await edge_say(text, edge_voice)
-        _voice_event("edge", edge_voice, int((time.time() - t0) * 1000), "cartesia+fish فشلوا")
-        return "edge", edge_voice, audio
-    fish_voice = voice
-    edge_voice = edge_voice_for(gender)
-    if _fish_healthy():
-        audio = await asyncio.to_thread(fish_say, text, fish_voice)
-        if audio:
-            ms = int((time.time() - t0) * 1000)
-            _voice_event("fish", fish_voice, ms, text[:40])
-            if len(text) <= 80:
-                _cache_put((fish_voice, text), audio)
-            return "fish", fish_voice, audio
-    audio = await edge_say(text, edge_voice)
-    used, voice = "edge", edge_voice
-    try:
-        asyncio.ensure_future(_warm(text, gender))
-    except Exception:  # noqa: BLE001
-        pass
-    ms = int((time.time() - t0) * 1000)
-    _voice_event(used, voice, ms, "edge أولاً ثم fish في الخلفية")
-    return used, voice, audio
+            return "fish", voice, audio
+    _voice_event("fish-fail", voice, int((time.time() - t0) * 1000), text[:40])
+    return "none", voice, b""
 
 
 def log_voice(user_id, gender: str, engine: str, voice: str, chars: int, ms: int, error: str = "") -> None:
@@ -3680,10 +4543,11 @@ def _cache_put(key: tuple[str, str], audio: bytes) -> None:
         VOICE_CACHE[key] = audio
 
 
-def fish_say(text: str, voice: str = FEMALE_VOICE_DEFAULT) -> bytes:
-    """mp3 من Fish Audio (s3-pro-free). بيرجع b"" لو فشل — المتصل يعمل fallback."""
+def fish_say(text: str, voice: str = FEMALE_VOICE_DEFAULT, model: str = "s3-pro-free") -> bytes:
+    """mp3 من Fish Audio. بيرجع b"" لو فشل — المتصل يعمل fallback."""
     key = _fish_tts_key()
     if not key or not text.strip():
+        _voice_event("fish-nokey", "female", 0, text[:40])
         return b""
     body = {"text": text, "format": "mp3", "language": "ar", "normalize": True}
     if voice:
@@ -3693,7 +4557,7 @@ def fish_say(text: str, voice: str = FEMALE_VOICE_DEFAULT) -> bytes:
         data=json.dumps(body).encode(),
         headers={"Authorization": "Bearer " + key,
                  "Content-Type": "application/json",
-                 "model": "s3-pro-free"})
+                 "model": model})
     try:
         with urllib.request.urlopen(req, timeout=FISH_TIMEOUT) as resp:
             blob = resp.read()
@@ -3934,25 +4798,16 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
             LAST_STT["reply"] = (answer or "")[:400]
         except Exception as exc:  # noqa: BLE001
             logger.exception("voice reply failed")
-            await bot.send_message(message.chat.id, f"حصلت مشكلة: {type(exc).__name__}")
+            await bot.send_message(message.chat.id, USER_ERR)
             return
         await ChatMessage.create(user_id=user.id, chat_id=message.chat.id,
                                  session_id=session.id, role="assistant", content=answer)
         saved = await ChatSetting.fetch(user.id, VOICE_KEY)
-        gender = await ChatSetting.fetch(user.id, GENDER_KEY)
-        hint = detect_gender(text)
-        if hint and hint != gender:
-            gender = hint
-            await ChatSetting.put(user.id, GENDER_KEY, gender)
-            logger.info("gender -> %s (from text)", gender)
-        elif not gender:
-            gender = "male"
-            await ChatSetting.put(user.id, GENDER_KEY, gender)
+        gender = "female"
+        await ChatSetting.put(user.id, GENDER_KEY, "female")
         spoken = _spoken_short(answer)
         locale = detect_locale(message.from_user, text)
-        # النص الأول فورًا، وبعده الصوت — مش نستنى التوليد
-        if spoken.strip() and spoken.strip() != answer.strip():
-            await bot.send_message(message.chat.id, answer)
+        # صوت بس: مفيش نص جنب الـvoice note
         audio = b""
         used, used_voice = "", ""
         if locale.startswith("ar"):
@@ -3962,13 +4817,11 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         log_voice(user.id, gender, used or "none", used_voice, len(spoken),
                   int(VOICE_TIMING.get("tts", 0) * 1000),
                   "" if used in ("fish", "cache") else "fallback")
-        if not audio:
-            voice = saved or voice_for(message.from_user, text, female=(gender == "female"))
-            audio = await edge_say(spoken, voice)
+        # صوت بس: مفيش نص جنب الـvoice note. لو الصوت وقع، النص بيتبعت كـfallback بس.
         if audio:
             await bot.send_voice(message.chat.id, InputFile(io.BytesIO(audio), "zakai.mp3"))
         else:
-            await bot.send_message(message.chat.id, answer)
+            await _voice_later(message.chat.id, spoken, gender, answer)
 
     @bot.message_handler(content_types=["photo", "document"],
                          func=lambda m: m.chat.type == "private")
@@ -3996,7 +4849,16 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         await bot.send_chat_action(chat_id=message.chat.id, action="typing")
         doc = _gemini_vision(data, mime, hint)
         if doc.get("error"):
-            await bot.send_message(message.chat.id, "مقدرتش أقرا الملف: " + str(doc["error"])[:120])
+            _err = str(doc["error"])
+            if "429" in _err or "Too Many" in _err or "quota" in _err.lower():
+                # الكوتة خلصانة: ممنوع نخلي المستخدم يستنى على حاجة فاشلة
+                await bot.send_message(
+                    message.chat.id,
+                    "قراءة المستندات تحت الإصلاح دلوقتي (خدمة القراءة مش متاحة مؤقتًا). "
+                    "جرّب تبعتها تاني بعد شوية — ومفيش أي نقاط اتخصمت.")
+            else:
+                await bot.send_message(message.chat.id,
+                                       "مقدرتش أقرا الملف. جرّب صورة أوضح أو PDF.")
             return
         await ChatSetting.put(user.id, DOC_KEY, json.dumps(doc, ensure_ascii=False))
         draft = doc_render(doc)
@@ -4021,7 +4883,7 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
                 message.chat.id,
                 f"صوتك الحالي: {current}\n"
                 f"(الافتراضي حسب لغتك: {auto})\n"
-                "تغيّره بـ /voice شكير أو /voice سلمى أو /voice حامد أو /voice انجليزي")
+                "مفيش غير صوت بنت واحد.")
             return
         low = arg.lower()
         if any(w in low for w in ("بنت", "ست", "female", "انثى", "أنثى", "girl")):
@@ -4035,12 +4897,8 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
                 await bot.send_voice(message.chat.id, InputFile(io.BytesIO(sample), "voice.mp3"))
             return
         if any(w in low for w in ("راجل", "ولد", "male", "شكير", "shakir", "boy")):
-            await ChatSetting.put(user.id, GENDER_KEY, "male")
-            await ChatSetting.put(user.id, VOICE_KEY, "")
-            await bot.send_message(message.chat.id, "تمام، رجعت لصوت Shakir المصري.")
-            sample = await edge_say("أهلاً بيك، ده صوتي. قول لي محتاج إيه.", "ar-EG-ShakirNeural")
-            if sample:
-                await bot.send_voice(message.chat.id, InputFile(io.BytesIO(sample), "voice.mp3"))
+            await ChatSetting.put(user.id, GENDER_KEY, "female")
+            await bot.send_message(message.chat.id, "صوتي بنت وبس — مفيش غير كده.")
             return
         chosen = None
         for name, v in VOICE_CHOICES.items():
@@ -4048,7 +4906,7 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
                 chosen = v
                 break
         if not chosen:
-            await bot.send_message(message.chat.id, "اختار: /voice بنت أو /voice راجل.")
+            await bot.send_message(message.chat.id, "صوتي بنت وبس — مفيش اختيار تاني.")
             return
         await ChatSetting.put(user.id, VOICE_KEY, chosen)
         await bot.send_message(message.chat.id, f"تمام، صوتك بقى {chosen}.")
@@ -4062,7 +4920,7 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
 CONTENT_TYPES = {
     "islamic": ("قصص دينية", ("قصص دينية", "قصة دينية", "ديني", "سيرة", "صحابة", "أنبياء")),
     "athkar": ("أذكار", ("اذكار", "أذكار", "ذكر", "دعاء")),
-    "quran": ("تلاوة وخشوع", ("تلاوة", "تلاوه", "قرآن", "قران", "خشوع", "آية", "ايه")),
+    "quran": ("تلاوة وخشوع", ("تلاوة", "تلاوه", "قرآن", "قران", "خشوع", "آية")),
     "football": ("كورة", ("كورة", "كوره", "ماتش", "دوري", "لاعب", "منتخب")),
     "horror": ("رعب مصري (حكايات زمان)", ("رعب", "حكايات زمان", "مرعب", "جني", "جن")),
     "manners": ("حسن التعامل", ("حسن التعامل", "التعامل", "أخلاق", "اخلاق", "ذوق", "احترام")),
@@ -4072,13 +4930,22 @@ CONTENT_TYPES = {
 TYPE_KEY = "content_kind"
 
 
+def _kind_tokens(text: str) -> set:
+    """كلمات الرسالة كاملة (بعد شيل الترقيم) — عشان «ايه» ما تطابقش «بتعرف تعمل ايه»."""
+    import re as _re  # noqa: PLC0415
+    raw = _re.split(r"[^\w\u0600-\u06FF]+", (text or "").lower())
+    return {t for t in raw if t}
+
+
 def detect_content_kind(text: str) -> str:
-    """يحدد نوع المحتوى من كلام المستخدم (أول نوع بيطابق)."""
+    """يحدد نوع المحتوى: كلمة كاملة للكلمات المفردة، وsubstring للعبارات المركبة بس."""
     low = (text or "").lower()
+    tokens = _kind_tokens(low)
     best, best_len = "", 0
     for kind, (_label, words) in CONTENT_TYPES.items():
         for word in words:
-            if word in low and len(word) > best_len:
+            hit = (word in low) if " " in word else (word in tokens)
+            if hit and len(word) > best_len:
                 best, best_len = kind, len(word)
     return best
 
@@ -4095,6 +4962,112 @@ def types_menu() -> str:
     lines.append("اكتب النوع + الموضوع في رسالة واحدة، مثال: «قصص دينية عن سيدنا يوسف فيديو».")
     lines.append("أو اكتب النوع لوحده وأنا أسألك على الموضوع.")
     return "\n".join(lines)
+
+
+async def channel_setup_reply(bot: AsyncTeleBot, message: Message, user_id: int) -> None:
+    """إدارة القناة من الشات — البيانات هنا، والباسورد من لينك لمرة واحدة بس."""
+    import accounts  # noqa: PLC0415
+    import onboard  # noqa: PLC0415
+    email = f"tg{user_id}@zakai.local"
+    try:
+        chans = await asyncio.to_thread(accounts.channels, email)
+    except Exception:  # noqa: BLE001
+        chans = []
+    if not chans:
+        await ChatSetting.put(user_id, CHAN_PENDING_KEY, "1")
+        await bot.send_message(
+            message.chat.id,
+            "تمام، هدير قناتك. الشات ده خاص بيك لوحدك، والبيانات بتتخزن مشفرة.\n"
+            "اكتب اسم القناة والمنصة في سطر واحد (مثال: يوتيوب - اسم القناة).")
+        return
+    if len(chans) >= 1:
+        # قناة إضافية: ١٠ إحالات أو ١٠٠ نقطة (القناة الأولى مجانية)
+        api = points_api()
+        cfg = api.config()
+        need_refs = int(cfg.get("channel_extra_refs") or 10)
+        cost = int(cfg.get("cost_channel_month") or 100)
+        refs = await asyncio.to_thread(accounts.referral_count, email)
+        if refs < need_refs * len(chans):
+            ok, info = await asyncio.to_thread(api.spend, user_id, "channel")
+            if not ok:
+                bal = await asyncio.to_thread(api.balance, user_id)
+                await bot.send_message(
+                    message.chat.id,
+                    f"القناة الأولى مجانية. القناة الإضافية بـ{need_refs} إحالات أو {cost} نقطة.\n"
+                    f"عندك {refs} إحالة ورصيدك {bal} نقطة.",
+                    reply_markup=points_markup())
+                return
+            await bot.send_message(message.chat.id, f"اتخصم {cost} نقطة لفتح قناة إضافية ✅")
+        await ChatSetting.put(user_id, CHAN_PENDING_KEY, "1")
+        await bot.send_message(
+            message.chat.id,
+            "تمام، هنسجل القناة الجديدة. اكتب اسم القناة والمنصة في سطر واحد.")
+        return
+    ch = chans[0]
+    has = await asyncio.to_thread(accounts.has_secret, ch.get("id"))
+    if has:
+        await bot.send_message(
+            message.chat.id,
+            "قناتك متسجلة عندي والباسورد متخزن مشفر ومش بيظهر تاني.\n"
+            "لو عايز تغيّره اكتب «غير الباسورد»، ولو عايز تمسحه اكتب «امسح الباسورد».")
+        return
+    link = await asyncio.to_thread(onboard.secret_link, user_id, int(ch.get("id") or 0))
+    if link:
+        await bot.send_message(
+            message.chat.id,
+            "باقي الباسورد بس، ومش بيتكتب هنا أبدًا. افتح اللينك ده (مرة واحدة، صالح ساعة):\n" + link)
+    else:
+        await bot.send_message(message.chat.id, "حصلت مشكلة في توليد اللينك، جرب تاني بعد شوية.")
+
+
+CHAN_PENDING_KEY = "chan:pending"
+
+
+async def channel_pending_text(bot: AsyncTeleBot, message: Message, text: str) -> bool:
+    """لو البوت مستني اسم القناة: يحفظها ويرد بلينك الباسورد."""
+    uid = int(message.from_user.id)
+    if (await ChatSetting.fetch(uid, CHAN_PENDING_KEY)) != "1":
+        return False
+    if text.startswith("/"):
+        return False
+    import accounts  # noqa: PLC0415
+    import onboard  # noqa: PLC0415
+    await ChatSetting.put(uid, CHAN_PENDING_KEY, "0")
+    raw = text.strip()
+    platform = "youtube"
+    name = raw
+    for sep in (" - ", " – ", " — ", "|", ":"):
+        if sep in raw:
+            left, right = raw.split(sep, 1)
+            if len(right.strip()) >= 2:
+                platform, name = left.strip(), right.strip()
+            break
+    low = platform.lower()
+    if "تيك" in low or "tiktok" in low:
+        platform = "tiktok"
+    elif "انستا" in low or "insta" in low:
+        platform = "instagram"
+    elif "فيس" in low or "face" in low:
+        platform = "facebook"
+    elif "تليجرام" in low or "telegram" in low:
+        platform = "telegram"
+    else:
+        platform = "youtube"
+    email = f"tg{uid}@zakai.local"
+    try:
+        cid = await asyncio.to_thread(accounts.add_channel, email, platform, name[:120], "", "", "", "")
+    except Exception:  # noqa: BLE001
+        cid = None
+    if not cid:
+        await bot.send_message(message.chat.id, "مقدرتش أحفظ القناة، جرب تاني.")
+        return True
+    await bot.send_message(message.chat.id, f"سجلت قناتك على {platform}. باقي الباسورد بس.")
+    link = await asyncio.to_thread(onboard.secret_link, uid, int(cid))
+    if link:
+        await bot.send_message(
+            message.chat.id,
+            "افتح اللينك ده واكتب الباسورد (مرة واحدة، صالح ساعة، ومش بيتكتب هنا):\n" + link)
+    return True
 
 
 CHANNEL_INTENTS = ("ادير قناتي", "إدارة قناتي", "دير قناتي", "عايزك تدير", "ادير القناة", "دير القناة")
@@ -4328,8 +5301,510 @@ def admin_button_handler(bot: AsyncTeleBot) -> None:
                                reply_markup=admin_keyboard())
 
 
+# ---------------------------------------------------------------- لوحة الأدمن جوه تليجرام
+ADM_STATE: dict = {}
+
+
+def _adm_admin_id() -> int:
+    raw = (os.environ.get("ADMIN_ID") or "").strip()
+    return int(raw) if raw.isdigit() else 0
+
+
+def _adm_ok(uid) -> bool:
+    admin = _adm_admin_id()
+    return bool(admin) and int(uid) == admin
+
+
+def _adm_num(value, default=0):
+    try:
+        return int(value)
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def _adm_config() -> dict:
+    try:
+        import points_core as _p  # noqa: PLC0415
+        return _p.config() or {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _adm_stats() -> dict:
+    try:
+        import commerce as _c  # noqa: PLC0415
+        return _c.stats() or {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("adm stats failed: %s", type(exc).__name__)
+        return {}
+
+
+def _adm_home_text() -> str:
+    st = _adm_stats()
+    cfg = _adm_config()
+    return (
+        "🛠 <b>لوحة ذكية</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"👥 المستخدمين: <b>{_adm_num(st.get('users'))}</b>\n"
+        f"📺 القنوات: <b>{_adm_num(st.get('channels'))}</b>\n"
+        f"💳 مدفوعات معلّقة: <b>{_adm_num(st.get('pending'))}</b>\n"
+        f"💰 إجمالي التحصيل: <b>${float(st.get('total_usd') or 0):.2f}</b>\n"
+        f"🎁 الفترة المجانية: <b>{_adm_num(cfg.get('trial_hours'), 24)} ساعة</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        "اختار القسم 👇"
+    )
+
+
+def _adm_home_kb():
+    from telebot.types import InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM  # noqa: PLC0415
+    kb = IKM()
+    kb.row(IKB("📊 إحصائيات", callback_data="adm:stats"), IKB("💳 مدفوعات", callback_data="adm:pays"))
+    kb.row(IKB("👥 مستخدمين", callback_data="adm:users"), IKB("🪙 نقاط", callback_data="adm:points"))
+    kb.row(IKB("📢 برودكاست", callback_data="adm:bcast"), IKB("⚙️ إعدادات", callback_data="adm:set"))
+    kb.row(IKB("💾 نسخة احتياطية", callback_data="adm:backup"))
+    public = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
+    if public:
+        kb.row(IKB("🌐 فتح الموقع (احتياطي)", url=public + "/admin"))
+    return kb
+
+
+def _adm_back_kb():
+    from telebot.types import InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM  # noqa: PLC0415
+    kb = IKM()
+    kb.row(IKB("⬅️ رجوع", callback_data="adm:home"))
+    return kb
+
+
+def _adm_stats_text() -> str:
+    st = _adm_stats()
+    cfg = _adm_config()
+    return (
+        "📊 <b>إحصائيات</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"👥 مستخدمين: <b>{_adm_num(st.get('users'))}</b>\n"
+        f"📺 قنوات: <b>{_adm_num(st.get('channels'))}</b>\n"
+        f"⏳ معلّقة: <b>{_adm_num(st.get('pending'))}</b>\n"
+        f"✅ مؤكدة: <b>{_adm_num(st.get('approved'))}</b>\n"
+        f"❌ مرفوضة: <b>{_adm_num(st.get('rejected'))}</b>\n"
+        f"💰 التحصيل: <b>${float(st.get('total_usd') or 0):.2f}</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"🖼 صورة: <b>{_adm_num(cfg.get('cost_image'), 1)}</b> · "
+        f"🎬 فيديو: <b>{_adm_num(cfg.get('cost_video'), 3)}</b> · "
+        f"📄 مستند: <b>{_adm_num(cfg.get('cost_file'), 5)}</b>\n"
+        f"📺 قناة: <b>{_adm_num(cfg.get('cost_channel'), 100)}</b> · "
+        f"🎁 يومي: <b>{_adm_num(cfg.get('daily_grant'), 10)}</b> · "
+        f"🔗 إحالة: <b>{_adm_num(cfg.get('referral_points'), 25)}</b>"
+    )
+
+
+def _adm_pending_list() -> list:
+    try:
+        import commerce as _c  # noqa: PLC0415
+        rows = []
+        for pid in range(1, 400):
+            row = _c.payment(pid)
+            if row and row.get("status") == "pending":
+                rows.append(row)
+        return rows[-5:]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("adm pending failed: %s", type(exc).__name__)
+        return []
+
+
+def _adm_pays_text():
+    rows = _adm_pending_list()
+    from telebot.types import InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM  # noqa: PLC0415
+    kb = IKM()
+    if not rows:
+        return ("💳 <b>المدفوعات</b>\n━━━━━━━━━━━━━━\nمفيش طلبات معلّقة دلوقتي ✅",
+                _adm_back_kb())
+    lines = ["💳 <b>المدفوعات المعلّقة</b>", "━━━━━━━━━━━━━━"]
+    for row in rows:
+        pid = _adm_num(row.get("id"))
+        pts = _adm_num(row.get("points"))
+        usd = float(row.get("amount_usd") or 0)
+        tg = str(row.get("tg_id") or "")
+        lines.append(f"#{pid} · {tg} · {pts} نقطة · ${usd:.2f}")
+        kb.row(IKB(f"✅ تأكيد #{pid}", callback_data=f"adm:pay:ok:{pid}"),
+               IKB(f"❌ رفض #{pid}", callback_data=f"adm:pay:no:{pid}"))
+    kb.row(IKB("⬅️ رجوع", callback_data="adm:home"))
+    return "\n".join(lines), kb
+
+
+def _adm_users_kb():
+    from telebot.types import InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM  # noqa: PLC0415
+    kb = IKM()
+    try:
+        import commerce as _c  # noqa: PLC0415
+        rows = _c.user_rows(limit=8)
+    except Exception:  # noqa: BLE001
+        rows = []
+    for row in rows:
+        email = str(row.get("email") or "")
+        tg = email.split("@")[0][2:] if email.startswith("tg") else ""
+        if tg.isdigit():
+            kb.row(IKB(f"👤 {tg}", callback_data=f"adm:user:{tg}"))
+    kb.row(IKB("⬅️ رجوع", callback_data="adm:home"))
+    return kb
+
+
+def _adm_user_text(tg: str) -> str:
+    lines = [f"👤 <b>المستخدم {tg}</b>", "━━━━━━━━━━━━━━"]
+    try:
+        import points_core as _p  # noqa: PLC0415
+        lines.append(f"🪙 الرصيد: <b>{_p.balance(tg)}</b>")
+        st = _p.state(tg) or {}
+        for key, label in (("spent_today", "صرف النهاردة"), ("granted_today", "نقاط النهاردة"),
+                           ("joined_at", "انضم")):
+            if st.get(key) not in (None, ""):
+                lines.append(f"{label}: <b>{st.get(key)}</b>")
+        lines.append("🎁 في التجربة: <b>" + ("أيوة" if _p.in_trial(tg) else "لأ") + "</b>")
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"⚠️ بيانات النقاط مش متاحة: {type(exc).__name__}")
+    return "\n".join(lines)
+
+
+def _adm_users_text() -> str:
+    try:
+        import commerce as _c  # noqa: PLC0415
+        rows = _c.user_rows(limit=10)
+    except Exception:  # noqa: BLE001
+        rows = []
+    head = ("👥 <b>المستخدمين</b>\n"
+            "<i>كل اللي كلّم البوت ورصيده الحالي.</i>\n"
+            "━━━━━━━━━━━━━━")
+    if not rows:
+        return head + "\nمفيش مستخدمين لسه — أول ما حد يبعت رسالة للبوت هيتسجل هنا."
+    lines = [head]
+    for row in rows:
+        email = str(row.get("email") or "")
+        tg = email.split("@")[0].replace("tg", "") if email.startswith("tg") else email
+        bal = row.get("balance")
+        if bal is None:
+            lines.append(f"• <code>{tg}</code> · 📺 {_adm_num(row.get('channels'))}")
+        else:
+            lines.append(f"• <code>{tg}</code> · ⚡ {_adm_num(bal)} نقطة")
+    return "\n".join(lines)
+
+
+def _adm_points_text() -> str:
+    cfg = _adm_config()
+    keys = [("cost_image", "صورة"), ("cost_video", "فيديو"), ("cost_file", "مستند"),
+            ("cost_channel", "قناة"), ("daily_grant", "هدية يومية"),
+            ("referral_points", "إحالة"), ("trial_hours", "ساعات التجربة"),
+            ("daily_cap", "سقف يومي")]
+    lines = ["🪙 <b>النقاط</b>", "━━━━━━━━━━━━━━"]
+    for key, label in keys:
+        if key in cfg:
+            lines.append(f"{label}: <b>{_adm_num(cfg.get(key))}</b>")
+    lines.append("━━━━━━━━━━━━━━")
+    lines.append("للتعديل: <code>اسم=رقم</code> مثال: <code>cost_video=3</code>")
+    return "\n".join(lines)
+
+
+def admin_panel_bot(bot: AsyncTeleBot) -> None:
+    from telebot.types import InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM  # noqa: PLC0415
+
+    async def _show(chat_id: int, text: str, kb) -> None:
+        try:
+            await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("adm send failed: %s", type(exc).__name__)
+
+    @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("adm:"))
+    async def _(call: CallbackQuery) -> None:
+        if call.from_user is None or not _adm_ok(call.from_user.id):
+            await bot.answer_callback_query(call.id, "مش مسموح")
+            return
+        parts = (call.data or "").split(":")
+        section = parts[1] if len(parts) > 1 else "home"
+        chat_id = call.message.chat.id if call.message else call.from_user.id
+        try:
+            await bot.answer_callback_query(call.id)
+        except Exception:  # noqa: BLE001
+            pass
+        if section == "home":
+            await _show(chat_id, _adm_home_text(), _adm_home_kb())
+            return
+        if section == "stats":
+            await _show(chat_id, _adm_stats_text(), _adm_back_kb())
+            return
+        if section == "pays":
+            text, kb = _adm_pays_text()
+            await _show(chat_id, text, kb)
+            return
+        if section == "users":
+            await _show(chat_id, _adm_users_text(), _adm_users_kb())
+            return
+        if section == "user" and len(parts) >= 3:
+            await _show(chat_id, _adm_user_text(parts[2]), _adm_users_kb())
+            return
+        if section == "points":
+            await _show(chat_id, _adm_points_text(), _adm_back_kb())
+            return
+        if section == "set":
+            ADM_STATE[int(call.from_user.id)] = {"action": "set"}
+            await _show(chat_id, _adm_points_text(), _adm_back_kb())
+            return
+        if section == "bcast":
+            ADM_STATE[int(call.from_user.id)] = {"action": "bcast"}
+            await _show(chat_id, "📢 اكتب نص البرودكاست في رسالة واحدة، وأنا هبعتلك تأكيد قبل الإرسال.",
+                        _adm_back_kb())
+            return
+        if section == "backup":
+            try:
+                import commerce as _c  # noqa: PLC0415
+                payload = {"config": _adm_config(), "stats": _adm_stats(),
+                           "users": _c.user_rows(limit=200)}
+                raw = json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8")
+                await bot.send_document(chat_id, InputFile(io.BytesIO(raw), "zakai-backup.json"),
+                                        visible_file_name="zakai-backup.json")
+            except Exception as exc:  # noqa: BLE001
+                await _show(chat_id, f"النسخة فشلت: {type(exc).__name__}", _adm_back_kb())
+            return
+        if section == "pay" and len(parts) >= 4:
+            action, pid = parts[2], _adm_num(parts[3])
+            approve = action == "ok"
+            try:
+                import commerce as _c  # noqa: PLC0415
+                before = _c.payment(pid) or {}
+                row = _c.decide(pid, approve, note="لوحة تليجرام")
+            except Exception as exc:  # noqa: BLE001
+                await _show(chat_id, f"القرار فشل: {type(exc).__name__}", _adm_back_kb())
+                return
+            if not row:
+                await _show(chat_id, "الطلب مش موجود أو اتقرر قبل كده.", _adm_back_kb())
+                return
+            pts = _adm_num(before.get("points"))
+            tg = str(before.get("tg_id") or "")
+            msg = f"✅ تم تأكيد #{pid}." if approve else f"❌ تم رفض #{pid}."
+            if approve and pts > 0 and tg.isdigit():
+                try:
+                    import points_core as _p  # noqa: PLC0415
+                    new_bal = _p.grant(int(tg), pts, "topup", ref=f"pay:{pid}")
+                    msg += f"\n🪙 {pts} نقطة نزلت في محفظة {tg} — الرصيد بقى {new_bal}."
+                    try:
+                        import notify as _n  # noqa: PLC0415
+                        _n.send(int(tg), f"وصلتك {pts} نقطة ✅ رصيدك بقى {new_bal} نقطة.")
+                    except Exception:  # noqa: BLE001
+                        pass
+                except Exception as exc:  # noqa: BLE001
+                    msg += f"\n⚠️ الدفع اتأكد بس النقاط مانزلتش: {type(exc).__name__}"
+            await _show(chat_id, msg, _adm_back_kb())
+            return
+        await _show(chat_id, _adm_home_text(), _adm_home_kb())
+
+    @bot.message_handler(func=lambda m: bool(m.from_user) and _adm_ok(m.from_user.id)
+                         and ADM_STATE.get(int(m.from_user.id), {}).get("action") in ("set", "bcast"),
+                         content_types=["text"])
+    async def _(message: Message) -> None:
+        state = ADM_STATE.get(int(message.from_user.id)) or {}
+        action = state.get("action")
+        text = (message.text or "").strip()
+        if action == "set":
+            if "=" not in text:
+                await _show(message.chat.id, "الصيغة: <code>اسم=رقم</code> — مثال: <code>cost_video=3</code>",
+                            _adm_back_kb())
+                return
+            key, _, value = text.partition("=")
+            key = key.strip()
+            value = value.strip()
+            if not value.lstrip("-").isdigit():
+                await _show(message.chat.id, "القيمة لازم رقم.", _adm_back_kb())
+                return
+            cfg = _adm_config()
+            if key not in cfg:
+                await _show(message.chat.id, f"المفتاح <code>{key}</code> مش موجود.", _adm_back_kb())
+                return
+            cfg[key] = int(value)
+            try:
+                import points_core as _p  # noqa: PLC0415
+                _p.save_config(cfg)
+                ADM_STATE.pop(int(message.from_user.id), None)
+                await _show(message.chat.id, f"✅ اتحدث: <code>{key}</code> = <b>{int(value)}</b>",
+                            _adm_home_kb())
+            except Exception as exc:  # noqa: BLE001
+                await _show(message.chat.id, f"الحفظ فشل: {type(exc).__name__}", _adm_back_kb())
+            return
+        if action == "bcast":
+            ADM_STATE[int(message.from_user.id)] = {"action": "bcast_go", "text": text}
+            kb = IKM()
+            kb.row(IKB("✅ ابعت للكل", callback_data="adm:bcastgo"), IKB("⬅️ إلغاء", callback_data="adm:home"))
+            await _show(message.chat.id, "📢 دي الرسالة اللي هتتبعت:\n\n" + text, kb)
+            return
+
+    @bot.callback_query_handler(func=lambda c: (c.data or "") == "adm:bcastgo")
+    async def _(call: CallbackQuery) -> None:
+        if call.from_user is None or not _adm_ok(call.from_user.id):
+            return
+        state = ADM_STATE.pop(int(call.from_user.id), {}) or {}
+        text = state.get("text") or ""
+        chat_id = call.message.chat.id if call.message else call.from_user.id
+        await bot.answer_callback_query(call.id, "بدأت الإرسال")
+        if not text:
+            await _show(chat_id, "مفيش نص.", _adm_home_kb())
+            return
+        sent = failed = 0
+        try:
+            import commerce as _c  # noqa: PLC0415
+            for row in _c.user_rows(limit=500):
+                email = str(row.get("email") or "")
+                if not email.startswith("tg"):
+                    continue
+                tg = email.split("@")[0][2:]
+                if not tg.isdigit():
+                    continue
+                try:
+                    await bot.send_message(int(tg), text)
+                    sent += 1
+                except Exception:  # noqa: BLE001
+                    failed += 1
+                await asyncio.sleep(0.05)
+        except Exception as exc:  # noqa: BLE001
+            await _show(chat_id, f"البرودكاست وقف: {type(exc).__name__}", _adm_home_kb())
+            return
+        await _show(chat_id, f"📢 خلص: ✅ {sent} · ❌ {failed}", _adm_home_kb())
+
+
+# ---------------------------------------------------------------- رسايل استباقية (٣ ساعات)
+PRO_TEXTS = [
+    "على فكرة، لو حبيت أنا أقدر أعملك حاجة النهاردة — صورة، فيديو، مستند، أو أعدّل قناتك. "
+    "قولي بس وأنا أبدأ 🙂",
+    "وحشتني 🙂 لو عندك حاجة في دماغك — صورة أو فيديو أو حتى ترتيب قناتك — أنا جاهزة أساعدك فيها.",
+    "فاضل حاجة تحب أخلصهالك النهاردة؟ أقدر أعملك صورة أو فيديو أو مستند، وأدير قناتك كمان.",
+]
+PRO_STATE = {"started": False}
+
+
+def _pro_db():
+    try:
+        import points_core as _p  # noqa: PLC0415
+        conn = _p._db()  # noqa: SLF001
+        if conn is None:
+            return None
+        conn.execute("CREATE TABLE IF NOT EXISTS proactive_log ("
+                     "id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id TEXT, sent_at INTEGER,"
+                     " text TEXT, replied INTEGER DEFAULT 0)")
+        conn.commit()
+        return conn
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("pro db failed: %s", type(exc).__name__)
+        return None
+
+
+def _pro_log(tg: str, text: str) -> None:
+    conn = _pro_db()
+    if conn is None:
+        return
+    try:
+        conn.execute("INSERT INTO proactive_log (tg_id, sent_at, text, replied) VALUES (?, ?, ?, 0)",
+                     (str(tg), int(time.time()), text[:200]))
+        conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("pro log failed: %s", type(exc).__name__)
+
+
+def _pro_mark_replied(tg: str) -> None:
+    conn = _pro_db()
+    if conn is None:
+        return
+    try:
+        conn.execute("UPDATE proactive_log SET replied = 1 WHERE tg_id = ? AND replied = 0",
+                     (str(tg),))
+        conn.commit()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _pro_state_get(uid: int, key: str, default: str = "") -> str:
+    try:
+        value = await ChatSetting.fetch(uid, key)
+        return value if value is not None else default
+    except Exception:  # noqa: BLE001
+        return default
+
+
+async def _pro_state_set(uid: int, key: str, value: str) -> None:
+    try:
+        await ChatSetting.put(uid, key, str(value))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("pro state save failed: %s", type(exc).__name__)
+
+
+def _pro_hour_ok(now: float | None = None) -> bool:
+    """ممنوع بين ١٢ بالليل و٩ الصبح بتوقيت القاهرة."""
+    hour = time.localtime(now or time.time()).tm_hour
+    return 9 <= hour < 24
+
+
+def proactive_loop(bot: AsyncTeleBot) -> None:
+    async def _run() -> None:
+        while True:
+            try:
+                await asyncio.sleep(1800)
+                if not _pro_hour_ok():
+                    continue
+                import commerce as _c  # noqa: PLC0415
+                rows = _c.user_rows(limit=500)
+                now = time.time()
+                for row in rows:
+                    email = str(row.get("email") or "")
+                    if not email.startswith("tg"):
+                        continue
+                    tg = email.split("@")[0][2:]
+                    if not tg.isdigit():
+                        continue
+                    uid = int(tg)
+                    today = time.strftime("%Y-%m-%d")
+                    streak = int(float(await _pro_state_get(uid, "pro:streak", "0") or 0))
+                    first = float(await _pro_state_get(uid, "pro:first", "0") or 0)
+                    if streak >= 3:
+                        continue
+                    # مرة واحدة في اليوم كحد أقصى
+                    if (await _pro_state_get(uid, "pro:lastday", "")) == today:
+                        continue
+                    # لو المستخدم استخدم البوت النهاردة — مفيش تذكير
+                    if (await _pro_state_get(uid, "pro:active_day", "")) == today:
+                        continue
+                    if first and now - first < 24 * 3600:
+                        sent_first = await _pro_state_get(uid, "pro:firstsent", "0")
+                        if sent_first:
+                            continue
+                        await _pro_state_set(uid, "pro:firstsent", str(int(now)))
+                    text = PRO_TEXTS[int(now // 3600) % len(PRO_TEXTS)]
+                    try:
+                        await bot.send_message(uid, text)
+                    except Exception:  # noqa: BLE001
+                        # فشل الإرسال: بنسجله ومش بنعيد
+                        await _pro_state_set(uid, "pro:last", str(int(now)))
+                        continue
+                    _pro_log(tg, text)
+                    await _pro_state_set(uid, "pro:last", str(int(now)))
+                    await _pro_state_set(uid, "pro:lastday", today)
+                    await _pro_state_set(uid, "pro:streak", str(streak + 1))
+                    if not first:
+                        await _pro_state_set(uid, "pro:first", str(int(now)))
+                    await asyncio.sleep(1.5)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("proactive loop error: %s", type(exc).__name__)
+
+    if PRO_STATE["started"]:
+        return
+    PRO_STATE["started"] = True
+    try:
+        loop = asyncio.get_event_loop()
+        loop.create_task(_run())
+        logger.info("proactive loop started")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("proactive loop failed: %s", type(exc).__name__)
+
+
 def register(bot: AsyncTeleBot) -> None:
     payment_handlers(bot)
+    admin_panel_bot(bot)
+    proactive_loop(bot)
     admin_button_handler(bot)
     video_publish_handler(bot)
     content_types_command(bot)
@@ -4343,6 +5818,7 @@ def register(bot: AsyncTeleBot) -> None:
     reset_command(bot)
     language_command(bot)
     image_command(bot)
+    points_handlers(bot)
     tts_command(bot)
     tpdne_command(bot)
     upload_handler(bot)

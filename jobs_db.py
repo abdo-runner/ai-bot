@@ -25,13 +25,10 @@ _WRITABLE = ("tg_id", "kind", "params", "status", "started_at", "finished_at",
 
 
 def _connect():
-    url = os.environ.get("TURSO_DATABASE_URL", "").strip()
-    if not url:
-        DIAG["last_error"] = "TURSO_DATABASE_URL فاضي"
-        return None
+    """Turso لو موجود، وإلا SQLite محلي (db_local)."""
     try:
-        import libsql_experimental as libsql
-        conn = libsql.connect(url, auth_token=os.environ.get("TURSO_AUTH_TOKEN", "").strip())
+        import db_local
+        conn = db_local.connect()
         DIAG["connects"] += 1
     except Exception as exc:  # noqa: BLE001
         DIAG["last_error"] = "connect: " + type(exc).__name__ + ": " + str(exc)[:160]

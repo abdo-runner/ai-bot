@@ -35,6 +35,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from functools import wraps
 
+try:  # سلسلة الفيديو المجانية: بوابة حصة صريحة قبل أي طابور
+    import free_chain  # noqa: F401
+except Exception:  # noqa: BLE001
+    free_chain = None
+
 import onboard_boot  # noqa: E402  (يسجّل صفحات الأونبوردنج)
 
 from flask import (Flask, abort, jsonify, request, send_file, redirect, session,
@@ -404,6 +409,8 @@ def _boot() -> None:
 
 def ensure_booted() -> None:
     """يضمن إن الـloop شغال جوه العملية الحالية (بعد أي fork)."""
+    if os.environ.get("ZAKAI_NO_BOOT", "").strip() == "1":
+        return  # وضع الفحص الذاتي: من غير بوت ومن غير شبكة
     pid = os.getpid()
     with _boot_lock:
         thread = _holder["thread"]
@@ -1968,12 +1975,9 @@ _RENDER_TABLE = {"ok": False}
 
 def _render_db():
     """اتصال مباشر بـTurso — الطابور لازم يعيش بعد أي ريستارت أو ديبلوي."""
-    url = os.environ.get("TURSO_DATABASE_URL", "").strip()
-    if not url:
-        return None
     try:
-        import libsql_experimental as libsql
-        conn = libsql.connect(url, auth_token=os.environ.get("TURSO_AUTH_TOKEN", "").strip())
+        import db_local
+        conn = db_local.connect()
     except Exception as exc:  # noqa: BLE001
         log(f"render queue db connect failed: {type(exc).__name__}: {exc}")
         return None
@@ -2865,6 +2869,7 @@ def _warm_catalog(limit: int = 8) -> None:
         sys.argv = [(_argv[0] if _argv else "app")]
         try:
             import prep_catalog as _prep
+            _prep.main()  # التسخين بقى نداء صريح بدل ما يحصل وقت الاستيراد
         finally:
             sys.argv = _argv
     except Exception as exc:  # noqa: BLE001
@@ -2910,6 +2915,24 @@ VIDEO_ETA_TEXT = "تمام، بجهّز الفيديو وهبعتهولك هنا
 def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = None,
                     daily: str | None = None, opts: dict | None = None) -> str:
     """يحط job الفيديو في الطابور ويرجّع الآيدي (بيتنادى من البوت على تليجرام)."""
+    if free_chain is not None:
+        try:
+            _q = free_chain.quota_status()
+        except Exception as exc:  # noqa: BLE001
+            log(f"quota check failed: {type(exc).__name__}: {exc}")
+            _q = None
+        if _q and _q.get("left") is not None and _q["left"] <= 0:
+            _qid = secrets.token_hex(6)
+            VIDEO_JOBS[_qid] = {"status": "quota_done", "topic": topic,
+                                "started": time.time(), "chat_id": chat_id,
+                                "message": _q.get("message") or ""}
+            _b = _holder.get("bot")
+            if chat_id and _b:
+                try:
+                    _bot_call(_b.send_message, chat_id, _q.get("message") or "")
+                except Exception as exc:  # noqa: BLE001
+                    log(f"quota notice failed: {type(exc).__name__}: {exc}")
+            return _qid
     job_id = secrets.token_hex(6)
     VIDEO_JOBS[job_id] = {"status": "queued", "topic": topic, "started": time.time(),
                           "chat_id": chat_id, "kind": kind or "", "daily": daily or "",
@@ -3350,6 +3373,15 @@ def api_video_job():
     """يبدأ job فيديو حقيقي في الخلفية ويرجّع الآيدي."""
     if not _key_ok():
         abort(403)
+    if free_chain is not None:
+        try:
+            _q = free_chain.quota_status()
+        except Exception:  # noqa: BLE001
+            _q = None
+        if _q and _q.get("left") is not None and _q["left"] <= 0:
+            return jsonify(ok=False, error="quota_done",
+                           message=_q.get("message") or "",
+                           used=_q.get("used"), limit=_q.get("limit")), 429
     topic = (request.args.get("topic") or "فكرة سريعة من ذكية").strip()[:300]
     do_send = request.args.get("send") == "1"
     job_id = secrets.token_hex(6)

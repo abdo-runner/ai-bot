@@ -67,12 +67,10 @@ _TABLES = {"ok": False}
 
 # ---------------------------------------------------------------- connection
 def _connect():
-    url = os.environ.get("TURSO_DATABASE_URL", "").strip()
-    if not url:
-        return None
+    """Turso لو موجود، وإلا SQLite محلي — الحزمة لازم تشتغل من غير أي حساب خارجي."""
     try:
-        import libsql_experimental as libsql  # noqa: PLC0415
-        return libsql.connect(url, auth_token=os.environ.get("TURSO_AUTH_TOKEN", "").strip())
+        import db_local  # noqa: PLC0415
+        return db_local.connect()
     except Exception:  # noqa: BLE001
         return None
 
