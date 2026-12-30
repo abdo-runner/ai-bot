@@ -332,11 +332,11 @@ LOGIN_PAGE = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="ut
 body{margin:0;min-height:100vh;display:grid;place-items:center;background:#070b14;color:#eef2fb;
 font-family:"Segoe UI",Tahoma,system-ui,sans-serif;
 background-image:radial-gradient(700px 400px at 85% -10%,rgba(47,107,255,.25),transparent 60%)}
-.card{width:min(380px,92vw);background:#0e1526;border:1px solid #1d2740;border-radius:16px;padding:26px}
+.card{width:min(380px,92vw);max-width:100%;box-sizing:border-box;background:#0e1526;border:1px solid #1d2740;border-radius:16px;padding:22px}
 h1{font-size:20px;margin:0 0 6px}p{color:#8b96b2;font-size:13px;margin:0 0 18px;line-height:1.7}
-input{width:100%;background:#0a1120;border:1px solid #1d2740;border-radius:11px;padding:12px;
+input{width:100%;box-sizing:border-box;background:#0a1120;border:1px solid #1d2740;border-radius:11px;padding:12px;
 color:#eef2fb;font-family:inherit;font-size:15px}
-button{margin-top:14px;width:100%;border:0;border-radius:11px;padding:13px;font-weight:700;
+button{margin-top:14px;width:100%;box-sizing:border-box;border:0;border-radius:11px;padding:13px;font-weight:700;
 background:linear-gradient(135deg,#2f6bff,#57a0ff);color:#fff;font-size:15px;font-family:inherit;cursor:pointer}
 .err{margin-top:12px;color:#ff9b9b;font-size:13px}
 </style></head><body>
