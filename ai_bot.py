@@ -916,7 +916,7 @@ class OpenRouter(OpenAIProvider):
     name = "openrouter"
     label = "OpenRouter"
     endpoint = "https://openrouter.ai/api/v1/chat/completions"
-    model = "meta-llama/llama-3.3-70b-instruct:free"
+    model = os.getenv("OPENROUTER_MODEL") or "deepseek/deepseek-chat-v3-0324:free"
     supports_vision = True
     requires_key = True
     def __init__(self, api_key: str | None = None) -> None:
@@ -1364,7 +1364,9 @@ class ProviderManager:
             if not candidates:
                 raise ProviderError("no vision provider available")
         return candidates
-manager = ProviderManager(gemini, gemini2, pollinations, phind, openrouter, deepinfra)
+# الترتيب: مفتاح جوجل الأول، وبعده openrouter (موديل مجاني قوي للعربي)،
+# وبعدين pollinations، وphind آخر حلقة.
+manager = ProviderManager(gemini, gemini2, openrouter, pollinations, phind, deepinfra)
 
 
 def apply_provider_config(cfg: dict | None) -> dict:
