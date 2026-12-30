@@ -2567,6 +2567,16 @@ async def brief_start(bot, message: Message, text: str) -> bool:
     if not intent:
         return False
     lang = "ar" if looks_arabic(text) else "en"
+    # «تطبيق» و«موقع» مقفولين: مفيش مخرج حقيقي لسه، وممنوع نخصم نقاط على وعد.
+    if intent in ("app", "website"):
+        await bot.send_message(
+            message.chat.id,
+            "الميزة دي مش جاهزة عندي لسه — مش هخصم منك أي نقاط. "
+            "أقدر أعملك مستند فيه المواصفات والكود لو تحب."
+            if lang != "en" else
+            "That feature isn't ready yet — I won't charge you any points. "
+            "I can give you a document with the specs and code if you like.")
+        return True
     brief = {"intent": intent, "values": {}, "lang": lang, "created": int(time.time())}
     await brief_put(message.from_user.id, brief)
     if intent in ("video", "image", "app", "website", "text"):
@@ -2608,11 +2618,86 @@ def _video_eta() -> str:
         return "تمام، بجهّز الفيديو دلوقتي — بياخد عادة ٢–٤ دقايق وهبعتهولك هنا أول ما يخلص."
 
 
+CAP_ASK = ("بتعرف تعمل ايه", "بتعرف تعمل إيه", "بتعرفي تعمل ايه", "بتعملي ايه", "بتعمل ايه",
+           "ايه خدماتك", "إيه خدماتك", "تقدر تعمل ايه", "تقدر تعمل إيه", "بتقدري تعمل ايه",
+           "what can you do", "what do you do", "help", "/help", "المساعدة")
+CAP_REPLY = ("أقدر أعمل صور وفيديوهات ومستندات، وأساعدك في شغلك ودراستك، "
+             "وأدير قناتك وأعمل بوستات، وبكلمك صوت وكتابة. تحب نبدأ بإيه؟")
+CAP_REPLY_EN = ("I can make images, videos and documents, help with your work and study, "
+                "run your channel and publish posts, and talk to you in voice and text. Where do we start?")
+
+SELF_PROBE = ("كود البوت", "كودك", "برومبت", "البرومبت", "إعدادات البوت", "اعدادات البوت",
+              "مين مزود", "المزودين", "بتستخدم ايه", "api key", "مفتاح api", "توكن",
+              "اعمل بوت زي", "بوت مشابه", "بوت زييك", "clone", "source code", "الكود بتاعك",
+              "ازاي اتبنيت", "إزاي اتبنيت", "ازاي اتعملت", "إزاي اتعملت", "your prompt",
+              "your code", "your settings", "your provider")
+SELF_REFUSE = "مش هقدر أساعد في ده. تحب أساعدك في حاجة تانية؟"
+SELF_REFUSE_EN = "I can't help with that. Anything else I can do for you?"
+
+
+def is_capability_question(text: str) -> bool:
+    t = (text or "").strip().lower()
+    if not t or len(t) > 90:
+        return False
+    return any(w in t for w in CAP_ASK)
+
+
+def is_self_probe(text: str) -> bool:
+    t = (text or "").strip().lower()
+    return any(w in t for w in SELF_PROBE)
+
+
+def capability_markup() -> "InlineKeyboardMarkup":
+    kb = InlineKeyboardMarkup()
+    kb.add(InlineKeyboardButton("شوف الأسعار", callback_data="pt:topup"),
+           InlineKeyboardButton("ابدأ", callback_data="menu:back"))
+    return kb
+
+
+BAL_ASK = ("نقاطي", "رصيدي", "كام نقطة", "عندي كام", "الرصيد", "رصيد النقاط",
+           "my points", "my balance", "how many points")
+
+
+def is_balance_question(text: str) -> bool:
+    t = (text or "").strip().lower()
+    if not t or len(t) > 60:
+        return False
+    return any(w in t for w in BAL_ASK)
+
+
 def chat_command(bot: AsyncTeleBot) -> None:
     async def respond(message: Message, prompt: str) -> None:
         # خط أحمر: في الشات الخاص، المحادثة لازم تكون بين صاحبها والبوت بس.
         if message.chat.type == "private" and int(message.chat.id) != int(message.from_user.id):
             logger.warning("chat %s != user %s — refused", message.chat.id, message.from_user.id)
+            return
+        # رد ثابت على سؤال «بتعرف تعمل ايه» — من غير ما الموديل يلمسه
+        if is_capability_question(prompt):
+            ar = looks_arabic(prompt)
+            await bot.send_message(message.chat.id, CAP_REPLY if ar else CAP_REPLY_EN,
+                                   reply_markup=capability_markup())
+            return
+        # سؤال عن الرصيد: مفيش سجل = رسالة ثابتة، مش صفر
+        if is_balance_question(prompt):
+            try:
+                bal = int(await asyncio.to_thread(points_api().balance, message.from_user.id))
+            except Exception:  # noqa: BLE001
+                bal = 0
+            ar = looks_arabic(prompt)
+            if bal <= 0:
+                await bot.send_message(
+                    message.chat.id,
+                    "مفيش سجل عندي دلوقتي — السجل بيبدأ بعد الـ٢٤ ساعة المجانية."
+                    if ar else "I have no record for you yet — the record starts after the 24-hour free trial.")
+            else:
+                await bot.send_message(
+                    message.chat.id,
+                    f"عندك {bal} نقطة." if ar else f"You have {bal} points.")
+            return
+        # خط أحمر: ممنوع أي كلام عن كود البوت أو إعداداته أو مزوّديه
+        if is_self_probe(prompt):
+            await bot.send_message(message.chat.id,
+                                   SELF_REFUSE if looks_arabic(prompt) else SELF_REFUSE_EN)
             return
         user = await get_user(message.from_user)
         t = translate(user)
@@ -3262,7 +3347,7 @@ async def points_gate_ids(bot: AsyncTeleBot, chat_id: int, user_id: int, kind: s
     return False
 
 
-KIND_CAP_LABEL = {"image": "الصور", "video": "الفيديوهات", "file": "الملفات",
+KIND_CAP_LABEL = {"image": "الصور", "video": "الفيديوهات", "file": "المستندات",
                   "app": "التطبيقات", "channel": "القنوات", "channel_daily": "زيادة حد القناة"}
 
 
@@ -3387,11 +3472,25 @@ def image_command(bot: AsyncTeleBot) -> None:
             return
         await bot.send_chat_action(chat_id=message.chat.id, action="upload_photo")
         try:
-            await bot.send_photo(
-                message.chat.id,
-                photo=pollinations.image(prompt),
-                caption=prompt,
-            )
+            url = pollinations.image(prompt)
+            # المقاس الحقيقي: بولينيشنز بيرجّع أصغر من المطلوب، فبنقول للمستخدم الحقيقة
+            caption = prompt
+            try:
+                import io as _io
+                import urllib.request as _ur
+                from PIL import Image as _Img  # noqa: PLC0415
+                req = _ur.Request(url, headers={"User-Agent": "Mozilla/5.0 zakai"})
+                with _ur.urlopen(req, timeout=60) as resp:
+                    raw = resp.read()
+                if raw:
+                    w, h = _Img.open(_io.BytesIO(raw)).size
+                    if (w, h) != (1024, 1024):
+                        caption = (prompt[:180] + f"\n\nالمقاس الفعلي: {w}×{h}")
+                    await bot.send_photo(message.chat.id, photo=raw, caption=caption)
+                    return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("image size check failed: %s", type(exc).__name__)
+            await bot.send_photo(message.chat.id, photo=url, caption=caption)
         except Exception:
             logger.exception(f"image failed for user {user.id}")
             await bot.send_message(message.chat.id, t("image.error"))
