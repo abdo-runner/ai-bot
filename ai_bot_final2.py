@@ -923,6 +923,41 @@ class OpenRouter(OpenAIProvider):
         super().__init__(api_key or os.getenv("OPENROUTER_API_KEY"))
         self.vision_model = os.getenv("OPENROUTER_VISION_MODEL") or "google/gemini-2.0-flash-exp:free"
 openrouter = OpenRouter()
+
+
+class ExtraProvider(OpenAIProvider):
+    """مزوّد مجاني إضافي — بيظهر في السلسلة أول ما مفتاحه يتحط في البيئة.
+
+    مفيش كود جديد لكل مزوّد: الاسم والـendpoint والموديل في الجدول تحت،
+    والمفتاح من متغيّر بيئة. أي مزوّد مش عنده مفتاح بيتخطّى تلقائيًا.
+    """
+    requires_key = True
+
+    def __init__(self, name: str, label: str, endpoint: str, model: str,
+                 env_key: str, vision: bool = False) -> None:
+        self.name = name
+        self.label = label
+        self.endpoint = endpoint
+        self.model = os.getenv(f"{name.upper()}_MODEL") or model
+        self.supports_vision = vision
+        super().__init__((os.getenv(env_key) or "").strip())
+
+
+EXTRA_SPECS = [
+    ("groq", "Groq", "https://api.groq.com/openai/v1/chat/completions",
+     "llama-3.3-70b-versatile", "GROQ_API_KEY", False),
+    ("cerebras", "Cerebras", "https://api.cerebras.ai/v1/chat/completions",
+     "llama-3.3-70b", "CEREBRAS_API_KEY", False),
+    ("mistral", "Mistral", "https://api.mistral.ai/v1/chat/completions",
+     "mistral-large-latest", "MISTRAL_API_KEY", False),
+    ("together", "Together", "https://api.together.xyz/v1/chat/completions",
+     "meta-llama/Llama-3.3-70B-Instruct-Turbo-Free", "TOGETHER_API_KEY", False),
+    ("github_models", "GitHub Models", "https://models.inference.ai.azure.com/chat/completions",
+     "gpt-4o-mini", "GITHUB_MODELS_TOKEN", False),
+    ("hf", "HF Inference", "https://api-inference.huggingface.co/v1/chat/completions",
+     "meta-llama/Llama-3.1-8B-Instruct", "HF_TOKEN", False),
+]
+extra_providers = [ExtraProvider(*spec) for spec in EXTRA_SPECS]
 class Gemini(OpenAIProvider):
     """ Needs GOOGLE_API_KEY — Google's OpenAI-compatible endpoint."""
     name = "gemini"
@@ -1199,6 +1234,12 @@ class ChatResult:
     provider: str
     model: str
     elapsed: float
+try:  # صحّة المزوّدين: cooldown بيعيش بعد الريستارت
+    import provider_health as _ph
+except Exception:  # noqa: BLE001
+    _ph = None
+
+
 class ProviderManager:
     """ Tries enabled providers one by one, first valid answer wins."""
     QUOTA_COOLDOWN = 600.0  # ثواني بنستبعد فيها المزوّد اللي كوتته خلصت
@@ -1218,23 +1259,37 @@ class ProviderManager:
         ))
 
     def cooling(self, name: str) -> int:
-        """كام ثانية فاضلة قبل ما نجرّب المزوّد ده تاني (0 يعني جاهز)."""
+        """كام ثانية فاضلة قبل ما نجرّب المزوّد ده تاني (0 يعني جاهز) — من الذاكرة ومن الداتابيز."""
         until = self.cooldown.get(name)
-        if not until:
-            return 0
-        left = int(until - time.time())
-        if left <= 0:
+        left = int(until - time.time()) if until else 0
+        if left > 0:
+            return left
+        if until:
             self.cooldown.pop(name, None)
-            return 0
-        return left
+        if _ph is not None:
+            try:
+                return int(_ph.cooldown_left(name))
+            except Exception:  # noqa: BLE001
+                return 0
+        return 0
 
     def note_failure(self, name: str, message: str) -> None:
+        if _ph is not None:
+            try:
+                _ph.note_fail(name, message)
+            except Exception:  # noqa: BLE001
+                pass
         self.errors[name] = message
         if self._is_quota(message):
             self.quota_errors[name] = message
             self.cooldown[name] = time.time() + self.QUOTA_COOLDOWN
 
     def note_success(self, name: str) -> None:
+        if _ph is not None:
+            try:
+                _ph.note_ok(name)
+            except Exception:  # noqa: BLE001
+                pass
         self.errors.pop(name, None)
         self.quota_errors.pop(name, None)
         self.cooldown.pop(name, None)
@@ -1355,6 +1410,12 @@ class ProviderManager:
             if _ph is not None and _ph.ready():
                 candidates.append(_ph)
             # Gemini الأول دايمًا، وبعده ترتيب الأولويات
+            if _ph is not None:
+                try:  # ترتيب ديناميكي: الشغال يتقدّم، اللي في cooldown يتأخر
+                    _map = {item.name: item for item in candidates}
+                    candidates = [_map[n] for n in _ph.order([item.name for item in candidates]) if n in _map]
+                except Exception:  # noqa: BLE001
+                    pass
             candidates.sort(key=lambda item: (0 if item.name == "gemini" else 1,
                                               int((PROVIDER_CONFIG.get(item.name) or {}).get("priority", 100) or 100)))
             if not candidates:
@@ -1366,7 +1427,7 @@ class ProviderManager:
         return candidates
 # الترتيب: مفتاح جوجل الأول، وبعده openrouter (موديل مجاني قوي للعربي)،
 # وبعدين pollinations، وphind آخر حلقة.
-manager = ProviderManager(gemini, gemini2, openrouter, pollinations, phind, deepinfra)
+manager = ProviderManager(gemini, gemini2, openrouter, *extra_providers, pollinations, phind, deepinfra)
 
 
 def apply_provider_config(cfg: dict | None) -> dict:
