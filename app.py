@@ -3717,17 +3717,30 @@ def api_image():
         return jsonify(ok=False, error="مولد الصور غير متاح الآن"), 503
     # الطلب العربي لازم يتحوّل إنجليزي قبل ما يروح للمولّد، وإلا بيرجع صورة عشوائية
     prompt_en = prompt
-    try:
-        translate = getattr(ai, "image_prompt_en", None)
-        if translate is not None and re.search(r"[\u0600-\u06FF]", prompt):
-            # حلقة البوت مش مضمون إنها شغالة هنا، فبنشغل الترجمة في thread مستقل
-            import concurrent.futures as _cf
+    if re.search(r"[\u0600-\u06FF]", prompt):
+        # 1) قاموس الكلمات الشائعة — فوري ومضمون ومحتاجش أي مزوّد
+        try:
+            gloss = getattr(ai, "gloss_translate", None)
+            if gloss is not None:
+                prompt_en = (gloss(prompt) or prompt).strip() or prompt
+        except Exception as exc:  # noqa: BLE001
+            log(f"image gloss failed: {type(exc).__name__}: {exc}")
+        # 2) لو لسه فيه عربي، نجرب الموديل (بيحسّن الترجمة لو شغال)
+        if re.search(r"[\u0600-\u06FF]", prompt_en):
+            try:
+                translate = getattr(ai, "image_prompt_en", None)
+                if translate is not None:
+                    import concurrent.futures as _cf
 
-            with _cf.ThreadPoolExecutor(max_workers=1) as pool:
-                prompt_en = (pool.submit(asyncio.run, translate(prompt)).result(timeout=25)
-                             or prompt).strip() or prompt
-    except Exception as exc:  # noqa: BLE001
-        log(f"image prompt translate skipped: {type(exc).__name__}: {exc}")
+                    with _cf.ThreadPoolExecutor(max_workers=1) as pool:
+                        better = (pool.submit(asyncio.run, translate(prompt)).result(timeout=20)
+                                  or "").strip()
+                    if better and not re.search(r"[\u0600-\u06FF]", better):
+                        prompt_en = better
+            except Exception as exc:  # noqa: BLE001
+                log(f"image prompt translate skipped: {type(exc).__name__}: {exc}")
+    if not prompt_en:
+        prompt_en = prompt
     url = provider.image(prompt_en, width=width, height=height, seed=seed)
     return jsonify(ok=True, url=url, prompt_used=prompt_en[:300])
 
