@@ -3715,8 +3715,18 @@ def api_image():
     provider = ai.manager.get("pollinations")
     if provider is None:
         return jsonify(ok=False, error="مولد الصور غير متاح الآن"), 503
-    url = provider.image(prompt, width=width, height=height, seed=seed)
-    return jsonify(ok=True, url=url)
+    # الطلب العربي لازم يتحوّل إنجليزي قبل ما يروح للمولّد، وإلا بيرجع صورة عشوائية
+    prompt_en = prompt
+    try:
+        translate = getattr(ai, "image_prompt_en", None)
+        loop = _holder.get("loop")
+        if translate is not None and loop is not None and re.search(r"[\u0600-\u06FF]", prompt):
+            fut = asyncio.run_coroutine_threadsafe(translate(prompt), loop)
+            prompt_en = (fut.result(timeout=25) or prompt).strip() or prompt
+    except Exception as exc:  # noqa: BLE001
+        log(f"image prompt translate skipped: {type(exc).__name__}: {exc}")
+    url = provider.image(prompt_en, width=width, height=height, seed=seed)
+    return jsonify(ok=True, url=url, prompt_used=prompt_en[:300])
 
 
 @app.get("/api/projects")
