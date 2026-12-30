@@ -400,6 +400,7 @@ img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px s
 <button data-t="ov" class="on">نظرة عامة</button>
 <button data-t="pay">المدفوعات</button>
 <button data-t="users">المستخدمين</button>
+<button data-t="points">النقاط</button>
 <button data-t="methods">طرق الدفع</button>
 <button data-t="models">الموديلات والمزوّدين</button>
 <button data-t="buttons">أزرار البوت</button>
@@ -416,6 +417,16 @@ img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px s
 <div id="payList"></div></section>
 
 <section id="users"><h2>المستخدمين</h2><div id="userList"></div></section>
+
+<section id="points"><h2>النقاط</h2>
+<div class="card mut">كل أرقام النقاط من هنا — من غير كود. الكلام العادي (نص وصوت) مجاني دايمًا ومش داخل الحساب ده.</div>
+<div class="card"><div id="ptForm" class="grid"></div>
+<div class="row" style="margin-top:10px"><button class="act pri" onclick="savePoints()">حفظ أرقام النقاط</button>
+<button class="act" onclick="loadPoints()">تحديث</button></div>
+<pre id="ptOut">—</pre></div>
+<div class="card"><h2>باقات الشحن</h2><div id="ptTops"></div>
+<div class="card mut">الشحن فودافون كاش بنفس تنظيم الدفع اليدوي: المستخدم يبعت صورة التحويل، والأدمن يأكّد.</div></div>
+</section>
 
 <section id="methods"><h2>طرق الدفع</h2>
 <div id="methodList"></div></section>
@@ -465,8 +476,25 @@ document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('#tabs button').forEach(x=>x.classList.remove('on'));b.classList.add('on');
  document.querySelectorAll('main section').forEach(s=>s.classList.remove('on'));
  document.getElementById(b.dataset.t).classList.add('on');load(b.dataset.t)});
-function load(t){({ov:loadOverview,pay:loadPayments,users:loadUsers,methods:loadMethods,
+function load(t){({ov:loadOverview,pay:loadPayments,users:loadUsers,points:loadPoints,methods:loadMethods,
  models:loadProviders,buttons:loadButtons,texts:loadTexts,cast:loadCasts,data:loadData}[t]||(()=>{}))()}
+const PT_LABELS={welcome:"رصيد الترحيب",daily:"الرصيد اليومي",cost_image:"تكلفة الصورة",cost_video:"تكلفة الفيديو",cost_file:"تكلفة ملف/تطبيق كامل",daily_cap:"الحد اليومي للمخرجات (شامل كل الخدمات)",low_at:"تحذير إن الرصيد قرّب يخلص عند",referral_points:"نقاط الإحالة لكل طرف",channel_extra_refs:"إحالات تفتح قناة زيادة",channel_extra_points:"نقاط تفتح قناة زيادة",channel_daily_refs:"إحالات تزوّد حد القناة اليومي",channel_daily_points:"نقاط تزوّد حد القناة اليومي"};
+let PT={};
+async function loadPoints(){try{const d=await api('/admin/api/points');
+ PT=d.points;document.getElementById('ptForm').innerHTML=Object.keys(PT_LABELS).map(k=>
+ '<label class="mut">'+esc(PT_LABELS[k])+'<input id="pt_'+k+'" type="number" value="'+esc(PT[k])+'"></label>').join('');
+ document.getElementById('ptTops').innerHTML=(PT.topups||[]).map((t,i)=>
+ '<div class="row"><input id="tp_p_'+i+'" type="number" value="'+esc(t.points)+'" style="flex:1"> نقطة = '+
+ '<input id="tp_c_'+i+'" type="number" value="'+esc(t.price)+'" style="flex:1"> '+
+ '<input id="tp_cur_'+i+'" value="'+esc(t.currency)+'" style="flex:1"></div>').join('');
+ document.getElementById('ptOut').textContent='اتحمّل';}catch(e){document.getElementById('ptOut').textContent=e.message}}
+async function savePoints(){try{const body={};
+ Object.keys(PT_LABELS).forEach(k=>{const el=document.getElementById('pt_'+k);if(el)body[k]=Number(el.value)});
+ body.topups=(PT.topups||[]).map((t,i)=>({points:Number(document.getElementById('tp_p_'+i).value),
+  price:Number(document.getElementById('tp_c_'+i).value),currency:document.getElementById('tp_cur_'+i).value}));
+ const d=await api('/admin/api/points',{method:'POST',body:JSON.stringify(body)});
+ document.getElementById('ptOut').textContent='اتحفظ: '+JSON.stringify(d.points);loadPoints();
+}catch(e){document.getElementById('ptOut').textContent=e.message}}
 
 async function loadOverview(){try{const d=await api('/admin/api/overview');
  const k=d.kpis;document.querySelector('#kpis').innerHTML=[
@@ -684,6 +712,23 @@ def register(app) -> None:
         except Exception as exc:  # noqa: BLE001
             return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
         return jsonify(ok=True, **data)
+
+    # ------------------------------------------------------------- points
+    @app.get("/admin/api/points")
+    @require_admin
+    def admin_points():
+        import points as pts  # noqa: PLC0415
+        return jsonify(ok=True, points=pts.config())
+
+    @app.post("/admin/api/points")
+    @require_admin
+    def admin_points_save():
+        import points as pts  # noqa: PLC0415
+        data = request.get_json(silent=True) or {}
+        cfg = pts.save_config(data)
+        log_action("points_config", json.dumps({k: v for k, v in cfg.items() if k != "topups"},
+                                               ensure_ascii=False)[:400])
+        return jsonify(ok=True, points=cfg)
 
     # ------------------------------------------------------------- payments
     @app.get("/admin/api/payments")
