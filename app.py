@@ -1858,7 +1858,7 @@ def fish_voices(language: str = "ar", query: str = "") -> dict:
     return _fish_call(path)
 
 
-def _voice_fish(text: str, path: str, voice: str):
+def _voice_fish(text: str, path: str, voice: str, model: str = "s3-pro-free"):
     """Fish Audio TTS — موديل s3-pro-free. بيقيس أول بايت (TTFB) والزمن الكلي."""
     import urllib.error as _ue
     key = _provider_key("fish")
@@ -1871,7 +1871,7 @@ def _voice_fish(text: str, path: str, voice: str):
         "https://api.fish.audio/v1/tts",
         data=json.dumps(body).encode(),
         headers={"Authorization": "Bearer " + key, "Content-Type": "application/json",
-                 "model": "s3-pro-free"})
+                 "model": model})
     t0 = time.time()
     try:
         with urllib.request.urlopen(req, timeout=90) as resp:
@@ -2982,13 +2982,14 @@ def api_tts():
         return jsonify(ok=False, error="النص طويل أوي (أقصى 4000 حرف)"), 400
     voice = (request.args.get("voice") or payload.get("voice") or "ar-EG-SalmaNeural").strip()
     engine = (request.args.get("engine") or payload.get("engine") or "").strip().lower()
+    fish_model = (request.args.get("model") or payload.get("model") or "s3-pro-free").strip()
     started = time.time()
     try:
         import tempfile
         work = tempfile.mkdtemp(prefix="tts-")
         mp3 = os.path.join(work, "all.mp3")
         if engine == "fish":
-            okf, errf = _voice_fish(text, mp3, voice)
+            okf, errf = _voice_fish(text, mp3, voice, fish_model)
             if not okf:
                 return jsonify(ok=False, engine="fish", voice=voice, error=errf), 502
         elif engine == "minimax":
