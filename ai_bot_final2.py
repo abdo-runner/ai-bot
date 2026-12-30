@@ -4615,26 +4615,13 @@ async def _voice_later(chat_id: int, spoken: str, gender: str, full_text: str = 
 
 
 async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
-    """صوت مجاني دائم أولًا (edge-tts)، وبعده Fish."""
+    """الصوت الحقيقي أولًا (Fish بالكلون بتاعه)، وedge آخر حل صامت لو Fish وقع خالص."""
     voice = FEMALE_VOICE_DEFAULT
     t0 = time.time()
     cached = _cache_get((voice, text))
     if cached:
         _voice_event("cache", voice, 0, text[:40])
         return "cache", voice, cached
-    try:  # edge-tts: بدون مفتاح وبدون كوتة يومية عملية
-        import tts_free  # noqa: PLC0415
-
-        edge_voice = os.environ.get("EDGE_TTS_VOICE") or "ar-EG-SalmaNeural"
-        audio = await asyncio.to_thread(tts_free.say, text, edge_voice)
-        if audio:
-            ms = int((time.time() - t0) * 1000)
-            _voice_event("edge-tts", edge_voice, ms, text[:40])
-            if len(text) <= 80:
-                _cache_put((voice, text), audio)
-            return "edge-tts", edge_voice, audio
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("edge-tts failed: %s", type(exc).__name__)
     for model in ("s2.1-pro-free", "s3-pro-free"):
         try:
             audio = await asyncio.to_thread(fish_say, text, voice, model)
@@ -4647,6 +4634,16 @@ async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
                 _cache_put((voice, text), audio)
             return "fish", voice, audio
     _voice_event("fish-fail", voice, int((time.time() - t0) * 1000), text[:40])
+    try:  # آخر حل صامت: مش بيتستخدم إلا لو Fish فشل تمامًا
+        import tts_free  # noqa: PLC0415
+
+        edge_voice = os.environ.get("EDGE_TTS_VOICE") or "ar-EG-SalmaNeural"
+        audio = await asyncio.to_thread(tts_free.say, text, edge_voice)
+        if audio:
+            _voice_event("edge-fallback", edge_voice, int((time.time() - t0) * 1000), text[:40])
+            return "edge-fallback", edge_voice, audio
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("edge fallback failed: %s", type(exc).__name__)
     return "none", voice, b""
 
 
