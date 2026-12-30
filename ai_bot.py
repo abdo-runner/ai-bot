@@ -1030,6 +1030,46 @@ IMAGE_FAILED_AR = "مقدرتش أعمل الصورة دلوقتي، هرجعل�
 IMAGE_FAILED_EN = "I couldn't make the image right now. I'll send it as soon as it works."
 
 
+AR_EN_GLOSS = {
+    "قطة": "cat", "قطه": "cat", "كلب": "dog", "كلبه": "dog", "حصان": "horse",
+    "عصفور": "bird", "طير": "bird", "سمكة": "fish", "سمكه": "fish", "أسد": "lion",
+    "فيل": "elephant", "دب": "bear", "أرنب": "rabbit", "فأر": "mouse",
+    "رجل": "man", "امرأة": "woman", "ست": "woman", "ولد": "boy", "بنت": "girl",
+    "طفل": "child", "شخص": "person", "ناس": "people", "وجه": "face",
+    "سيارة": "car", "عربية": "car", "موتوسيكل": "motorcycle", "طياره": "airplane",
+    "قطار": "train", "مركب": "boat", "بيت": "house", "عمارة": "building",
+    "مسجد": "mosque", "كنيسة": "church", "مدينة": "city", "شارع": "street",
+    "بحر": "sea", "نهر": "river", "جبل": "mountain", "صحراء": "desert",
+    "شمس": "sun", "قمر": "moon", "نجوم": "stars", "سماء": "sky", "مطر": "rain",
+    "شجرة": "tree", "ورد": "flowers", "زهور": "flowers", "حديقة": "garden",
+    "كنبة": "sofa", "كرسي": "chair", "طربيزة": "table", "سرير": "bed",
+    "مطبخ": "kitchen", "أوضة": "room", "اوضة": "room", "بيتزا": "pizza",
+    "قهوة": "coffee", "شاي": "tea", "أكل": "food", "اكل": "food", "فاكهة": "fruit",
+    "كتاب": "book", "لابتوب": "laptop", "موبايل": "phone", "ساعة": "watch",
+    "أزرق": "blue", "ازرق": "blue", "أحمر": "red", "احمر": "red", "أخضر": "green",
+    "اصفر": "yellow", "أصفر": "yellow", "أسود": "black", "اسود": "black",
+    "أبيض": "white", "ابيض": "white", "رمادي": "gray", "بنفسجي": "purple",
+    "ذهبي": "gold", "فضي": "silver", "وردي": "pink", "بني": "brown",
+    "نايم": "sleeping", "نائم": "sleeping", "قاعد": "sitting", "واقف": "standing",
+    "بيجري": "running", "بيضحك": "laughing", "كبير": "large", "صغير": "small",
+    "جميل": "beautiful", "على": "on", "في": "in", "مع": "with", "فوق": "above",
+    "تحت": "under", "جنب": "next to", "وسط": "in the middle of",
+    "صورة": "photo", "رسم": "drawing", "واقعي": "realistic", "كرتون": "cartoon",
+}
+
+AR_RE = re.compile(r"[\u0600-\u06FF]")
+
+
+def gloss_translate(text: str) -> str:
+    """ترجمة احتياطية بالكلمات الشائعة — لما مفيش موديل شغال. مش ترجمة كاملة، بس بتخلي الطلب إنجليزي."""
+    out = text
+    for ar, en in sorted(AR_EN_GLOSS.items(), key=lambda kv: -len(kv[0])):
+        out = out.replace(ar, " " + en + " ")
+    out = re.sub(r"[\u0600-\u06FF]+", " ", out)
+    out = re.sub(r"\s+", " ", out).strip(" ,.")
+    return out
+
+
 async def image_prompt_en(text: str) -> str:
     """الطلب بالإنجليزي من غير ما يتغيّر موضوعه. لو الترجمة فشلت، النص زي ما هو."""
     text = (text or "").strip()
@@ -1044,10 +1084,13 @@ async def image_prompt_en(text: str) -> str:
         ])
         out = (getattr(result, "text", "") or "").strip().strip('"').replace("\n", " ")
         out = re.sub(r"^(prompt|image prompt)\s*:\s*", "", out, flags=re.I).strip()
-        return out[:400] or text
+        if out and not AR_RE.search(out):
+            return out[:400]
+        if out:
+            logger.warning("image prompt still arabic, gloss fallback used")
     except Exception as exc:  # noqa: BLE001
         logger.warning("image prompt translate failed: %s", type(exc).__name__)
-        return text
+    return (gloss_translate(text) or text)[:400]
 
 
 def _image_bytes(url: str) -> bytes | None:
