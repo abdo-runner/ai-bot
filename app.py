@@ -17,6 +17,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -2235,6 +2236,7 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
         _time.sleep(VIDEO_JOB_LIMIT)
         if job.get("status") in ("queued", "running"):
             job.update(status="error", error="timeout: الجوب عدّى السقف الزمني")
+            job["_cancelled"] = True  # يوقف الشغل فعلًا بين المشاهد
             _log_job("video", topic, "failed", "watchdog timeout")
             if jobs_db is not None:
                 try:
@@ -2305,7 +2307,8 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
         job["steps"] = f"render {attempt}"
         try:
             video, scenes = cine.build(script, topic, catalog, work, voice_lines=durations,
-                                       avoid=job.get("gate_clips") or [], log=log)
+                                       avoid=job.get("gate_clips") or [], log=log,
+                                       cancel=lambda: bool(job.get("_cancelled")))
             audio = _scene_audio(scenes, work)
             cine.mux(video, audio, mp4)
         except Exception as exc:  # noqa: BLE001
@@ -2519,6 +2522,10 @@ def _ensure_dispatcher() -> None:
             _jobs_restore()
         except Exception as exc:  # noqa: BLE001
             log(f"jobs restore skipped: {type(exc).__name__}: {exc}")
+        try:
+            threading.Thread(target=_warm_catalog, name="cine-warm", daemon=True).start()
+        except Exception as exc:  # noqa: BLE001
+            log(f"warm thread failed: {type(exc).__name__}: {exc}")
 
 
 # ---- جدولة الفيديو اليومي: الحالة في Turso مش في الذاكرة ----
@@ -2782,6 +2789,45 @@ def _jobs_restore() -> None:
                          params.get("daily") or None))
         requeued += 1
     log(f"jobs restore: video requeued {requeued}, image retried {retried}, gave up {gave_up}")
+
+
+_WARM = {"done": False}
+
+
+def _warm_catalog(limit: int = 8) -> None:
+    """بعد الإقلاع: يجهّز أشهر اللقطات مرة واحدة عشان أول جوب ما يدفعش التمن كله."""
+    if _WARM["done"]:
+        return
+    _WARM["done"] = True
+    try:
+        import cine as _cine
+        import prep_catalog as _prep
+    except Exception as exc:  # noqa: BLE001
+        log(f"warm skipped: {type(exc).__name__}: {exc}")
+        return
+    try:
+        os.makedirs(_cine.PREP_DIR, exist_ok=True)
+        _prep.OUT_DIR = _cine.PREP_DIR
+        catalog = _cine.load_catalog()
+        tags = list(_cine.TAG_FALLBACK)
+        picked = _cine.pick_clips(catalog, tags, max(4, limit))
+        done = 0
+        for cand in picked:
+            dst = os.path.join(_cine.PREP_DIR, "%s.mp4" % cand["id"])
+            if os.path.exists(dst):
+                continue
+            src = os.path.join(tempfile.gettempdir(), "warm_%s.mp4" % cand["id"])
+            try:
+                if not os.path.exists(src):
+                    _cine.download_clip(cand["url"], src)
+                _prep.bake(src, dst)
+                done += 1
+                log(f"warm: {cand['id']} جاهز ({done})")
+            except Exception as exc:  # noqa: BLE001
+                log(f"warm failed {cand['id']}: {type(exc).__name__}: {str(exc)[:120]}")
+        log(f"warm done: {done} clips")
+    except Exception as exc:  # noqa: BLE001
+        log(f"warm error: {type(exc).__name__}: {exc}")
 
 
 def queue_position(job_id: str) -> int:

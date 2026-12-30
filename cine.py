@@ -9,7 +9,9 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
@@ -35,6 +37,41 @@ MAX_SCENES_HARD = int(os.environ.get("CINE_MAX_SCENES_HARD", "14"))
 
 PREP_DIR = os.environ.get("PREP_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                    "catalog", "prepped"))
+# كاش على القرص: الكليب المنزّل والمقاييس بتتحفظ مرة واحدة وتتستخدم بعد كده
+CACHE_DIR = os.environ.get("CINE_CACHE", os.path.join(tempfile.gettempdir(), "cine_cache"))
+_METRICS = {"path": os.path.join(CACHE_DIR, "metrics.json"), "data": None}
+
+
+def _metrics_path():
+    return _METRICS["path"]
+
+
+def metrics_load():
+    if _METRICS["data"] is None:
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            with open(_METRICS["path"], encoding="utf-8") as fh:
+                _METRICS["data"] = json.load(fh)
+        except Exception:  # noqa: BLE001
+            _METRICS["data"] = {}
+    return _METRICS["data"]
+
+
+def metrics_put(key, mv, lum):
+    data = metrics_load()
+    data[key] = {"motion": round(float(mv), 2), "lum": round(float(lum), 1)}
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        tmp = _METRICS["path"] + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, _METRICS["path"])
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def metrics_get(key):
+    return metrics_load().get(key)
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
@@ -131,9 +168,24 @@ def pick_clips(catalog, tags, count, used=None):
 
 
 def download_clip(url, path, timeout=120):
+    # لو الكليب اتنزّل قبل كده في نفس النسخة، بنستخدمه من الكاش بدل تنزيل جديد
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        cached = os.path.join(CACHE_DIR, os.path.basename(path))
+        if os.path.exists(cached) and os.path.getsize(cached) > 200000:
+            if os.path.abspath(cached) != os.path.abspath(path):
+                shutil.copyfile(cached, path)
+            return path
+    except Exception:  # noqa: BLE001
+        cached = None
     run = _run(["curl", "-sL", "--max-time", str(timeout), "-A", UA, url, "-o", path])
     if run.returncode != 0 or not os.path.exists(path) or os.path.getsize(path) < 200000:
         raise RuntimeError("تحميل اللقطة فشل: %s" % url)
+    try:
+        if cached:
+            shutil.copyfile(path, cached)
+    except Exception:  # noqa: BLE001
+        pass
     return path
 
 
@@ -366,7 +418,7 @@ def scene_plan(target=None, fast=False):
 
 
 def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None,
-          target=None, fast=False):
+          target=None, fast=False, cancel=None):
     """يبني الفيديو في تمريرة ffmpeg واحدة (إنكوder واحد بدل ستة) ويرجّع (mp4, scenes).
 
     كل مشهد: قص + سكيل + Ken Burns + جرّيد + overlay النص، وبعدين concat لكل المشاهد
@@ -398,6 +450,8 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None,
 
     scenes, idx = [], 0
     for i in range(n_scenes):
+        if cancel is not None and cancel():
+            raise RuntimeError("اتلغى: الجوب عدّى الوقت المسموح")
         chosen = None
         while idx < len(candidates):
             cand = candidates[idx]
@@ -413,8 +467,16 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None,
                 if total < durations[i] + 0.6:
                     continue
                 ss = min(1.0, max(0.0, (total - durations[i]) / 2))
-                mv = motion_score(local, ss, durations[i])
-                lum = frame_lum(local, ss + durations[i] / 2)
+                mkey = "%s|%.2f|%.2f" % (cand["id"], ss, durations[i])
+                cached_m = metrics_get(mkey)
+                if cached_m:
+                    mv = cached_m["motion"]
+                    lum = cached_m["lum"]
+                else:
+                    mv = motion_score(local, ss, durations[i])
+                    lum = frame_lum(local, ss + durations[i] / 2)
+                    if mv and lum:
+                        metrics_put(mkey, mv, lum)
                 if lum < 18 or lum > 120:
                     log("لقطة مرفوضة (سطوع %.1f): %s" % (lum, cand["id"]))
                     continue
@@ -446,6 +508,8 @@ def build(script, topic, catalog, work, voice_lines=None, log=print, avoid=None,
     # كل مشهد بيتعمل في ffmpeg صغير لوحده (ذاكرة قليلة) وبعدين دمج بـ copy
     chunks = []
     for i, s_ in enumerate(scenes):
+        if cancel is not None and cancel():
+            raise RuntimeError("اتلغى: الجوب عدّى الوقت المسموح")
         out_i = os.path.join(work, "scene_%02d.mp4" % i)
         if s_.get("prepped"):
             fc_i = ("[0:v]fps=%d,scale=%d:%d,setsar=1[v];[v][1:v]overlay=0:0[o];"
