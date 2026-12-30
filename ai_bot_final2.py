@@ -4597,13 +4597,26 @@ async def _voice_later(chat_id: int, spoken: str, gender: str, full_text: str = 
 
 
 async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
-    """صوت عبدو من Fish مباشرة — مفيش Colab ومفيش نفق ومفيش صوت بديل."""
+    """صوت مجاني دائم أولًا (edge-tts)، وبعده Fish."""
     voice = FEMALE_VOICE_DEFAULT
     t0 = time.time()
     cached = _cache_get((voice, text))
     if cached:
-        _voice_event("fish-cache", voice, 0, text[:40])
-        return "fish-cache", voice, cached
+        _voice_event("cache", voice, 0, text[:40])
+        return "cache", voice, cached
+    try:  # edge-tts: بدون مفتاح وبدون كوتة يومية عملية
+        import tts_free  # noqa: PLC0415
+
+        edge_voice = os.environ.get("EDGE_TTS_VOICE") or "ar-EG-SalmaNeural"
+        audio = await asyncio.to_thread(tts_free.say, text, edge_voice)
+        if audio:
+            ms = int((time.time() - t0) * 1000)
+            _voice_event("edge-tts", edge_voice, ms, text[:40])
+            if len(text) <= 80:
+                _cache_put((voice, text), audio)
+            return "edge-tts", edge_voice, audio
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("edge-tts failed: %s", type(exc).__name__)
     for model in ("s2.1-pro-free", "s3-pro-free"):
         try:
             audio = await asyncio.to_thread(fish_say, text, voice, model)
