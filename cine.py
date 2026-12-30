@@ -16,7 +16,7 @@ import tempfile
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
 
-W = int(os.environ.get("CINE_W", "720"))      # 720×1280 = مقاس قناة عبدو، أخف من النص على الـCPU
+W = int(os.environ.get("CINE_W", "720"))      # 720×1280 — الجودة آخر حاجة تنزل
 H = int(os.environ.get("CINE_H", "1280"))
 RW = int(os.environ.get("CINE_RW", str(W)))   # رندر بمقاس النهائي مباشرة
 RH = int(os.environ.get("CINE_RH", str(H)))
@@ -32,7 +32,7 @@ TEXT_LUM = 0.93
 SCENE_MIN, SCENE_MAX = 3.5, 4.5
 MIN_MOTION = 5.0
 MIN_CONTRAST = 4.5
-MAX_SCENES = int(os.environ.get("CINE_MAX_SCENES", "6"))
+MAX_SCENES = int(os.environ.get("CINE_MAX_SCENES", "3"))
 MAX_SCENES_HARD = int(os.environ.get("CINE_MAX_SCENES_HARD", "14"))
 
 PREP_DIR = os.environ.get("PREP_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)),

@@ -142,7 +142,8 @@ def stats() -> dict:
                            "SELECT COALESCE(SUM(amount_usd),0) AS s FROM payments"
                            " WHERE status = 'approved'") or [{"s": 0}]
     return {
-        "users": q("SELECT COUNT(*) AS n FROM accounts"),
+        # المستخدمون الحقيقيون في point_wallets — جدول accounts قديم وبيرجّع صفر.
+        "users": q("SELECT COUNT(*) AS n FROM point_wallets"),
         "pending": q("SELECT COUNT(*) AS n FROM payments WHERE status = 'pending'"),
         "approved": q("SELECT COUNT(*) AS n FROM payments WHERE status = 'approved'"),
         "rejected": q("SELECT COUNT(*) AS n FROM payments WHERE status = 'rejected'"),
@@ -155,6 +156,14 @@ def user_rows(limit: int = 15) -> list:
     conn = _db()
     if conn is None:
         return []
+    wallets = accounts._rows(
+        conn,
+        "SELECT tg_id AS email, balance FROM point_wallets ORDER BY balance DESC, tg_id ASC LIMIT ?",
+        (int(limit),)) or []
+    if wallets:
+        return [{"email": "tg" + str(w["tg_id"]) + "@telegram", "plan": "free",
+                 "unlocked_at": "", "channels": 0, "videos": 0,
+                 "balance": int(w.get("balance") or 0)} for w in wallets]
     return accounts._rows(
         conn,
         "SELECT a.email, a.plan, a.unlocked_at,"

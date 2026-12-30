@@ -257,13 +257,14 @@ async def _selfcheck_loop(bot) -> None:
 async def _setup_telegram_ui(bot) -> None:
     """أوامر البوت + زرار المنيو اللي بيفتح لوحة الأدمن كـ Mini App."""
     try:
-        from telebot.types import BotCommand, MenuButtonWebApp, WebAppInfo  # noqa: PLC0415
+        from telebot.types import BotCommand, MenuButtonCommands  # noqa: PLC0415
     except Exception as exc:  # noqa: BLE001
         log(f"telegram types missing: {exc}")
         return
     try:
         await bot.set_my_commands(scope=None, language_code=None, commands=[
             BotCommand("start", "ابدأ من هنا"),
+            BotCommand("admin", "لوحة الأدمن"),
         ])
         log("أوامر البوت اتسجلت")
     except Exception as exc:  # noqa: BLE001
@@ -273,10 +274,10 @@ async def _setup_telegram_ui(bot) -> None:
         import admin_panel  # noqa: PLC0415
         url = admin_panel.admin_link()
         if url and admin.isdigit():
-            await bot.set_chat_menu_button(
-                chat_id=int(admin),
-                menu_button=MenuButtonWebApp(text="لوحة الأدمن",
-                                             web_app=WebAppInfo(url=url)))
+            # ممنوع WebApp: تليجرام بيفتحه فاضي لو الدومين مش متسجل في BotFather.
+            # الزرار بقى قائمة أوامر، واللينك بيتبعت من أمر /admin.
+            await bot.set_chat_menu_button(chat_id=int(admin),
+                                           menu_button=MenuButtonCommands())
             info = await bot.get_chat_menu_button(chat_id=int(admin))
             log(f"menu button: {getattr(info, 'type', info)}")
         else:

@@ -2212,16 +2212,16 @@ VOICE_MAP = {
 
 BRIEF_FIELDS = {
     "video": [
-        ("style", ("الستايل؟", "Style?"),
+        ("style", ("تحب الستايل يكون إيه؟", "What style?"),
          [(("كرتون", "Cartoon"), "cartoon"), (("واقعي", "Realistic"), "realistic"),
-          (("3D", "3D"), "3d"), (("أنيميشن", "Animation"), "animation"),
-          (("غير محدد", "Not specified"), "auto")]),
-        ("duration", ("المدة؟", "Duration?"),
-         [(("١٥ ث", "15s"), "15"), (("٣٠ ث", "30s"), "30"),
-          (("٦٠ ث", "60s"), "60"), (("٩٠ ث", "90s"), "90")]),
-        ("voice", ("الصوت؟", "Voice?"), list(VOICE_CHOICES)),
-        ("overlay", ("كتابة على الشاشة؟", "On-screen text?"),
-         [(("فوق", "Top"), "top"), (("تحت", "Bottom"), "bottom"), (("لأ", "No"), "none")]),
+          (("ثلاثي الأبعاد", "3D"), "3d"), (("أنيميشن", "Animation"), "animation"),
+          (("سيبها عليّا", "You pick"), "auto")]),
+        ("duration", ("الفيديو يكون كام ثانية؟", "How many seconds?"),
+         [(("١٠ ثواني (الأسرع)", "10s (fastest)"), "10")]),
+        ("voice", ("تحب الصوت يكون إيه؟", "Which voice?"), list(VOICE_CHOICES)),
+        ("overlay", ("تحب يبقى فيه كتابة على الشاشة؟", "On-screen text?"),
+         [(("كتابة فوق", "Text on top"), "top"), (("كتابة تحت", "Text at bottom"), "bottom"),
+          (("من غير كتابة", "No text"), "none")]),
     ],
     "image": [
         ("style", ("الستايل؟", "Style?"),
@@ -2584,6 +2584,32 @@ async def brief_ask(bot, chat_id: int, brief: dict) -> None:
                            reply_markup=brief_keyboard(brief))
 
 
+_TOPIC_STOP = {
+    "اعمل", "إعمل", "اصنع", "إصنع", "سوي", "سوّي", "عايز", "عاوز", "أريد", "اريد", "محتاج",
+    "ممكن", "لي", "لى", "لنا", "فيديو", "فيديوها", "ڤيديو", "video", "فيديوغ", "ريل", "ريلز",
+    "عن", "على", "في", "من", "بس", "لو", "سمحت", "من فضلك", "please", "make", "create", "about", "for", "of",
+    "ثانية", "ثانيه", "ثواني", "ثوانى", "دقيقة", "دقيقه", "دقايق", "قصير", "قصيرة", "صغير",
+    "صغيرة", "s", "sec", "second", "seconds", "a", "an", "the",
+}
+
+
+def _topic_from(text: str) -> str:
+    """يستخرج الموضوع من رسالة الطلب — عشان ما نسألش عنه تاني."""
+    words = re.split(r"\s+", (text or "").strip())
+    keep = []
+    for w in words:
+        wl = w.strip("؟?!.,،؛:«»\"'")
+        if not wl:
+            continue
+        if wl.lower() in _TOPIC_STOP:
+            continue
+        if re.fullmatch(r"\d+", wl):  # المدة (٣٠ / 30)
+            continue
+        keep.append(wl)
+    topic = " ".join(keep).strip()
+    return topic[:300] if len(topic) >= 3 else ""
+
+
 async def brief_start(bot, message: Message, text: str) -> bool:
     """يبدأ تدفّق الأسئلة بدل التنفيذ الفوري. بيرجّع True لو مسك الرسالة."""
     intent = brief_intent(text)
@@ -2601,7 +2627,16 @@ async def brief_start(bot, message: Message, text: str) -> bool:
             "I can give you a document with the specs and code if you like.")
         return True
     brief = {"intent": intent, "values": {}, "lang": lang, "created": int(time.time())}
+    # لو الموضوع موجود في الرسالة نفسها: خزّنه فورًا وما تسألش عنه تاني
+    _topic = _topic_from(text)
+    if _topic:
+        brief["values"]["topic"] = _topic
     await brief_put(message.from_user.id, brief)
+    if _topic and intent in ("video", "image", "app", "website", "text"):
+        brief["await_topic"] = False
+        await brief_put(message.from_user.id, brief)
+        await brief_ask(bot, message.chat.id, brief)
+        return True
     if intent in ("video", "image", "app", "website", "text"):
         brief["await_topic"] = True
         await brief_put(message.from_user.id, brief)
@@ -4681,7 +4716,16 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         await bot.send_chat_action(chat_id=message.chat.id, action="typing")
         doc = _gemini_vision(data, mime, hint)
         if doc.get("error"):
-            await bot.send_message(message.chat.id, "مقدرتش أقرا الملف: " + str(doc["error"])[:120])
+            _err = str(doc["error"])
+            if "429" in _err or "Too Many" in _err or "quota" in _err.lower():
+                # الكوتة خلصانة: ممنوع نخلي المستخدم يستنى على حاجة فاشلة
+                await bot.send_message(
+                    message.chat.id,
+                    "قراءة المستندات تحت الإصلاح دلوقتي (خدمة القراءة مش متاحة مؤقتًا). "
+                    "جرّب تبعتها تاني بعد شوية — ومفيش أي نقاط اتخصمت.")
+            else:
+                await bot.send_message(message.chat.id,
+                                       "مقدرتش أقرا الملف. جرّب صورة أوضح أو PDF.")
             return
         await ChatSetting.put(user.id, DOC_KEY, json.dumps(doc, ensure_ascii=False))
         draft = doc_render(doc)
@@ -5293,14 +5337,20 @@ def _adm_users_text() -> str:
         rows = _c.user_rows(limit=10)
     except Exception:  # noqa: BLE001
         rows = []
+    head = ("👥 <b>المستخدمين</b>\n"
+            "<i>كل اللي كلّم البوت ورصيده الحالي.</i>\n"
+            "━━━━━━━━━━━━━━")
     if not rows:
-        return "👥 <b>المستخدمين</b>\n━━━━━━━━━━━━━━\nمفيش مستخدمين مسجّلين لسه."
-    lines = ["👥 <b>آخر المستخدمين</b>", "━━━━━━━━━━━━━━"]
+        return head + "\nمفيش مستخدمين لسه — أول ما حد يبعت رسالة للبوت هيتسجل هنا."
+    lines = [head]
     for row in rows:
         email = str(row.get("email") or "")
         tg = email.split("@")[0].replace("tg", "") if email.startswith("tg") else email
-        plan = row.get("plan") or "—"
-        lines.append(f"• <code>{tg}</code> · {plan} · 📺 {_adm_num(row.get('channels'))}")
+        bal = row.get("balance")
+        if bal is None:
+            lines.append(f"• <code>{tg}</code> · 📺 {_adm_num(row.get('channels'))}")
+        else:
+            lines.append(f"• <code>{tg}</code> · ⚡ {_adm_num(bal)} نقطة")
     return "\n".join(lines)
 
 

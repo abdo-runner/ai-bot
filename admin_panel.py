@@ -264,6 +264,20 @@ def admin_link() -> str:
     return f"{public}/admin/enter?t={_magic(time.strftime('%Y-%m-%d'))}"
 
 
+_CACHE: dict = {}
+
+
+def _cached(key: str, ttl: int, fn):
+    """كاش بسيط في الميموري — اللوحة بتتفتح كتير والأرقام مش بتتغير كل ثانية."""
+    now = time.time()
+    hit = _CACHE.get(key)
+    if hit and now - hit[0] < ttl:
+        return hit[1]
+    value = fn()
+    _CACHE[key] = (now, value)
+    return value
+
+
 def _csrf() -> str:
     token = session.get("adm_csrf")
     if not token:
@@ -476,8 +490,16 @@ document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('#tabs button').forEach(x=>x.classList.remove('on'));b.classList.add('on');
  document.querySelectorAll('main section').forEach(s=>s.classList.remove('on'));
  document.getElementById(b.dataset.t).classList.add('on');load(b.dataset.t)});
-function load(t){({ov:loadOverview,pay:loadPayments,users:loadUsers,points:loadPoints,methods:loadMethods,
- models:loadProviders,buttons:loadButtons,texts:loadTexts,cast:loadCasts,data:loadData}[t]||(()=>{}))()}
+function _note(sec){let n=sec.querySelector('.loadnote');if(!n){n=document.createElement('div');n.className='loadnote mut';sec.insertBefore(n,sec.firstChild)}return n}
+function load(t){
+ const sec=document.getElementById(t);
+ const fn=({ov:loadOverview,pay:loadPayments,users:loadUsers,points:loadPoints,methods:loadMethods,
+  models:loadProviders,buttons:loadButtons,texts:loadTexts,cast:loadCasts,data:loadData}[t]||null);
+ if(!sec||!fn) return;
+ const n=_note(sec); n.textContent='بيحمّل…'; n.style.display='block';
+ Promise.resolve().then(fn).catch(e=>{n.textContent='حصلت مشكلة: '+((e&&e.message)||e)+' — دوس تاني على التبويب';n.style.display='block'})
+  .then(()=>{if(n.textContent==='بيحمّل…')n.style.display='none'});
+}
 const PT_LABELS={welcome:"رصيد الترحيب",daily:"الرصيد اليومي",trial_hours:"ساعات مجانية بعد التسجيل",cost_image:"تكلفة الصورة",cost_video:"تكلفة الفيديو",cost_file:"تكلفة الملف/المستند",cost_app:"تكلفة تطبيق أو موقع كامل",cost_channel_month:"تكلفة إدارة قناة (شهر)",cost_channel_daily_bonus:"تكلفة زيادة حد القناة اليومي",daily_cap:"الحد اليومي الشامل (نقاط)",cap_channel_day:"أقصى قنوات جديدة في اليوم",cap_app_day:"أقصى تطبيقات/مواقع في اليوم",cap_video_day:"أقصى فيديوهات في اليوم",cap_channel_daily_day:"أقصى زيادة لحد القناة في اليوم",low_at:"تحذير إن الرصيد قرّب يخلص عند",referral_points:"نقاط الإحالة (للمُحيل)",channel_extra_refs:"إحالات تفتح قناة زيادة",channel_extra_points:"نقاط تفتح قناة زيادة",channel_daily_refs:"إحالات تزوّد حد القناة اليومي",channel_daily_points:"نقاط تزوّد حد القناة اليومي"};
 let PT={};
 async function loadPoints(){try{const d=await api('/admin/api/points');
@@ -512,7 +534,7 @@ async function loadPayments(){try{const d=await api('/admin/api/payments');
  '</td><td><span class="pill '+(p.status==='approved'?'ok':p.status==='rejected'?'bad':'warn')+'">'+esc(p.status)+'</span></td><td>'+
  (p.status==='pending'?'<button class="act ok" onclick="decide('+p.id+',\\'approve\\')">تأكيد</button> <button class="act bad" onclick="decide('+p.id+',\\'reject\\')">إلغاء</button>':'—')+
  '</td></tr>').join('');
- document.querySelector('#payList').innerHTML='<table><tr><th>#</th><th>الحساب</th><th>الطريقة</th><th>المُحوِّل</th><th>المبلغ</th><th>الصورة</th><th>الحالة</th><th></th></tr>'+rows+'</table>'}catch(e){document.querySelector('#payList').textContent=e.message}}
+ document.querySelector('#payList').innerHTML=(d.payments||[]).length?('<table><tr><th>#</th><th>الحساب</th><th>الطريقة</th><th>المُحوِّل</th><th>المبلغ</th><th>الصورة</th><th>الحالة</th><th></th></tr>'+rows+'</table>'):'<div class="mut">مفيش أي مدفوعات لسه — أول ما حد يبعت تحويل هيتسجل هنا.</div>'}catch(e){document.querySelector('#payList').textContent=e.message}}
 async function decide(id,action){if(!confirm((action==='approve'?'تأكيد':'إلغاء')+' الدفع #'+id+'؟'))return;
  try{const d=await api('/admin/api/payment',{method:'POST',body:JSON.stringify({id,action})});
  alert(d.message||'تم');loadPayments()}catch(e){alert(e.message)}}
@@ -521,7 +543,7 @@ async function loadUsers(){try{const d=await api('/admin/api/users');
  const rows=(d.users||[]).map(u=>'<tr><td>'+esc(u.email)+'</td><td><span class="pill '+(u.plan==='extra'?'ok':'')+'">'+esc(u.plan)+'</span></td><td>'+u.channels+'</td><td>'+u.referrals+'</td><td>'+u.videos+'</td><td>'+u.per_day+'</td><td>'+esc(u.created||'')+
  '</td><td>'+(u.plan==='extra'?'<button class="act" onclick="userAct(\\''+u.email+'\\',\\'reset\\')">إرجاع مجاني</button>':'<button class="act ok" onclick="userAct(\\''+u.email+'\\',\\'unlock\\')">فتح قناة تانية</button>')+'</td><td><button class="act bad" onclick="delUser(\\''+u.email+'\\')">مسح</button>'+
  '</td></tr>').join('');
- document.querySelector('#userList').innerHTML='<table><tr><th>الحساب</th><th>الخطة</th><th>قنوات</th><th>إحالات</th><th>فيديوهات</th><th>فيديو/يوم</th><th>بدأ</th><th></th></tr>'+rows+'</table>'}catch(e){document.querySelector('#userList').textContent=e.message}}
+ document.querySelector('#userList').innerHTML=(d.users||[]).length?('<table><tr><th>الحساب</th><th>الخطة</th><th>قنوات</th><th>إحالات</th><th>فيديوهات</th><th>فيديو/يوم</th><th>بدأ</th><th></th></tr>'+rows+'</table>'):'<div class="mut">مفيش مستخدمين لسه — أول ما حد يبعت رسالة للبوت هيتسجل هنا.</div>'}catch(e){document.querySelector('#userList').textContent=e.message}}
 async function delUser(email){const c=prompt('مسح الحساب نهائيًا: '+email+'\\nاكتب الإيميل نفسه للتأكيد');if(!c)return;
  try{const d=await api('/admin/api/user',{method:'POST',body:JSON.stringify({email,action:'delete',confirm:c})});alert(d.message||'تم');loadUsers()}catch(e){alert(e.message)}}
 async function userAct(email,action){if(!confirm(action+' — '+email+'؟'))return;
@@ -627,6 +649,13 @@ def register(app) -> None:
         session.pop("adm_csrf", None)
         return jsonify(ok=True)
 
+    @app.get("/admin/go")
+    def admin_go():
+        """لينك ثابت يتعمله bookmark — بيحوّل دايمًا لتوكن اليوم."""
+        if not _password():
+            abort(403)
+        return redirect("/admin/enter?t=" + _magic(time.strftime("%Y-%m-%d")))
+
     @app.get("/admin/enter")
     def admin_enter():
         if not _password():
@@ -658,7 +687,12 @@ def register(app) -> None:
     @app.get("/admin/api/overview")
     @require_admin
     def admin_overview():
-        rows = _rows("SELECT COUNT(*) AS n FROM accounts")
+        return _cached("overview", 30, _overview_payload)
+
+    def _overview_payload():
+        # المستخدمون الحقيقيون في point_wallets (كل من كلّم البوت له صف هناك).
+        # جدول accounts قديم وبيخصّ الحسابات بالإيميل، وكان بيرجّع صفر دايمًا.
+        rows = _rows("SELECT COUNT(*) AS n FROM point_wallets")
         users = int(rows[0]["n"]) if rows else 0
         channels = _rows("SELECT COUNT(*) AS n FROM channels")
         referrals = _rows("SELECT COUNT(*) AS n FROM referrals")
@@ -818,9 +852,23 @@ def register(app) -> None:
     @app.get("/admin/api/users")
     @require_admin
     def admin_users():
+        out = []
+        try:
+            wallets = _rows("SELECT tg_id, balance FROM point_wallets"
+                            " ORDER BY balance DESC, tg_id ASC LIMIT 200")
+        except Exception:  # noqa: BLE001
+            wallets = []
+        if wallets:
+            for w in wallets:
+                tg = str(w.get("tg_id") or "")
+                if not tg:
+                    continue
+                out.append({"id": tg, "email": tg, "plan": "free", "created": "",
+                            "channels": 0, "referrals": 0, "videos": 0,
+                            "balance": int(w.get("balance") or 0)})
+            return jsonify(ok=True, users=out)
         rows = _rows("SELECT email, plan, referral_code, unlocked_at, created FROM accounts"
                      " ORDER BY created DESC LIMIT 200")
-        out = []
         for row in rows:
             email = row.get("email") or ""
             chans = _rows("SELECT COUNT(*) AS n FROM channels WHERE email = ?", (email,))
