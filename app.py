@@ -3708,13 +3708,19 @@ def api_chat():
     if not messages:
         return jsonify(ok=False, error="اكتب طلبك أولًا"), 400
 
+    # البوت بيقوم في thread منفصل؛ لو الطلب وصل قبل ما الـloop يشتغل (بعد restart مثلاً)
+    # لازم نقومه هنا، وإلا run_coroutine_threadsafe هتضرب AttributeError على None.
+    if not STATE["ready"] and not _holder["error"]:
+        thread = _holder.get("thread")
+        if thread is None or not thread.is_alive():
+            threading.Thread(target=ensure_booted, daemon=True).start()
     loop = _holder["loop"]
     try:
-        future = asyncio.run_coroutine_threadsafe(
-            ai.manager.chat(messages, provider=provider, model=model),
-            loop,
-        )
-        result = future.result(timeout=180)
+        coro = ai.manager.chat(messages, provider=provider, model=model)
+        if loop is not None and loop.is_running():
+            result = asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=180)
+        else:
+            result = asyncio.run(coro)
         return jsonify(
             ok=True,
             text=result.text,
