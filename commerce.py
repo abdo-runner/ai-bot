@@ -45,7 +45,8 @@ def _db():
             accounts._exec(conn, sql)
         # ترقية آمنة تتكرر من غير ضرر: عمودين زادوا بعد أول نسخة من الجدول.
         cols = {row.get("name") for row in accounts._rows(conn, "PRAGMA table_info(payments)")}
-        for name, decl in (("photo_path", "TEXT"), ("method_label", "TEXT")):
+        for name, decl in (("photo_path", "TEXT"), ("method_label", "TEXT"),
+                           ("points", "INTEGER DEFAULT 0")):
             if name not in cols:
                 accounts._exec(conn, f"ALTER TABLE payments ADD COLUMN {name} {decl}")
         _TABLES["ok"] = True
@@ -59,16 +60,17 @@ def _now() -> str:
 # ------------------------------------------------------------------ payments
 def request_payment(email: str, tg_id: int | str, amount_usd: float = 2,
                     currency: str = "USD", method: str = "", sender_ref: str = "",
-                    photo_file_id: str = "", photo_path: str = "") -> int | None:
+                    photo_file_id: str = "", photo_path: str = "",
+                    points: int = 0) -> int | None:
     conn = _db()
     if conn is None:
         return None
     accounts._exec(conn,
                    "INSERT INTO payments (email, tg_id, amount_usd, currency, method,"
-                   " sender_ref, photo_file_id, photo_path, status, created)"
-                   " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                   " sender_ref, photo_file_id, photo_path, status, created, points)"
+                   " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                    (email, str(tg_id), float(amount_usd), currency, method, sender_ref,
-                    photo_file_id, photo_path, "pending", _now()))
+                    photo_file_id, photo_path, "pending", _now(), int(points or 0)))
     rows = accounts._rows(conn, "SELECT id FROM payments WHERE email = ? ORDER BY id DESC LIMIT 1",
                           (email,))
     return int(rows[0]["id"]) if rows else None

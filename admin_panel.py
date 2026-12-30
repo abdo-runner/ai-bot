@@ -753,11 +753,26 @@ def register(app) -> None:
         except (TypeError, ValueError):
             return jsonify(ok=False, error="رقم الطلب غلط"), 400
         approve = str(payload.get("action")) == "approve"
+        before = commerce.payment(pid) or {}
         row = commerce.decide(pid, approve, note="لوحة الأدمن")
         if not row:
             return jsonify(ok=False, error="الطلب مش موجود أو اتقرر قبل كده"), 409
         log_action("payment", f"#{pid} {'approve' if approve else 'reject'}")
         message = "تم التأكيد وفتح القناة التانية" if approve else "تم الإلغاء — الحساب زي ما هو"
+        # شحن نقاط: التأكيد بضغطة الأدمن بس، وبعدها النقاط بتنزل للمحفظة فورًا
+        pts = int(before.get("points") or 0)
+        if approve and pts > 0:
+            tg = str(before.get("tg_id") or "")
+            if tg.isdigit():
+                try:
+                    import points_core as pts_api  # noqa: PLC0415
+                    new_balance = pts_api.grant(int(tg), pts, "topup", ref=f"pay:{pid}")
+                    notify.send(int(tg), f"وصلتك {pts} نقطة ✅ رصيدك بقى {new_balance} نقطة.")
+                    message = f"تم التأكيد — {pts} نقطة نزلت في محفظة {tg}"
+                    log_action("points_topup", f"#{pid} {tg} +{pts}")
+                except Exception as exc:  # noqa: BLE001
+                    message = f"الدفع اتأكد بس النقاط مانزلتش: {type(exc).__name__}"
+            return jsonify(ok=True, message=message, payment=row)
         if approve:
             email = row.get("email") or ""
             tg = row.get("tg_id") or ""

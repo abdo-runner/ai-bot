@@ -557,6 +557,22 @@ def _count_referral(tg_id: str, email: str) -> None:
     owner = _owner_for_code(code)
     if owner and owner != email:
         accounts.add_referral(owner, email)
+        # النقاط للمُحيل بس — المُحال بيدخل عادي وياخد فترته المجانية
+        try:
+            owner_tg = (_kv_get(f"refowner:{code}") or "").strip()
+            if owner_tg.isdigit():
+                import points_core  # noqa: PLC0415
+                pts = int(points_core.config().get("referral_points") or 0)
+                if pts > 0:
+                    points_core.grant(int(owner_tg), pts, "referral", ref=email)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def remember_ref_owner(code: str, tg_id: int) -> None:
+    """بيربط كود الإحالة بصاحب البوت اللي بعته، عشان النقاط توصل له."""
+    if code and str(tg_id).isdigit():
+        _kv_put(f"refowner:{code.strip().upper()}", str(int(tg_id)))
 
 
 def remember_ref(tg_id: int, code: str) -> None:
