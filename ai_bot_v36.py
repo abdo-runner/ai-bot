@@ -2700,6 +2700,12 @@ def chat_command(bot: AsyncTeleBot) -> None:
                                    SELF_REFUSE if looks_arabic(prompt) else SELF_REFUSE_EN)
             return
         user = await get_user(message.from_user)
+        try:
+            await _pro_state_set(user.id, "pro:streak", "0")
+            await _pro_state_set(user.id, "pro:active_day", time.strftime("%Y-%m-%d"))
+            _pro_mark_replied(str(user.id))
+        except Exception:  # noqa: BLE001
+            pass
         t = translate(user)
         enabled = await ProviderSetting.enabled_for(user.id)
         if not enabled:
@@ -4706,7 +4712,7 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
 CONTENT_TYPES = {
     "islamic": ("قصص دينية", ("قصص دينية", "قصة دينية", "ديني", "سيرة", "صحابة", "أنبياء")),
     "athkar": ("أذكار", ("اذكار", "أذكار", "ذكر", "دعاء")),
-    "quran": ("تلاوة وخشوع", ("تلاوة", "تلاوه", "قرآن", "قران", "خشوع", "آية", "ايه")),
+    "quran": ("تلاوة وخشوع", ("تلاوة", "تلاوه", "قرآن", "قران", "خشوع", "آية")),
     "football": ("كورة", ("كورة", "كوره", "ماتش", "دوري", "لاعب", "منتخب")),
     "horror": ("رعب مصري (حكايات زمان)", ("رعب", "حكايات زمان", "مرعب", "جني", "جن")),
     "manners": ("حسن التعامل", ("حسن التعامل", "التعامل", "أخلاق", "اخلاق", "ذوق", "احترام")),
@@ -4716,13 +4722,22 @@ CONTENT_TYPES = {
 TYPE_KEY = "content_kind"
 
 
+def _kind_tokens(text: str) -> set:
+    """كلمات الرسالة كاملة (بعد شيل الترقيم) — عشان «ايه» ما تطابقش «بتعرف تعمل ايه»."""
+    import re as _re  # noqa: PLC0415
+    raw = _re.split(r"[^\w\u0600-\u06FF]+", (text or "").lower())
+    return {t for t in raw if t}
+
+
 def detect_content_kind(text: str) -> str:
-    """يحدد نوع المحتوى من كلام المستخدم (أول نوع بيطابق)."""
+    """يحدد نوع المحتوى: كلمة كاملة للكلمات المفردة، وsubstring للعبارات المركبة بس."""
     low = (text or "").lower()
+    tokens = _kind_tokens(low)
     best, best_len = "", 0
     for kind, (_label, words) in CONTENT_TYPES.items():
         for word in words:
-            if word in low and len(word) > best_len:
+            hit = (word in low) if " " in word else (word in tokens)
+            if hit and len(word) > best_len:
                 best, best_len = kind, len(word)
     return best
 
@@ -5437,9 +5452,145 @@ def admin_panel_bot(bot: AsyncTeleBot) -> None:
         await _show(chat_id, f"📢 خلص: ✅ {sent} · ❌ {failed}", _adm_home_kb())
 
 
+# ---------------------------------------------------------------- رسايل استباقية (٣ ساعات)
+PRO_TEXTS = [
+    "على فكرة، لو حبيت أنا أقدر أعملك حاجة النهاردة — صورة، فيديو، مستند، أو أعدّل قناتك. "
+    "قولي بس وأنا أبدأ 🙂",
+    "وحشتني 🙂 لو عندك حاجة في دماغك — صورة أو فيديو أو حتى ترتيب قناتك — أنا جاهزة أساعدك فيها.",
+    "فاضل حاجة تحب أخلصهالك النهاردة؟ أقدر أعملك صورة أو فيديو أو مستند، وأدير قناتك كمان.",
+]
+PRO_STATE = {"started": False}
+
+
+def _pro_db():
+    try:
+        import points_core as _p  # noqa: PLC0415
+        conn = _p._db()  # noqa: SLF001
+        if conn is None:
+            return None
+        conn.execute("CREATE TABLE IF NOT EXISTS proactive_log ("
+                     "id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id TEXT, sent_at INTEGER,"
+                     " text TEXT, replied INTEGER DEFAULT 0)")
+        conn.commit()
+        return conn
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("pro db failed: %s", type(exc).__name__)
+        return None
+
+
+def _pro_log(tg: str, text: str) -> None:
+    conn = _pro_db()
+    if conn is None:
+        return
+    try:
+        conn.execute("INSERT INTO proactive_log (tg_id, sent_at, text, replied) VALUES (?, ?, ?, 0)",
+                     (str(tg), int(time.time()), text[:200]))
+        conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("pro log failed: %s", type(exc).__name__)
+
+
+def _pro_mark_replied(tg: str) -> None:
+    conn = _pro_db()
+    if conn is None:
+        return
+    try:
+        conn.execute("UPDATE proactive_log SET replied = 1 WHERE tg_id = ? AND replied = 0",
+                     (str(tg),))
+        conn.commit()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _pro_state_get(uid: int, key: str, default: str = "") -> str:
+    try:
+        value = await ChatSetting.fetch(uid, key)
+        return value if value is not None else default
+    except Exception:  # noqa: BLE001
+        return default
+
+
+async def _pro_state_set(uid: int, key: str, value: str) -> None:
+    try:
+        await ChatSetting.put(uid, key, str(value))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("pro state save failed: %s", type(exc).__name__)
+
+
+def _pro_hour_ok(now: float | None = None) -> bool:
+    """ممنوع بين ١٢ بالليل و٩ الصبح بتوقيت القاهرة."""
+    hour = time.localtime(now or time.time()).tm_hour
+    return 9 <= hour < 24
+
+
+def proactive_loop(bot: AsyncTeleBot) -> None:
+    async def _run() -> None:
+        while True:
+            try:
+                await asyncio.sleep(1800)
+                if not _pro_hour_ok():
+                    continue
+                import commerce as _c  # noqa: PLC0415
+                rows = _c.user_rows(limit=500)
+                now = time.time()
+                for row in rows:
+                    email = str(row.get("email") or "")
+                    if not email.startswith("tg"):
+                        continue
+                    tg = email.split("@")[0][2:]
+                    if not tg.isdigit():
+                        continue
+                    uid = int(tg)
+                    today = time.strftime("%Y-%m-%d")
+                    streak = int(float(await _pro_state_get(uid, "pro:streak", "0") or 0))
+                    first = float(await _pro_state_get(uid, "pro:first", "0") or 0)
+                    if streak >= 3:
+                        continue
+                    # مرة واحدة في اليوم كحد أقصى
+                    if (await _pro_state_get(uid, "pro:lastday", "")) == today:
+                        continue
+                    # لو المستخدم استخدم البوت النهاردة — مفيش تذكير
+                    if (await _pro_state_get(uid, "pro:active_day", "")) == today:
+                        continue
+                    if first and now - first < 24 * 3600:
+                        sent_first = await _pro_state_get(uid, "pro:firstsent", "0")
+                        if sent_first:
+                            continue
+                        await _pro_state_set(uid, "pro:firstsent", str(int(now)))
+                    text = PRO_TEXTS[int(now // 3600) % len(PRO_TEXTS)]
+                    try:
+                        await bot.send_message(uid, text)
+                    except Exception:  # noqa: BLE001
+                        # فشل الإرسال: بنسجله ومش بنعيد
+                        await _pro_state_set(uid, "pro:last", str(int(now)))
+                        continue
+                    _pro_log(tg, text)
+                    await _pro_state_set(uid, "pro:last", str(int(now)))
+                    await _pro_state_set(uid, "pro:lastday", today)
+                    await _pro_state_set(uid, "pro:streak", str(streak + 1))
+                    if not first:
+                        await _pro_state_set(uid, "pro:first", str(int(now)))
+                    await asyncio.sleep(1.5)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("proactive loop error: %s", type(exc).__name__)
+
+    if PRO_STATE["started"]:
+        return
+    PRO_STATE["started"] = True
+    try:
+        loop = asyncio.get_event_loop()
+        loop.create_task(_run())
+        logger.info("proactive loop started")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("proactive loop failed: %s", type(exc).__name__)
+
+
 def register(bot: AsyncTeleBot) -> None:
     payment_handlers(bot)
     admin_panel_bot(bot)
+    proactive_loop(bot)
     admin_button_handler(bot)
     video_publish_handler(bot)
     content_types_command(bot)
