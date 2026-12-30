@@ -1197,6 +1197,10 @@ class ProviderManager:
             warm = [item for item in candidates if not self.cooling(item.name)]
             if warm:
                 candidates = warm
+            # Phind آخر حلقة بس: لو كل المزوّدين الحقيقيين وقعوا
+            _ph = self.providers.get("phind")
+            if _ph is not None and _ph.ready():
+                candidates.append(_ph)
             # Gemini الأول دايمًا، وبعده ترتيب الأولويات
             candidates.sort(key=lambda item: (0 if item.name == "gemini" else 1,
                                               int((PROVIDER_CONFIG.get(item.name) or {}).get("priority", 100) or 100)))
