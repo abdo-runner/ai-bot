@@ -3732,6 +3732,21 @@ def api_chat():
         return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
 
 
+@app.get("/api/live")
+@require_api_key
+def api_live():
+    """فحص طبقة المعلومات الحيّة من السيرفر نفسه: بيرجّع المصادر والزمن."""
+    q = (request.args.get("q") or "").strip()
+    if not q:
+        return jsonify(ok=False, error="اكتب سؤال للبحث"), 400
+    try:
+        import live_info  # noqa: PLC0415
+        result = live_info.fetch(q[:200])
+        return jsonify(ok=True, needs_live=live_info.needs_live(q), **result)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+
+
 @app.post("/api/image")
 @require_api_key
 def api_image():
