@@ -655,6 +655,11 @@ def admin_del():
 
 def register(app) -> None:
     app.register_blueprint(site)
+    try:
+        import points_http  # noqa: PLC0415
+        points_http.register(app)
+    except Exception:  # noqa: BLE001
+        pass
 
     app.add_url_rule("/welcome", "site_welcome", landing)
 
