@@ -44,6 +44,36 @@ def link(user_id: int) -> str:
     return f"{pub}/join/{token_for(user_id, ts)}?u={user_id}&t={ts}"
 
 
+def secret_token(user_id: int, channel_id: int, ts: int) -> str:
+    """توكن لينك الباسورد: مربوط بالمستخدم والقناة والوقت."""
+    key = _setup_key()
+    if not key:
+        return ""
+    raw = f"secret:{int(user_id)}:{int(channel_id)}:{int(ts)}"
+    return hmac.new(key.encode(), raw.encode(), "sha256").hexdigest()[:32]
+
+
+def secret_link(user_id: int, channel_id: int) -> str:
+    """لينك لمرة واحدة لكتابة باسورد القناة — الباسورد مايتكتبش في الشات أبدًا."""
+    pub = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
+    if not pub or not _setup_key():
+        return ""
+    ts = int(time.time())
+    tok = secret_token(user_id, channel_id, ts)
+    if not tok:
+        return ""
+    return f"{pub}/secret/{tok}?u={int(user_id)}&c={int(channel_id)}&t={ts}"
+
+
+def _check_secret(token: str, user_id: str, channel_id: str, ts: str) -> bool:
+    if not _setup_key() or not user_id.isdigit() or not channel_id.isdigit() or not ts.isdigit():
+        return False
+    if abs(time.time() - int(ts)) > 3600:
+        return False
+    want = secret_token(int(user_id), int(channel_id), int(ts))
+    return bool(want) and hmac.compare_digest(want, token)
+
+
 def _check(token: str, user_id: str, ts: str) -> bool:
     if not _setup_key() or not user_id.isdigit() or not ts.isdigit():
         return False
@@ -263,6 +293,27 @@ padding-inline-start:10px;line-height:1.9}</style></head><body><div class="wrap"
 </div></body></html>"""
 
 
+SECRET_PAGE = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>باسورد القناة</title>
+<style>body{font-family:system-ui,sans-serif;background:#060a16;color:#eef2fb;padding:28px;max-width:520px;margin:auto}
+input{width:100%;padding:14px;border-radius:12px;border:1px solid #23304d;background:#0d1426;color:#eef2fb;font-size:16px}
+button{margin-top:14px;width:100%;padding:14px;border-radius:12px;border:0;background:#3b82f6;color:#fff;font-size:16px}
+.err{color:#fca5a5;margin-top:10px}.ok{color:#86efac;margin-top:10px}.note{color:#94a3b8;font-size:13px;margin-top:14px;line-height:1.7}</style>
+</head><body>
+<h2>باسورد القناة</h2>
+<p class="note">اللينك ده لمرة واحدة وصالح ساعة. الباسورد بيتخزن مشفّر ومش بيظهر تاني، ومتقدرش تمسحه غير من البوت.</p>
+{% if saved %}<p class="ok">تم الحفظ ✅</p>{% endif %}
+{% if error %}<p class="err">{{ error }}</p>{% endif %}
+{% if not saved %}
+<form method="post">
+<input type="password" name="password" placeholder="اكتب باسورد القناة" required autofocus>
+<button type="submit">حفظ</button>
+</form>
+{% endif %}
+</body></html>"""
+
+
 # ------------------------------------------------------------------- routes
 def register(app) -> None:
     @app.get("/join/<token>")
@@ -310,6 +361,37 @@ def register(app) -> None:
         _notify(int(user_id),
                 "وصلت بيانات قناتك ومتخزنة مشفرة ✅\n\nعايز محتوى إيه؟")
         return redirect(request.path + f"?u={user_id}&t={ts}&saved=1")
+
+    @app.get("/secret/<token>")
+    def secret_page(token: str):
+        user_id = request.args.get("u", "").strip()
+        channel_id = request.args.get("c", "").strip()
+        ts = request.args.get("t", "").strip()
+        if not _check_secret(token, user_id, channel_id, ts):
+            return BAD % "اللينك ده انتهت صلاحيته — اطلب لينك جديد من البوت", 404
+        if _kv_get(f"secretused:{token}"):
+            return BAD % "اللينك ده اتستخدم خلاص — لو محتاج تغيّر الباسورد اطلب لينك جديد", 410
+        return render_template_string(SECRET_PAGE, error="")
+
+    @app.post("/secret/<token>")
+    def secret_save(token: str):
+        user_id = request.args.get("u", "").strip()
+        channel_id = request.args.get("c", "").strip()
+        ts = request.args.get("t", "").strip()
+        if not _check_secret(token, user_id, channel_id, ts):
+            return BAD % "اللينك ده انتهت صلاحيته — اطلب لينك جديد من البوت", 404
+        if _kv_get(f"secretused:{token}"):
+            return BAD % "اللينك ده اتستخدم خلاص", 410
+        password = (request.form.get("password") or "")[:200]
+        if len(password) < 4:
+            return render_template_string(SECRET_PAGE, error="الباسورد قصير جدًا"), 400
+        ok = accounts.save_secret(int(channel_id), password)
+        if not ok:
+            return BAD % "حصلت مشكلة في الحفظ، جرّب تاني", 502
+        _kv_put(f"secretused:{token}", str(int(time.time())))
+        _notify(int(user_id), "اتخزن الباسورد مشفر ✅ مش هيظهر تاني. "
+                              "لو عايز تمسحه ابعت «امسح الباسورد» في أي وقت.")
+        return render_template_string(SECRET_PAGE, error="", saved=True)
 
     @app.get("/api/backup")
     def api_backup():

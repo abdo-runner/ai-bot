@@ -276,6 +276,15 @@ def save_secret(channel_id: int, password: str) -> bool:
     return True
 
 
+def clear_secret(channel_id: int) -> bool:
+    """مسح باسورد القناة نهائيًا — بأمر من صاحبها."""
+    conn = _db()
+    if conn is None or not channel_id:
+        return False
+    _exec(conn, "DELETE FROM channel_secrets WHERE channel_id = ?", (channel_id,))
+    return True
+
+
 def secret(channel_id: int) -> dict:
     conn = _db()
     if conn is None:
