@@ -4707,11 +4707,39 @@ async def edge_say(text: str, voice: str) -> bytes:
     return out
 
 
-async def transcribe_voice(data: bytes, mime: str = "audio/ogg") -> str:
-    """تحويل الفويس لنص بموديل Gemini (نفس مفتاح Google)."""
-    key = os.environ.get("GOOGLE_API_KEY", "").strip()
-    if not key:
-        return ""
+GOOGLE_WEB_SPEECH_KEY = "AIzaSyBOti4mM-6x9WDnZIjIeyEU21OpBXqWBgw"
+GOOGLE_WEB_SPEECH = "https://www.google.com/speech-api/v2/recognize"
+STT_LAST_NOTICE: dict[int, float] = {}
+STT_NOTICE_GAP = 600.0
+
+
+def stt_notice_allowed(uid: int) -> bool:
+    """رسالة «مش سامع» مرة واحدة كل ١٠ دقايق — مش ٤ مرات ورا بعض."""
+    now = time.time()
+    if now - STT_LAST_NOTICE.get(uid, 0.0) < STT_NOTICE_GAP:
+        return False
+    STT_LAST_NOTICE[uid] = now
+    return True
+
+
+def _to_flac(data: bytes, mime: str = "audio/ogg") -> bytes | None:
+    """أي صيغة -> FLAC 16k mono (اللي Google Web Speech بيقبلها)."""
+    try:
+        import imageio_ffmpeg  # noqa: PLC0415
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        proc = subprocess.run(
+            [exe, "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+             "-ar", "16000", "-ac", "1", "-f", "flac", "pipe:1"],
+            input=data, capture_output=True, timeout=120)
+        return proc.stdout or None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("stt convert failed: %s", type(exc).__name__)
+        return None
+
+
+def _gemini_stt(data: bytes, mime: str, key: str) -> str:
+    """محاولة تحويل واحدة بمفتاح واحد — بترجّع نص أو فاضي."""
     models = [os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip(),
               "gemini-2.5-flash", "gemini-flash-latest"]
     payload = {
@@ -4721,34 +4749,75 @@ async def transcribe_voice(data: bytes, mime: str = "audio/ogg") -> str:
             {"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode()}},
         ]}],
     }
+    for model in models:
+        if not model:
+            continue
+        try:
+            req = urllib.request.Request(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                body = json.loads(resp.read().decode() or "{}")
+            parts = body["candidates"][0]["content"]["parts"]
+            text = " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
+            if text:
+                return text
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("stt gemini %s failed: %s: %s", model, type(exc).__name__, str(exc)[:120])
+    return ""
+
+
+def _google_stt(data: bytes, mime: str) -> str:
+    """بديل مجاني بدون مفتاح المستخدم — بيشتغل لما Gemini يرجع 429."""
+    flac = _to_flac(data, mime)
+    if not flac:
+        return ""
+    for lang in ("ar-EG", "ar", "en-US"):
+        try:
+            url = (f"{GOOGLE_WEB_SPEECH}?client=chromium&lang={lang}"
+                   f"&key={GOOGLE_WEB_SPEECH_KEY}&output=json")
+            req = urllib.request.Request(url, data=flac,
+                                         headers={"Content-Type": "audio/x-flac; rate=16000"})
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                raw = resp.read().decode("utf-8", "ignore")
+            for line in raw.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                for item in obj.get("result", []):
+                    for alt in item.get("alternative", []):
+                        text = (alt.get("transcript") or "").strip()
+                        if text:
+                            return text
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("stt google-web %s failed: %s", lang, type(exc).__name__)
+    return ""
+
+
+async def transcribe_voice(data: bytes, mime: str = "audio/ogg") -> str:
+    """تحويل الفويس لنص: مفتاح Gemini الأول -> المفتاح التاني -> Google Web Speech المجاني."""
+    keys = [os.environ.get("GOOGLE_API_KEY", "").strip(),
+            os.environ.get("GEMINI_API_KEY", "").strip(),
+            os.environ.get("GEMINI_API_KEY_2", "").strip()]
+    keys = [k for i, k in enumerate(keys) if k and k not in keys[:i]]
 
     def run() -> str:
-        last = ""
-        for model in models:
-            if not model:
-                continue
-            try:
-                req = urllib.request.Request(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}",
-                    data=json.dumps(payload).encode(),
-                    headers={"Content-Type": "application/json"})
-                with urllib.request.urlopen(req, timeout=90) as resp:
-                    body = json.loads(resp.read().decode() or "{}")
-                parts = body["candidates"][0]["content"]["parts"]
-                text = " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
-                if text:
-                    return text
-            except Exception as exc:  # noqa: BLE001
-                last = f"{type(exc).__name__}: {exc}"
-                logger.warning(f"transcribe model {model} failed: {last}")
-        return ""
+        for key in keys:
+            text = _gemini_stt(data, mime, key)
+            if text:
+                return text
+        return _google_stt(data, mime)
 
     try:
         return await asyncio.to_thread(run)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"transcribe failed: {type(exc).__name__}: {exc}")
         return ""
-
 
 
 def voice_chat_handler(bot: AsyncTeleBot) -> None:
@@ -4771,7 +4840,9 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         VOICE_TIMING["stt"] = round(time.time() - _t_stt, 1)
         LAST_STT["text"] = (text or "")[:400]
         if not text or not stt_usable(text):
-            await bot.send_message(message.chat.id, "ماسمعتكش كويس — ممكن تعيد الرسالة؟")
+            if stt_notice_allowed(message.from_user.id):
+                await bot.send_message(message.chat.id,
+                                       "مش سامع الصوت كويس — ابعته تاني أو اكتب.")
             return
         enabled = await ProviderSetting.enabled_for(user.id)
         if not enabled:
