@@ -1031,7 +1031,7 @@ button{margin-top:24px;width:100%;border:0;border-radius:12px;padding:14px;font-
 
 @app.get("/api/selfcheck")
 def api_selfcheck():
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     return jsonify(ok=True, ready=STATE["ready"], pid=STATE["pid"],
                    env=env_report(), webhook=STATE.get("selfcheck"),
@@ -1055,6 +1055,25 @@ def debug_tasks():
 GOOGLE_OAUTH_CLIENT_ID = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "").strip()
 GOOGLE_OAUTH_CLIENT_SECRET = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
 SETUP_KEY = os.environ.get("SETUP_KEY", "").strip()
+
+def _key_ok() -> bool:
+    """المفتاح بيتقبل من header (X-Setup-Key أو Authorization: Bearer) أو من query للتوافق."""
+    if not SETUP_KEY:
+        return False
+    supplied = (request.headers.get("X-Setup-Key") or "").strip()
+    if not supplied:
+        auth = (request.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            supplied = auth[7:].strip()
+    if not supplied:
+        supplied = (request.args.get("key") or "").strip()
+    return bool(supplied) and hmac.compare_digest(supplied, SETUP_KEY)
+
+
+def _yt_token(user_id: str) -> str:
+    """توكن موقّع للينك يوتيوب بدل ما نبعت المفتاح نفسه في الشات."""
+    return hmac.new(SETUP_KEY.encode(), f"yt:{user_id}".encode(), "sha256").hexdigest()[:32]
+
 
 def _selfheal_db_path() -> str:
     explicit = os.environ.get("SELFHEAL_DB", "").strip()
@@ -2392,7 +2411,7 @@ def api_scheduler():
 @app.get("/api/tts-bench")
 def api_tts_bench():
     """يقيس زمن الصوت: edge-tts مقابل Gemini TTS. بيرجّع أرقام بس."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     import asyncio as _asyncio
     import base64 as _b64
@@ -2456,7 +2475,7 @@ def api_tts_bench():
 
 @app.get("/api/models")
 def api_models():
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     if not GOOGLE_KEY:
         return jsonify(ok=False, error="GOOGLE_API_KEY مش موجود")
@@ -2878,7 +2897,7 @@ def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = N
 @app.route("/api/vision", methods=["POST"])
 def api_vision():
     """مطابقة لقطة/صورة مع جملة — بوابة الرؤية للـrunner."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     payload = request.get_json(force=True, silent=True) or {}
     sentence = str(payload.get("sentence") or "").strip()
@@ -2939,7 +2958,7 @@ def api_tts_key_save():
     بيقبل GET كمان (name/value في الكويري) عشان المتصفح يقدر يبعت مفتاح
     من صفحة المزوّد عن طريق تنقّل عادي — المفتاح ما يعدّيش على أي طرفية.
     """
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     payload = request.get_json(force=True, silent=True) or {}
     name = str(payload.get("name") or request.args.get("name") or "minimax").strip().lower()
@@ -2960,7 +2979,7 @@ def api_tts_key_save():
 @app.get("/api/debug/recent")
 def api_debug_recent():
     """آخر رسائل المستخدمين + آخر الأصوات — للتشخيص بس."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     limit = int(request.args.get("limit") or 6)
     ai = _holder.get("ai")
@@ -2988,7 +3007,7 @@ def api_debug_recent():
 @app.post("/api/doc/extract")
 def api_doc_extract():
     """استخراج من صورة/PDF (base64) — نفس مسار البوت، للاختبار."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     payload = request.get_json(force=True, silent=True) or {}
     b64 = str(payload.get("image_b64") or "")
@@ -3015,7 +3034,7 @@ def api_doc_extract():
 @app.get("/api/voice/simulate")
 def api_voice_simulate():
     """يشغّل مسار الرد الصوتي الحقيقي (speak) ويقول الـengine/الصوت + الـhash."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     text = (request.args.get("text") or "").strip()
     gender = (request.args.get("gender") or "male").strip()
@@ -3038,7 +3057,7 @@ def api_voice_simulate():
 @app.get("/api/voice/raw")
 def api_voice_raw():
     """mp3 خام من Fish مباشرة (للمقارنة بالـhash بتاع مسار البوت)."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     text = (request.args.get("text") or "").strip()
     voice = (request.args.get("voice") or "").strip()
@@ -3058,7 +3077,7 @@ def api_voice_raw():
 @app.get("/api/tts/selfcheck")
 def api_tts_selfcheck():
     """تشخيص: هل مفتاح Fish متاح للبوت؟ وإيه الـIDs المستخدمة؟ (من غير أي سرّ)."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     ai = _holder.get("ai")
     info = {"ok": True, "web_fish_key": bool(_provider_key("fish"))}
@@ -3086,7 +3105,7 @@ def api_tts_selfcheck():
 @app.get("/api/tts/voices")
 def api_tts_voices():
     """قائمة أصوات MiniMax — من غير أي مفتاح في الرد."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     engine = (request.args.get("engine") or "minimax").strip().lower()
     lang = (request.args.get("lang") or "ar").strip()
@@ -3151,7 +3170,7 @@ def _apply_voice_config() -> dict:
 @app.route("/api/voice/config", methods=["GET", "POST"])
 def api_voice_config():
     """قراءة/تغيير محرّك الصوت والصوت المختار من غير ديبلوي."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     cfg = _apply_voice_config()
     if request.method == "POST":
@@ -3174,7 +3193,7 @@ def api_voice_config():
 @app.route("/api/voice/remote", methods=["GET", "POST"])
 def api_voice_remote():
     """تسجيل عنوان سيرفر الصوت البعيد (Colab + tunnel) وفحصه."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     cfg = _kv_json_get(VOICE_CONFIG_KEY) or {}
     if request.method == "POST":
@@ -3207,7 +3226,7 @@ def api_tts():
     GET /api/tts?key=SETUP_KEY&text=...&voice=ar-EG-SalmaNeural
     200 = audio/wav خام، 400 = نص فاضي/طويل، 502 = فشل التوليد.
     """
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     payload = request.get_json(force=True, silent=True) or {}
     text = (request.args.get("text") or payload.get("text") or "").strip()
@@ -3265,7 +3284,7 @@ def api_tts():
 @app.get("/api/render/voice")
 def api_render_voice():
     """بيدي الـrunner ملف الصوت الجاهز (نداء Gemini واحد) بدل ما يعمل TTS بنفسه."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     job_id = request.args.get("id", "")
     info = None
@@ -3289,7 +3308,7 @@ def api_render_voice():
 @app.get("/api/video/job")
 def api_video_job():
     """يبدأ job فيديو حقيقي في الخلفية ويرجّع الآيدي."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     topic = (request.args.get("topic") or "فكرة سريعة من ذكية").strip()[:300]
     do_send = request.args.get("send") == "1"
@@ -3310,7 +3329,7 @@ def api_video_job():
 @app.get("/api/video/queue/clear")
 def api_video_queue_clear():
     """يفرّغ الطابور والـjobs المعلقة (لازم مفتاح الإعداد)."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     dropped = []
     while True:
@@ -3333,7 +3352,7 @@ def api_video_queue_clear():
 @app.get("/api/jobs")
 def api_jobs():
     """آخر الـjobs من الداتابيز (للتشخيص)."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     if jobs_db is None:
         return jsonify(ok=False, error="jobs_db مش متحمّل"), 500
@@ -3343,7 +3362,7 @@ def api_jobs():
 
 @app.get("/api/video/status")
 def api_video_status():
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     job_id = request.args.get("id", "")
     job = VIDEO_JOBS.get(job_id)
@@ -3358,7 +3377,7 @@ def api_video_status():
 @app.get("/api/render/pending")
 def api_render_pending():
     """بيدي الـrunner أقدم جوب مستني (محمي بمفتاح الإعداد)."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     pick = _render_claim()
     if not pick:
@@ -3371,7 +3390,7 @@ def api_render_pending():
 @app.post("/api/render/result")
 def api_render_result():
     """الـrunner بيرجّع الفيديو هنا، والبوت هو اللي بيبعته في رسالة واحدة بالكابشن."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     job_id = (request.form.get("id") or "").strip()
     status = (request.form.get("status") or "").strip()
@@ -3420,7 +3439,7 @@ def api_render_result():
 
 @app.get("/api/video/file")
 def api_video_file():
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     job = VIDEO_JOBS.get(request.args.get("id", ""))
     path = (job or {}).get("file")
@@ -3433,7 +3452,7 @@ def api_video_file():
 @app.get("/api/render-test")
 def api_render_test():
     """يبدأ اختبار حقيقي في الخلفية (عشان الطلب ميتعلقش)."""
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     job_id = secrets.token_hex(6)
     RENDER_JOBS[job_id] = {"status": "running", "started": time.time()}
@@ -3444,7 +3463,7 @@ def api_render_test():
 
 @app.get("/api/render-test/status")
 def api_render_test_status():
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    if not _key_ok():
         abort(403)
     job = RENDER_JOBS.get(request.args.get("id", ""))
     if not job:
@@ -3454,7 +3473,10 @@ def api_render_test_status():
 
 @app.get("/connect/youtube")
 def connect_youtube():
-    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+    _u = (request.args.get("u") or "").strip()
+    _t = (request.args.get("t") or "").strip()
+    _tok_ok = bool(_u and _t and SETUP_KEY and hmac.compare_digest(_t, _yt_token(_u)))
+    if not _tok_ok and not _key_ok():
         abort(403)
     if not (GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET):
         return ("<html dir=rtl><meta charset=utf-8><body style='font-family:system-ui;padding:24px'>"

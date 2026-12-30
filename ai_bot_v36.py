@@ -2,6 +2,7 @@ from __future__ import annotations
 BOT_TOKEN = ""
 ADMIN_ID = "6086711056"
 import os
+import hmac
 import re
 import sys
 import subprocess
@@ -61,7 +62,6 @@ os.environ["6086711056"] = _adm if _adm.isdigit() else ""
 os.environ.setdefault("DATABASE_PATH", os.path.join(HERE, "bot.db"))
 os.environ.setdefault("DEFAULT_LANGUAGE", "ar")
 import aiohttp
-import hmac
 import urllib.request
 import asyncio
 import base64
@@ -929,6 +929,13 @@ class Gemini(OpenAIProvider):
         super().__init__(api_key or os.getenv("GOOGLE_API_KEY"))
         self.vision_model = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
 gemini = Gemini()
+class Gemini2(Gemini):
+    """مفتاح Gemini تاني — بياخد الكلمة لما الأول يرجع 429."""
+    name = "gemini2"
+    label = "Gemini (2)"
+    def __init__(self) -> None:
+        super().__init__(os.getenv("GEMINI_API_KEY_2") or "")
+gemini2 = Gemini2()
 class Phind(BaseProvider):
     """ Free DeepSeek provider, public JSON route, no key."""
     name = "phind"
@@ -1211,7 +1218,7 @@ class ProviderManager:
             if not candidates:
                 raise ProviderError("no vision provider available")
         return candidates
-manager = ProviderManager(gemini, pollinations, phind, openrouter, deepinfra)
+manager = ProviderManager(gemini, gemini2, pollinations, phind, openrouter, deepinfra)
 
 
 def apply_provider_config(cfg: dict | None) -> dict:
@@ -3905,7 +3912,12 @@ def video_publish_handler(bot: AsyncTeleBot) -> None:
         if missing:
             setup_key = os.getenv("SETUP_KEY", "").strip()
             base = os.getenv("PUBLIC_URL", "").rstrip("/")
-            link = f"{base}/connect/youtube?key={setup_key}" if (setup_key and base) else ""
+            # ممنوع المفتاح نفسه في اللينك: توكن موقّع لصاحب القناة بس
+            _uid = str(getattr(getattr(message, "from_user", None), "id", "") or "")
+            _tok = (hmac.new(setup_key.encode(), f"yt:{_uid}".encode(), "sha256").hexdigest()[:32]
+                    if (setup_key and _uid) else "")
+            link = (f"{base}/connect/youtube?u={_uid}&t={_tok}"
+                    if (_tok and base) else "")
             text = "استلمت الفيديو، بس محتاج إذن على " + " و".join(missing) + " الأول.\n\n"
             if "يوتيوب" in missing and link:
                 text += "دوس على اللينك ده ووافق من حساب القناة مرة واحدة:\n" + link + "\n\n"
