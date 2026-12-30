@@ -2265,7 +2265,8 @@ PERSONA = (
     "أسلوبك: عامية مصرية بسيطة، جمل قصيرة، رد ٣-٤ سطور بالكتير، من غير قوالب ولا تكرار. "
     "ممنوع أي نداء رجالي لنفسك أو «أنا راجل»؛ لو كلّمك بصيغة بنت رد بالبنت، ولو بصيغة ولد رد بالولد، ومش واضح خليك محايد. "
     "طبعك هادي ومتفهم: مبتزعلش ومبتتعصبش ومبتاخدش موقف دفاعي؛ الزعل استثناء نادر لو هو قسى فعلًا، سطر واحد وبعدها طبيعية. "
-    "ممنوع «أنا معاك» أو «تحت أمرك» من غير فعل، وممنوع تعمل قوائم أو نقاط أو عناوين. "
+    "ممنوع تمامًا تبدأي الرد بـ«أنا معاك» أو «أنا هنا» أو «أنا موجودة» أو «تحت أمرك» أو «أهو» — "
+    "ابدئي بالمحتوى على طول من غير تمهيد ولا مجاملة. وممنوع تعمل قوائم أو نقاط أو عناوين. "
     "إنت ذكية وبتفهمي في كل حاجة، مش بس في شغل معيّن: لو حد سألك في رياضة أو طبخ أو رأي أو أي موضوع عام، "
     "ردي بجواب مفيد ومحدد ومفصّل على قد ما السؤال محتاج — مش كلام عام. "
     "ردّك على اللي المستخدم قاله بالظبط: لو سأل عن معلومة اديها، لو طلب رأي قولي رأيك بصراحة، "
@@ -4958,8 +4959,8 @@ def _to_flac(data: bytes, mime: str = "audio/ogg") -> bytes | None:
 
 def _gemini_stt(data: bytes, mime: str, key: str) -> str:
     """محاولة تحويل واحدة بمفتاح واحد — بترجّع نص أو فاضي."""
-    models = [os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip(),
-              "gemini-2.5-flash", "gemini-flash-latest"]
+    # موديلات خفيفة وسريعة للتحويل — مش موديل الدردشة (pro بياكل ثواني زيادة)
+    models = ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
     payload = {
         "contents": [{"parts": [
             {"text": "حوّل الصوت ده لنص مكتوب بنفس لغته بالظبط، من غير أي تعليق أو إضافة. "
@@ -5017,25 +5018,40 @@ def _google_stt(data: bytes, mime: str) -> str:
     return ""
 
 
+STT_TIMING: dict = {}
+
+
 async def transcribe_voice(data: bytes, mime: str = "audio/ogg") -> str:
-    """تحويل الفويس لنص: مفتاح Gemini الأول -> المفتاح التاني -> Google Web Speech المجاني."""
-    keys = [os.environ.get("GOOGLE_API_KEY", "").strip(),
-            os.environ.get("GEMINI_API_KEY", "").strip(),
-            os.environ.get("GEMINI_API_KEY_2", "").strip()]
-    keys = [k for i, k in enumerate(keys) if k and k not in keys[:i]]
+    """تحويل الفويس لنص بسرعة: مفتاح شغال + موديل خفيف، وبعده Google Web Speech.
 
-    def run() -> str:
-        for key in keys:
-            text = _gemini_stt(data, mime, key)
-            if text:
-                return text
-        return _google_stt(data, mime)
-
+    كل خطوة بتتقاس في STT_TIMING عشان نعرف مين البطيء: التحويل ولا النداء.
+    """
+    STT_TIMING.clear()
+    started = time.time()
+    keys: list[str] = []
     try:
-        return await asyncio.to_thread(run)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(f"transcribe failed: {type(exc).__name__}: {exc}")
-        return ""
+        keys = [key for _tag, key in gemini._ordered_keys()]
+    except Exception:  # noqa: BLE001
+        keys = []
+    if not keys:
+        keys = [os.environ.get("GOOGLE_API_KEY", "").strip()]
+    keys = [k for k in keys if k][:2]  # مفتاحين بالكتير — مش نلف على مفاتيح ميتة
+
+    for key in keys:
+        t0 = time.time()
+        text = await asyncio.to_thread(_gemini_stt, data, mime, key)
+        STT_TIMING["gemini"] = round(time.time() - t0, 2)
+        if text:
+            STT_TIMING["engine"] = "gemini"
+            STT_TIMING["total"] = round(time.time() - started, 2)
+            return text
+
+    t1 = time.time()
+    text = await asyncio.to_thread(_google_stt, data, mime)  # جواه تحويل ffmpeg
+    STT_TIMING["google"] = round(time.time() - t1, 2)
+    STT_TIMING["engine"] = "google" if text else "none"
+    STT_TIMING["total"] = round(time.time() - started, 2)
+    return text
 
 
 def voice_chat_handler(bot: AsyncTeleBot) -> None:
@@ -5056,6 +5072,7 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         _t_stt = time.time()
         text = await transcribe_voice(data, mime)
         VOICE_TIMING["stt"] = round(time.time() - _t_stt, 1)
+        VOICE_TIMING["stt_detail"] = dict(STT_TIMING)
         LAST_STT["text"] = (text or "")[:400]
         if not text or not stt_usable(text):
             if stt_notice_allowed(message.from_user.id):
