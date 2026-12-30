@@ -101,8 +101,13 @@ def ensure_deps() -> str:
 
 def _import_bot_module():
     # الملف اللي بيتحمّل فعلاً: ai_bot_final.py، ولو مش موجود نرجع لـai_bot.py
-    target = os.path.join(BASE, "ai_bot_final.py")
-    if not os.path.exists(target):
+    target = ""
+    for _name in ("ai_bot_final2.py", "ai_bot_final.py", "ai_bot.py"):
+        _cand = os.path.join(BASE, _name)
+        if os.path.exists(_cand):
+            target = _cand
+            break
+    if not target:
         target = os.path.join(BASE, "ai_bot.py")
     spec = importlib.util.spec_from_file_location("ai_bot", target)
     module = importlib.util.module_from_spec(spec)
