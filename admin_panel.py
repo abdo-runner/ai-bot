@@ -632,7 +632,15 @@ def register(app) -> None:
         if not _password():
             abort(403)
         supplied = request.args.get("t", "")
-        if not hmac.compare_digest(supplied, _magic(time.strftime("%Y-%m-%d"))):
+        # التوكن صالح لآخر ٧ أيام — السيرفر بينام فالزرار ممكن يبقى بتاريخ قديم
+        ok = False
+        if supplied:
+            for back in range(0, 7):
+                day = time.strftime("%Y-%m-%d", time.localtime(time.time() - back * 86400))
+                if hmac.compare_digest(supplied, _magic(day)):
+                    ok = True
+                    break
+        if not ok:
             abort(403)
         session.clear()
         session["adm"] = True

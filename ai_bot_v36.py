@@ -3772,6 +3772,12 @@ def admin_command(bot: AsyncTeleBot) -> None:
                 f"آخر نشاط: {last or '—'}\n\n"
                 f"لوحة الأدمن — افتح اللينك ده على طول (من غير باسورد، صالح اليوم):\n{panel}",
             )
+            # اللوحة جوه تليجرام نفسها — من غير أي متصفح
+            try:
+                await bot.send_message(message.chat.id, _adm_home_text(),
+                                       parse_mode="HTML", reply_markup=_adm_home_kb())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("adm home failed: %s", type(exc).__name__)
         except Exception as exc:  # noqa: BLE001
             logger.exception("admin stats failed")
             await bot.send_message(message.chat.id, f"حصلت مشكلة: {type(exc).__name__}")
@@ -5072,8 +5078,368 @@ def admin_button_handler(bot: AsyncTeleBot) -> None:
                                reply_markup=admin_keyboard())
 
 
+# ---------------------------------------------------------------- لوحة الأدمن جوه تليجرام
+ADM_STATE: dict = {}
+
+
+def _adm_admin_id() -> int:
+    raw = (os.environ.get("ADMIN_ID") or "").strip()
+    return int(raw) if raw.isdigit() else 0
+
+
+def _adm_ok(uid) -> bool:
+    admin = _adm_admin_id()
+    return bool(admin) and int(uid) == admin
+
+
+def _adm_num(value, default=0):
+    try:
+        return int(value)
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def _adm_config() -> dict:
+    try:
+        import points_core as _p  # noqa: PLC0415
+        return _p.config() or {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _adm_stats() -> dict:
+    try:
+        import commerce as _c  # noqa: PLC0415
+        return _c.stats() or {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("adm stats failed: %s", type(exc).__name__)
+        return {}
+
+
+def _adm_home_text() -> str:
+    st = _adm_stats()
+    cfg = _adm_config()
+    return (
+        "🛠 <b>لوحة ذكية</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"👥 المستخدمين: <b>{_adm_num(st.get('users'))}</b>\n"
+        f"📺 القنوات: <b>{_adm_num(st.get('channels'))}</b>\n"
+        f"💳 مدفوعات معلّقة: <b>{_adm_num(st.get('pending'))}</b>\n"
+        f"💰 إجمالي التحصيل: <b>${float(st.get('total_usd') or 0):.2f}</b>\n"
+        f"🎁 الفترة المجانية: <b>{_adm_num(cfg.get('trial_hours'), 24)} ساعة</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        "اختار القسم 👇"
+    )
+
+
+def _adm_home_kb():
+    from telebot.types import InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM  # noqa: PLC0415
+    kb = IKM()
+    kb.row(IKB("📊 إحصائيات", callback_data="adm:stats"), IKB("💳 مدفوعات", callback_data="adm:pays"))
+    kb.row(IKB("👥 مستخدمين", callback_data="adm:users"), IKB("🪙 نقاط", callback_data="adm:points"))
+    kb.row(IKB("📢 برودكاست", callback_data="adm:bcast"), IKB("⚙️ إعدادات", callback_data="adm:set"))
+    kb.row(IKB("💾 نسخة احتياطية", callback_data="adm:backup"))
+    public = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
+    if public:
+        kb.row(IKB("🌐 فتح الموقع (احتياطي)", url=public + "/admin"))
+    return kb
+
+
+def _adm_back_kb():
+    from telebot.types import InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM  # noqa: PLC0415
+    kb = IKM()
+    kb.row(IKB("⬅️ رجوع", callback_data="adm:home"))
+    return kb
+
+
+def _adm_stats_text() -> str:
+    st = _adm_stats()
+    cfg = _adm_config()
+    return (
+        "📊 <b>إحصائيات</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"👥 مستخدمين: <b>{_adm_num(st.get('users'))}</b>\n"
+        f"📺 قنوات: <b>{_adm_num(st.get('channels'))}</b>\n"
+        f"⏳ معلّقة: <b>{_adm_num(st.get('pending'))}</b>\n"
+        f"✅ مؤكدة: <b>{_adm_num(st.get('approved'))}</b>\n"
+        f"❌ مرفوضة: <b>{_adm_num(st.get('rejected'))}</b>\n"
+        f"💰 التحصيل: <b>${float(st.get('total_usd') or 0):.2f}</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"🖼 صورة: <b>{_adm_num(cfg.get('cost_image'), 1)}</b> · "
+        f"🎬 فيديو: <b>{_adm_num(cfg.get('cost_video'), 3)}</b> · "
+        f"📄 مستند: <b>{_adm_num(cfg.get('cost_file'), 5)}</b>\n"
+        f"📺 قناة: <b>{_adm_num(cfg.get('cost_channel'), 100)}</b> · "
+        f"🎁 يومي: <b>{_adm_num(cfg.get('daily_grant'), 10)}</b> · "
+        f"🔗 إحالة: <b>{_adm_num(cfg.get('referral_points'), 25)}</b>"
+    )
+
+
+def _adm_pending_list() -> list:
+    try:
+        import commerce as _c  # noqa: PLC0415
+        rows = []
+        for pid in range(1, 400):
+            row = _c.payment(pid)
+            if row and row.get("status") == "pending":
+                rows.append(row)
+        return rows[-5:]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("adm pending failed: %s", type(exc).__name__)
+        return []
+
+
+def _adm_pays_text():
+    rows = _adm_pending_list()
+    from telebot.types import InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM  # noqa: PLC0415
+    kb = IKM()
+    if not rows:
+        return ("💳 <b>المدفوعات</b>\n━━━━━━━━━━━━━━\nمفيش طلبات معلّقة دلوقتي ✅",
+                _adm_back_kb())
+    lines = ["💳 <b>المدفوعات المعلّقة</b>", "━━━━━━━━━━━━━━"]
+    for row in rows:
+        pid = _adm_num(row.get("id"))
+        pts = _adm_num(row.get("points"))
+        usd = float(row.get("amount_usd") or 0)
+        tg = str(row.get("tg_id") or "")
+        lines.append(f"#{pid} · {tg} · {pts} نقطة · ${usd:.2f}")
+        kb.row(IKB(f"✅ تأكيد #{pid}", callback_data=f"adm:pay:ok:{pid}"),
+               IKB(f"❌ رفض #{pid}", callback_data=f"adm:pay:no:{pid}"))
+    kb.row(IKB("⬅️ رجوع", callback_data="adm:home"))
+    return "\n".join(lines), kb
+
+
+def _adm_users_kb():
+    from telebot.types import InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM  # noqa: PLC0415
+    kb = IKM()
+    try:
+        import commerce as _c  # noqa: PLC0415
+        rows = _c.user_rows(limit=8)
+    except Exception:  # noqa: BLE001
+        rows = []
+    for row in rows:
+        email = str(row.get("email") or "")
+        tg = email.split("@")[0][2:] if email.startswith("tg") else ""
+        if tg.isdigit():
+            kb.row(IKB(f"👤 {tg}", callback_data=f"adm:user:{tg}"))
+    kb.row(IKB("⬅️ رجوع", callback_data="adm:home"))
+    return kb
+
+
+def _adm_user_text(tg: str) -> str:
+    lines = [f"👤 <b>المستخدم {tg}</b>", "━━━━━━━━━━━━━━"]
+    try:
+        import points_core as _p  # noqa: PLC0415
+        lines.append(f"🪙 الرصيد: <b>{_p.balance(tg)}</b>")
+        st = _p.state(tg) or {}
+        for key, label in (("spent_today", "صرف النهاردة"), ("granted_today", "نقاط النهاردة"),
+                           ("joined_at", "انضم")):
+            if st.get(key) not in (None, ""):
+                lines.append(f"{label}: <b>{st.get(key)}</b>")
+        lines.append("🎁 في التجربة: <b>" + ("أيوة" if _p.in_trial(tg) else "لأ") + "</b>")
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"⚠️ بيانات النقاط مش متاحة: {type(exc).__name__}")
+    return "\n".join(lines)
+
+
+def _adm_users_text() -> str:
+    try:
+        import commerce as _c  # noqa: PLC0415
+        rows = _c.user_rows(limit=10)
+    except Exception:  # noqa: BLE001
+        rows = []
+    if not rows:
+        return "👥 <b>المستخدمين</b>\n━━━━━━━━━━━━━━\nمفيش مستخدمين مسجّلين لسه."
+    lines = ["👥 <b>آخر المستخدمين</b>", "━━━━━━━━━━━━━━"]
+    for row in rows:
+        email = str(row.get("email") or "")
+        tg = email.split("@")[0].replace("tg", "") if email.startswith("tg") else email
+        plan = row.get("plan") or "—"
+        lines.append(f"• <code>{tg}</code> · {plan} · 📺 {_adm_num(row.get('channels'))}")
+    return "\n".join(lines)
+
+
+def _adm_points_text() -> str:
+    cfg = _adm_config()
+    keys = [("cost_image", "صورة"), ("cost_video", "فيديو"), ("cost_file", "مستند"),
+            ("cost_channel", "قناة"), ("daily_grant", "هدية يومية"),
+            ("referral_points", "إحالة"), ("trial_hours", "ساعات التجربة"),
+            ("daily_cap", "سقف يومي")]
+    lines = ["🪙 <b>النقاط</b>", "━━━━━━━━━━━━━━"]
+    for key, label in keys:
+        if key in cfg:
+            lines.append(f"{label}: <b>{_adm_num(cfg.get(key))}</b>")
+    lines.append("━━━━━━━━━━━━━━")
+    lines.append("للتعديل: <code>اسم=رقم</code> مثال: <code>cost_video=3</code>")
+    return "\n".join(lines)
+
+
+def admin_panel_bot(bot: AsyncTeleBot) -> None:
+    from telebot.types import InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM  # noqa: PLC0415
+
+    async def _show(chat_id: int, text: str, kb) -> None:
+        try:
+            await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("adm send failed: %s", type(exc).__name__)
+
+    @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("adm:"))
+    async def _(call: CallbackQuery) -> None:
+        if call.from_user is None or not _adm_ok(call.from_user.id):
+            await bot.answer_callback_query(call.id, "مش مسموح")
+            return
+        parts = (call.data or "").split(":")
+        section = parts[1] if len(parts) > 1 else "home"
+        chat_id = call.message.chat.id if call.message else call.from_user.id
+        try:
+            await bot.answer_callback_query(call.id)
+        except Exception:  # noqa: BLE001
+            pass
+        if section == "home":
+            await _show(chat_id, _adm_home_text(), _adm_home_kb())
+            return
+        if section == "stats":
+            await _show(chat_id, _adm_stats_text(), _adm_back_kb())
+            return
+        if section == "pays":
+            text, kb = _adm_pays_text()
+            await _show(chat_id, text, kb)
+            return
+        if section == "users":
+            await _show(chat_id, _adm_users_text(), _adm_users_kb())
+            return
+        if section == "user" and len(parts) >= 3:
+            await _show(chat_id, _adm_user_text(parts[2]), _adm_users_kb())
+            return
+        if section == "points":
+            await _show(chat_id, _adm_points_text(), _adm_back_kb())
+            return
+        if section == "set":
+            ADM_STATE[int(call.from_user.id)] = {"action": "set"}
+            await _show(chat_id, _adm_points_text(), _adm_back_kb())
+            return
+        if section == "bcast":
+            ADM_STATE[int(call.from_user.id)] = {"action": "bcast"}
+            await _show(chat_id, "📢 اكتب نص البرودكاست في رسالة واحدة، وأنا هبعتلك تأكيد قبل الإرسال.",
+                        _adm_back_kb())
+            return
+        if section == "backup":
+            try:
+                import commerce as _c  # noqa: PLC0415
+                payload = {"config": _adm_config(), "stats": _adm_stats(),
+                           "users": _c.user_rows(limit=200)}
+                raw = json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8")
+                await bot.send_document(chat_id, InputFile(io.BytesIO(raw), "zakai-backup.json"),
+                                        visible_file_name="zakai-backup.json")
+            except Exception as exc:  # noqa: BLE001
+                await _show(chat_id, f"النسخة فشلت: {type(exc).__name__}", _adm_back_kb())
+            return
+        if section == "pay" and len(parts) >= 4:
+            action, pid = parts[2], _adm_num(parts[3])
+            approve = action == "ok"
+            try:
+                import commerce as _c  # noqa: PLC0415
+                before = _c.payment(pid) or {}
+                row = _c.decide(pid, approve, note="لوحة تليجرام")
+            except Exception as exc:  # noqa: BLE001
+                await _show(chat_id, f"القرار فشل: {type(exc).__name__}", _adm_back_kb())
+                return
+            if not row:
+                await _show(chat_id, "الطلب مش موجود أو اتقرر قبل كده.", _adm_back_kb())
+                return
+            pts = _adm_num(before.get("points"))
+            tg = str(before.get("tg_id") or "")
+            msg = f"✅ تم تأكيد #{pid}." if approve else f"❌ تم رفض #{pid}."
+            if approve and pts > 0 and tg.isdigit():
+                try:
+                    import points_core as _p  # noqa: PLC0415
+                    new_bal = _p.grant(int(tg), pts, "topup", ref=f"pay:{pid}")
+                    msg += f"\n🪙 {pts} نقطة نزلت في محفظة {tg} — الرصيد بقى {new_bal}."
+                    try:
+                        import notify as _n  # noqa: PLC0415
+                        _n.send(int(tg), f"وصلتك {pts} نقطة ✅ رصيدك بقى {new_bal} نقطة.")
+                    except Exception:  # noqa: BLE001
+                        pass
+                except Exception as exc:  # noqa: BLE001
+                    msg += f"\n⚠️ الدفع اتأكد بس النقاط مانزلتش: {type(exc).__name__}"
+            await _show(chat_id, msg, _adm_back_kb())
+            return
+        await _show(chat_id, _adm_home_text(), _adm_home_kb())
+
+    @bot.message_handler(func=lambda m: bool(m.from_user) and _adm_ok(m.from_user.id)
+                         and ADM_STATE.get(int(m.from_user.id), {}).get("action") in ("set", "bcast"),
+                         content_types=["text"])
+    async def _(message: Message) -> None:
+        state = ADM_STATE.get(int(message.from_user.id)) or {}
+        action = state.get("action")
+        text = (message.text or "").strip()
+        if action == "set":
+            if "=" not in text:
+                await _show(message.chat.id, "الصيغة: <code>اسم=رقم</code> — مثال: <code>cost_video=3</code>",
+                            _adm_back_kb())
+                return
+            key, _, value = text.partition("=")
+            key = key.strip()
+            value = value.strip()
+            if not value.lstrip("-").isdigit():
+                await _show(message.chat.id, "القيمة لازم رقم.", _adm_back_kb())
+                return
+            cfg = _adm_config()
+            if key not in cfg:
+                await _show(message.chat.id, f"المفتاح <code>{key}</code> مش موجود.", _adm_back_kb())
+                return
+            cfg[key] = int(value)
+            try:
+                import points_core as _p  # noqa: PLC0415
+                _p.save_config(cfg)
+                ADM_STATE.pop(int(message.from_user.id), None)
+                await _show(message.chat.id, f"✅ اتحدث: <code>{key}</code> = <b>{int(value)}</b>",
+                            _adm_home_kb())
+            except Exception as exc:  # noqa: BLE001
+                await _show(message.chat.id, f"الحفظ فشل: {type(exc).__name__}", _adm_back_kb())
+            return
+        if action == "bcast":
+            ADM_STATE[int(message.from_user.id)] = {"action": "bcast_go", "text": text}
+            kb = IKM()
+            kb.row(IKB("✅ ابعت للكل", callback_data="adm:bcastgo"), IKB("⬅️ إلغاء", callback_data="adm:home"))
+            await _show(message.chat.id, "📢 دي الرسالة اللي هتتبعت:\n\n" + text, kb)
+            return
+
+    @bot.callback_query_handler(func=lambda c: (c.data or "") == "adm:bcastgo")
+    async def _(call: CallbackQuery) -> None:
+        if call.from_user is None or not _adm_ok(call.from_user.id):
+            return
+        state = ADM_STATE.pop(int(call.from_user.id), {}) or {}
+        text = state.get("text") or ""
+        chat_id = call.message.chat.id if call.message else call.from_user.id
+        await bot.answer_callback_query(call.id, "بدأت الإرسال")
+        if not text:
+            await _show(chat_id, "مفيش نص.", _adm_home_kb())
+            return
+        sent = failed = 0
+        try:
+            import commerce as _c  # noqa: PLC0415
+            for row in _c.user_rows(limit=500):
+                email = str(row.get("email") or "")
+                if not email.startswith("tg"):
+                    continue
+                tg = email.split("@")[0][2:]
+                if not tg.isdigit():
+                    continue
+                try:
+                    await bot.send_message(int(tg), text)
+                    sent += 1
+                except Exception:  # noqa: BLE001
+                    failed += 1
+                await asyncio.sleep(0.05)
+        except Exception as exc:  # noqa: BLE001
+            await _show(chat_id, f"البرودكاست وقف: {type(exc).__name__}", _adm_home_kb())
+            return
+        await _show(chat_id, f"📢 خلص: ✅ {sent} · ❌ {failed}", _adm_home_kb())
+
+
 def register(bot: AsyncTeleBot) -> None:
     payment_handlers(bot)
+    admin_panel_bot(bot)
     admin_button_handler(bot)
     video_publish_handler(bot)
     content_types_command(bot)
