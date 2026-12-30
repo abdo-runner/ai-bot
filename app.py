@@ -1242,8 +1242,8 @@ def _api_post(url: str, payload: dict, timeout: int = 90) -> dict:
         return json.loads(resp.read().decode() or "{}")
 
 
-SCRIPT_MODELS = ("gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite",
-                 "gemini-3-flash-preview", "gemini-3.1-flash-lite", GEMINI_MODEL_NAME)
+SCRIPT_MODELS = ("gemini-3-flash-preview", "gemini-3.1-flash-lite", GEMINI_MODEL_NAME)
+# اتشالوا: gemini-flash-latest (TimeoutError 60s)، gemini-2.5-flash وgemini-2.5-flash-lite (404)
 
 
 def _gemini_script(topic: str, hint: str = "", target: int | None = None) -> str:
@@ -2165,7 +2165,39 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
     import time as _time
     job = VIDEO_JOBS[job_id]
     if os.environ.get("VIDEO_RENDER_ENABLED", "1").strip() == "0":
-        _remote_enqueue(job_id, topic, chat_id, kind)
+        job.update(status="remote", steps="script")
+        if jobs_db is not None:
+            try:
+                jobs_db.start(job_id)
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _remote_watchdog(jid=job_id, topic_=topic, job_=job):
+            _time.sleep(VIDEO_JOB_LIMIT)
+            if job_.get("status") in ("remote", "running", "queued"):
+                job_.update(status="error", error="timeout: الجوب عدّى السقف الزمني (remote)")
+                _log_job("video", topic_, "failed", "remote watchdog timeout")
+                if jobs_db is not None:
+                    try:
+                        jobs_db.finish(jid, "error", "remote watchdog timeout")
+                    except Exception:  # noqa: BLE001
+                        pass
+                target_ = job_.get("chat_id")
+                bot_ = _holder.get("bot")
+                if target_ and bot_:
+                    try:
+                        _bot_call(bot_.send_message, target_,
+                                  "الفيديو واخد وقت أطول من المسموح، فوقفت المحاولة دي. "
+                                  "أقدر أجربه تاني بمشاهد أقل أو مدة أقصر — قولي تحب أنهي.")
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"remote timeout notice failed: {type(exc).__name__}: {exc}")
+
+        threading.Thread(target=_remote_watchdog, daemon=True).start()
+        try:
+            _remote_enqueue(job_id, topic, chat_id, kind)
+        except Exception as exc:  # noqa: BLE001
+            _fail(f"remote: {type(exc).__name__}: {exc}", str(exc))
+            return
         return
     job.update(status="running", queue_pos=0)
     started = job["started"]
@@ -2181,12 +2213,34 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
 
     job["_tell"] = _tell
     _log_job("video", topic, "running")
+    if jobs_db is not None:
+        try:
+            jobs_db.start(job_id)
+        except Exception as exc:  # noqa: BLE001
+            log(f"jobs start failed: {type(exc).__name__}: {exc}")
+
+    def _fail(message: str, detail: str = "", user_text: str = "") -> None:
+        """مسار واحد للفشل: الذاكرة + سجل الجوبات + الداتابيز + إبلاغ المستخدم."""
+        job.update(status="error", error=message)
+        _log_job("video", topic, "failed", detail or message)
+        if jobs_db is not None:
+            try:
+                jobs_db.finish(job_id, "error", message)
+            except Exception as exc:  # noqa: BLE001
+                log(f"jobs fail record failed: {type(exc).__name__}: {exc}")
+        _tell(user_text or ("مقدرتش أكمّل الفيديو المرة دي — " + message[:120]
+                            + ". قولي تحب أجرب تاني بإعدادات مختلفة؟"))
 
     def _watchdog(job=job, topic=topic):
         _time.sleep(VIDEO_JOB_LIMIT)
         if job.get("status") in ("queued", "running"):
             job.update(status="error", error="timeout: الجوب عدّى السقف الزمني")
             _log_job("video", topic, "failed", "watchdog timeout")
+            if jobs_db is not None:
+                try:
+                    jobs_db.finish(job_id, "error", "watchdog timeout")
+                except Exception:  # noqa: BLE001
+                    pass
             tell = job.get("_tell")
             if callable(tell):
                 tell("الفيديو واخد وقت أطول من المسموح، فوقفت المحاولة دي. "
@@ -2197,11 +2251,8 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
     try:
         import cine
     except Exception as exc:  # noqa: BLE001
-        job.update(status="error", error=f"cine: {type(exc).__name__}: {exc}")
-        _log_job("video", topic, "failed", str(exc))
+        _fail(f"cine: {type(exc).__name__}: {exc}", str(exc))
         return
-        _tell("مقدرتش أكمّل الفيديو المرة دي — " + str(job.get("error") or "")[:120]
-              + ". قولي تحب أجرب تاني بإعدادات مختلفة؟")
 
     spec = _content_spec(kind)
     job["kind"] = kind or ""
@@ -2215,19 +2266,13 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
         os.makedirs(work, exist_ok=True)
         catalog = cine.load_catalog()
     except Exception as exc:  # noqa: BLE001
-        job.update(status="error", error=f"كتالوج اللقطات: {exc}")
-        _log_job("video", topic, "failed", str(exc))
+        _fail(f"كتالوج اللقطات: {exc}", str(exc))
         return
-        _tell("مقدرتش أكمّل الفيديو المرة دي — " + str(job.get("error") or "")[:120]
-              + ". قولي تحب أجرب تاني بإعدادات مختلفة؟")
 
     lines = cine.split_script(script)
     if len(lines) < 3:
-        job.update(status="error", error="السكربت قصير أوي (أقل من ٣ جمل)")
-        _log_job("video", topic, "failed", "short script")
+        _fail("السكربت قصير أوي (أقل من ٣ جمل)", "short script")
         return
-        _tell("مقدرتش أكمّل الفيديو المرة دي — " + str(job.get("error") or "")[:120]
-              + ". قولي تحب أجرب تاني بإعدادات مختلفة؟")
 
     job["steps"] = "voice"
     job["peak_mb"] = cine.peak_mb()
@@ -2246,8 +2291,7 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
         for i, line in enumerate(lines):
             mp3 = os.path.join(work, f"v{i}.mp3")
             if not _voice_line(line, mp3, spec.get("voice", "ar-EG-ShakirNeural")):
-                job.update(status="error", error=f"الصوت فشل على السطر {i + 1}")
-                _log_job("video", topic, "failed", f"tts line {i + 1}")
+                _fail(f"الصوت فشل على السطر {i + 1}", f"tts line {i + 1}")
                 return
             durations.append(cine.media_dur(mp3))
 
@@ -2265,8 +2309,7 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
             audio = _scene_audio(scenes, work)
             cine.mux(video, audio, mp4)
         except Exception as exc:  # noqa: BLE001
-            job.update(status="error", error=f"رندر: {exc}")
-            _log_job("video", topic, "failed", str(exc)[:200])
+            _fail(f"رندر: {exc}", str(exc)[:200])
             return
         job["peak_after_render_mb"] = cine.peak_mb()
         ok, problems, metrics = cine.verify(mp4, scenes, work, log=log)
@@ -2278,9 +2321,8 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
         log("بوابة الجودة راسبة (محاولة %d): %s" % (attempt, "; ".join(problems[:3])))
 
     if not ok:
-        job.update(status="error",
-                   error="الفيديو مرجّعش معايير الجودة: " + "; ".join(problems[:3]))
-        _log_job("video", topic, "failed", "gate: " + "; ".join(problems[:3]))
+        _fail("الفيديو مرجّعش معايير الجودة: " + "; ".join(problems[:3]),
+              "gate: " + "; ".join(problems[:3]))
         return
 
     job["mb"] = round(os.path.getsize(mp4) / 1048576, 2)
@@ -2319,6 +2361,11 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
 
     job["status"] = "done"
     job["sent"] = sent
+    if jobs_db is not None:
+        try:
+            jobs_db.finish(job_id, "done")
+        except Exception as exc:  # noqa: BLE001
+            log(f"jobs done record failed: {type(exc).__name__}: {exc}")
     _log_job("video", topic, "done" if sent else "ready",
              f"{job.get('mb')}MB في {job['render_seconds']}ث، بوابة: "
              + ("نجحت" if ok else "راسبة") + (" — اتبعت" if sent else " — جاهز"))
@@ -2442,6 +2489,11 @@ def _dispatch_loop() -> None:
             log(f"video worker crashed: {type(exc).__name__}: {exc}")
             job = VIDEO_JOBS.get(job_id) or {}
             job.update(status="error", error=f"{type(exc).__name__}: {exc}")
+            if jobs_db is not None:
+                try:
+                    jobs_db.finish(job_id, "error", f"{type(exc).__name__}: {exc}")
+                except Exception:  # noqa: BLE001
+                    pass
         finally:
             VIDEO_QUEUE.task_done()
 
@@ -2463,6 +2515,10 @@ def _ensure_dispatcher() -> None:
             _queue_restore()
         except Exception as exc:  # noqa: BLE001
             log(f"queue restore skipped: {type(exc).__name__}: {exc}")
+        try:
+            _jobs_restore()
+        except Exception as exc:  # noqa: BLE001
+            log(f"jobs restore skipped: {type(exc).__name__}: {exc}")
 
 
 # ---- جدولة الفيديو اليومي: الحالة في Turso مش في الذاكرة ----
@@ -2572,6 +2628,12 @@ def _start_scheduler() -> None:
     log("daily scheduler started")
 
 
+try:
+    import jobs_db  # noqa: E402  (جدول الـjobs في Turso)
+except Exception as _exc:  # noqa: BLE001
+    jobs_db = None
+    log(f"jobs_db missing: {type(_exc).__name__}: {_exc}")
+
 QUEUE_KEY = "videoqueue"
 
 
@@ -2625,6 +2687,103 @@ def _queue_restore() -> None:
     log(f"queue restored: {len(items)} job(s)")
 
 
+def _restart_notice(chat_id, text: str) -> None:
+    """رسالة للمستخدم بعد ريستارت لما الجوب بيتوه."""
+    bot = _holder.get("bot")
+    if not chat_id or not bot:
+        return
+    try:
+        _bot_call(bot.send_message, chat_id, text)
+    except Exception as exc:  # noqa: BLE001
+        log(f"restart notice failed: {type(exc).__name__}: {exc}")
+
+
+def _image_retry(row: dict) -> None:
+    """بعد ريستارت: بيعيد توليد صورة كانت شغالة، ولو فشلت بيبلّغ صاحبها."""
+    def _run() -> None:
+        jid = row.get("id") or ""
+        params = row.get("params") or {}
+        prompt = (params.get("prompt") or "").strip()
+        tg = str(row.get("tg_id") or "")
+        chat_id = int(tg) if tg.isdigit() else None
+        if not jid:
+            return
+        if not prompt or not chat_id:
+            if jobs_db is not None:
+                jobs_db.finish(jid, "error", "restart: مفيش بيانات كافية")
+            return
+        if jobs_db is not None:
+            jobs_db.start(jid)
+        path = os.path.join(str(WORKSPACE), "img-" + jid + ".jpg")
+        done = False
+        try:
+            done = _pollinations_image(prompt, path)
+        except Exception as exc:  # noqa: BLE001
+            log(f"image retry failed: {type(exc).__name__}: {exc}")
+        bot = _holder.get("bot")
+        if done and bot:
+            try:
+                with open(path, "rb") as fh:
+                    _bot_call(bot.send_photo, chat_id, fh, caption=prompt[:200])
+                if jobs_db is not None:
+                    jobs_db.finish(jid, "done")
+                return
+            except Exception as exc:  # noqa: BLE001
+                log(f"image retry send failed: {type(exc).__name__}: {exc}")
+        if jobs_db is not None:
+            jobs_db.finish(jid, "error", "restart: التوليد فشل بعد الريستارت")
+        _restart_notice(chat_id, "الصورة اللي كنت بجهزها وقفت مع إعادة تشغيل السيرفر، "
+                                 "وجربت تاني وما نجحتش. ابعتلي تاني وأنا أعيدها.")
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _jobs_restore() -> None:
+    """بيرجّع الـjobs اللي كانت pending/running وقت الريستارت من Turso."""
+    if jobs_db is None:
+        return
+    rows = jobs_db.unfinished()
+    if not rows:
+        return
+    requeued, retried, gave_up = 0, 0, 0
+    for row in rows:
+        jid = row.get("id") or ""
+        if not jid:
+            continue
+        kind = (row.get("kind") or "video").strip()
+        params = row.get("params") or {}
+        tg = str(row.get("tg_id") or "")
+        chat_id = int(tg) if tg.isdigit() else None
+        attempts = int(row.get("attempts") or 0)
+        if kind == "image":
+            if attempts >= 2:
+                jobs_db.finish(jid, "error", "restart: عدّى المحاولتين")
+                _restart_notice(chat_id, "الصورة اللي كنت بجهزها وقفت مع إعادة تشغيل السيرفر "
+                                         "وجربت مرتين. ابعتلي تاني وأنا أعيدها.")
+                gave_up += 1
+                continue
+            _image_retry(row)
+            retried += 1
+            continue
+        # الفيديو: إعادة للطابور
+        if jid in VIDEO_JOBS:
+            continue
+        if attempts >= 2:
+            jobs_db.finish(jid, "error", "restart: عدّى المحاولتين")
+            _restart_notice(chat_id, "الفيديو اللي كنت بجهزه وقف مع إعادة تشغيل السيرفر "
+                                     "وجربته مرتين. تحب أبدأه من جديد؟")
+            gave_up += 1
+            continue
+        topic = params.get("topic") or ""
+        VIDEO_JOBS[jid] = {"status": "queued", "topic": topic, "started": time.time(),
+                           "chat_id": chat_id, "kind": params.get("kind") or "",
+                           "daily": params.get("daily") or "", "restored": True}
+        VIDEO_QUEUE.put((jid, topic, False, chat_id, params.get("kind") or None,
+                         params.get("daily") or None))
+        requeued += 1
+    log(f"jobs restore: video requeued {requeued}, image retried {retried}, gave up {gave_up}")
+
+
 def queue_position(job_id: str) -> int:
     """كام job قبله في الطابور (٠ يعني بيترندر دلوقتي)."""
     pending = list(VIDEO_QUEUE.queue)
@@ -2648,6 +2807,12 @@ def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = N
     VIDEO_QUEUE.put((job_id, topic, False, chat_id, kind, daily))
     VIDEO_JOBS[job_id]["queue_pos"] = queue_position(job_id)
     _queue_persist()
+    if jobs_db is not None:
+        try:
+            jobs_db.open_job(job_id, kind or "video", tg_id=chat_id,
+                             params={"topic": topic, "kind": kind or "", "daily": daily or ""})
+        except Exception as exc:  # noqa: BLE001
+            log(f"jobs open failed: {type(exc).__name__}: {exc}")
     bot = _holder.get("bot")
     if chat_id and bot:
         try:
@@ -3081,6 +3246,11 @@ def api_video_job():
     _ensure_dispatcher()
     VIDEO_QUEUE.put((job_id, topic, do_send, None, None, None))
     VIDEO_JOBS[job_id]["queue_pos"] = queue_position(job_id)
+    if jobs_db is not None:
+        try:
+            jobs_db.open_job(job_id, "video", tg_id=None, params={"topic": topic})
+        except Exception as exc:  # noqa: BLE001
+            log(f"jobs open failed: {type(exc).__name__}: {exc}")
     return jsonify(ok=True, job=job_id, topic=topic, send=do_send,
                    queue_pos=VIDEO_JOBS[job_id]["queue_pos"])
 
@@ -3106,6 +3276,17 @@ def api_video_queue_clear():
         pass
     log(f"queue cleared: {len(dropped)} dropped")
     return jsonify(ok=True, dropped=dropped)
+
+
+@app.get("/api/jobs")
+def api_jobs():
+    """آخر الـjobs من الداتابيز (للتشخيص)."""
+    if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
+        abort(403)
+    if jobs_db is None:
+        return jsonify(ok=False, error="jobs_db مش متحمّل"), 500
+    rows = jobs_db.recent(int(request.args.get("limit", 20) or 20))
+    return jsonify(ok=True, count=len(rows), rows=rows)
 
 
 @app.get("/api/video/status")
