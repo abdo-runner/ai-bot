@@ -914,6 +914,31 @@ def hook(secret: str):
     return "", 200
 
 
+@app.get("/api/diag")
+def api_diag():
+    """تشخيص سريع: أي نسخة من ai_bot بتتحمّل فعلًا؟"""
+    if not _key_ok():
+        abort(403)
+    ai = _holder.get("ai")
+    out = {"cwd": os.getcwd(), "base": str(BASE)}
+    try:
+        out["ai_file"] = getattr(ai, "__file__", None) if ai is not None else None
+        out["has_gloss"] = bool(hasattr(ai, "gloss_translate")) if ai is not None else None
+        out["has_img_prompt"] = bool(hasattr(ai, "image_prompt_en")) if ai is not None else None
+        path = getattr(ai, "__file__", None) or os.path.join(str(BASE), "ai_bot.py")
+        with open(path, encoding="utf-8") as fh:
+            out["ai_lines"] = sum(1 for _ in fh)
+        out["ai_mtime"] = os.path.getmtime(path)
+        out["app_lines"] = sum(1 for _ in open(os.path.join(str(BASE), "app.py"), encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    try:
+        out["listdir"] = sorted(os.listdir("."))[:40]
+    except Exception:  # noqa: BLE001
+        pass
+    return jsonify(out)
+
+
 @app.get("/healthz")
 def healthz():
     # بنشغّل البوت من نفس الطلب عشان يشتغل بعد أي restart من غير ما حد يفتح الشات
