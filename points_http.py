@@ -22,6 +22,8 @@ def _setup_key() -> str:
 
 
 def register(app) -> None:
+    register_test(app)
+
     @app.get("/api/points/check")
     def api_points_check():
         key = _setup_key()
@@ -78,3 +80,73 @@ def register(app) -> None:
         if not done:
             out["reason"] = after_info.get("reason")
         return jsonify(out)
+
+
+TEST_PREFIX = "999000"
+
+
+def _test_guard(tg_id: str) -> bool:
+    """حساب اختباري معزول بس — أي id مش من البادئة دي مرفوض."""
+    return tg_id.isdigit() and tg_id.startswith(TEST_PREFIX)
+
+
+def register_test(app) -> None:
+    """تهيئة ومسح حساب اختباري — محمي بـSETUP_KEY، ومحدود بالبادئة 999000."""
+
+    @app.get("/api/points/test-setup")
+    def api_points_test_setup():
+        key = _setup_key()
+        if not key or request.args.get("key") != key:
+            abort(403)
+        import points_core as pts  # noqa: PLC0415
+        tg_id = (request.args.get("tg_id") or "").strip()
+        if not _test_guard(tg_id):
+            return jsonify(ok=False, error="tg_id اختباري بس (999000xxx)"), 400
+        try:
+            balance = int(request.args.get("balance") or 300)
+            trial_hours = float(request.args.get("trial") or 0)
+        except ValueError:
+            return jsonify(ok=False, error="أرقام غلط"), 400
+        conn = pts._db()
+        if conn is None:
+            return jsonify(ok=False, error="قاعدة البيانات مش متاحة"), 503
+        import accounts  # noqa: PLC0415
+        import time as _t
+        # نمسح أي أثر قديم الأول
+        for table in ("point_wallets", "point_ledger", "point_daily",
+                      "point_kind_daily", "point_flags"):
+            accounts._exec(conn, f"DELETE FROM {table} WHERE tg_id = ?", (tg_id,))
+        created = _t.strftime("%Y-%m-%dT%H:%M:%SZ",
+                              _t.gmtime(_t.time() - (trial_hours + 1) * 3600))
+        accounts._exec(conn,
+                       "INSERT INTO point_wallets (tg_id, balance, updated, created)"
+                       " VALUES (?,?,?,?)",
+                       (tg_id, balance, _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime()), created))
+        accounts._exec(conn,
+                       "INSERT INTO point_ledger (tg_id, delta, reason, ref, created)"
+                       " VALUES (?,?,?,?,?)",
+                       (tg_id, balance, "test-seed", "diag",
+                        _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime())))
+        return jsonify(ok=True, tg_id=tg_id, balance=pts.balance(tg_id),
+                       trial_hours_left=pts.trial_hours_left(tg_id), created=created)
+
+    @app.get("/api/points/test-clear")
+    def api_points_test_clear():
+        key = _setup_key()
+        if not key or request.args.get("key") != key:
+            abort(403)
+        import points_core as pts  # noqa: PLC0415
+        tg_id = (request.args.get("tg_id") or "").strip()
+        if not _test_guard(tg_id):
+            return jsonify(ok=False, error="tg_id اختباري بس (999000xxx)"), 400
+        conn = pts._db()
+        if conn is None:
+            return jsonify(ok=False, error="قاعدة البيانات مش متاحة"), 503
+        import accounts  # noqa: PLC0415
+        removed = {}
+        for table in ("point_wallets", "point_ledger", "point_daily",
+                      "point_kind_daily", "point_flags", "point_channels"):
+            accounts._exec(conn, f"DELETE FROM {table} WHERE tg_id = ?", (tg_id,))
+            removed[table] = True
+        return jsonify(ok=True, tg_id=tg_id, cleared=removed,
+                       balance=pts.balance(tg_id))
