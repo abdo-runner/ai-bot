@@ -58,7 +58,6 @@ if not re.fullmatch(r"\d{5,}:[A-Za-z0-9_-]{20,}", _tok):
         sys.exit(2)
     _tok = ""
 os.environ["BOT_TOKEN_ALIAS"] = _tok
-os.environ["6086711056"] = _adm if _adm.isdigit() else ""
 os.environ.setdefault("DATABASE_PATH", os.path.join(HERE, "bot.db"))
 os.environ.setdefault("DEFAULT_LANGUAGE", "ar")
 import aiohttp
@@ -606,6 +605,10 @@ class ChatMessage(Model):
     async def history(cls, session_id: int, limit: int = 20) -> list[dict[str, str]]:
         rows = await cls.filter(session_id=session_id, order_by="id DESC", limit=limit)
         return [{"role": row.role, "content": row.content} for row in reversed(rows)]
+ALL_PROVIDERS = ("gemini", "gemini2", "pollinations", "openrouter",
+                 "deepinfra", "phind")
+
+
 class ProviderSetting(Model):
     table = "provider_settings"
     fields = {
@@ -625,8 +628,8 @@ class ProviderSetting(Model):
                 await cls.create(user_id=user_id, provider=name, enabled=1)
     @classmethod
     async def enabled_for(cls, user_id: int) -> list[str]:
-        rows = await cls.filter(user_id=user_id, enabled=1, order_by="id")
-        return [row.provider for row in rows]
+        """سلسلة مزوّدين واحدة للكل — مفيش تخصيص لكل مستخدم (طلب صاحب البوت)."""
+        return list(ALL_PROVIDERS)
     @classmethod
     async def toggle(cls, user_id: int, provider: str) -> bool:
         row = await cls.get(user_id=user_id, provider=provider)
@@ -3707,9 +3710,10 @@ def admin_keyboard():
     url = admin_panel_url()
     if not url:
         return None
-    from telebot.types import KeyboardButton, ReplyKeyboardMarkup, WebAppInfo  # noqa: PLC0415
+    from telebot.types import KeyboardButton, ReplyKeyboardMarkup  # noqa: PLC0415
+    # زرار عادي مش WebApp: تليجرام بيفتح الـWebApp فاضي لو الدومين مش متسجل في BotFather.
     keyboard = ReplyKeyboardMarkup(resize_keyboard=True)
-    keyboard.add(KeyboardButton(ADMIN_BUTTON_LABEL, web_app=WebAppInfo(url=url)))
+    keyboard.add(KeyboardButton(ADMIN_BUTTON_LABEL))
     return keyboard
 
 
