@@ -25,14 +25,14 @@ MAXW = W - 2 * MARGIN
 HOOK_FONT = int(W * 0.096)
 BODY_FONT = int(W * 0.078)
 MIN_FONT = int(W * 0.045)
-FPS = int(os.environ.get("CINE_FPS", "20"))
+FPS = int(os.environ.get("CINE_FPS", "24"))
 TEXT_RGB = (250, 248, 244)
 TEXT_LUM = 0.93
 
 SCENE_MIN, SCENE_MAX = 3.5, 4.5
 MIN_MOTION = 5.0
 MIN_CONTRAST = 4.5
-MAX_SCENES = int(os.environ.get("CINE_MAX_SCENES", "2"))
+MAX_SCENES = int(os.environ.get("CINE_MAX_SCENES", "3"))
 MAX_SCENES_HARD = int(os.environ.get("CINE_MAX_SCENES_HARD", "14"))
 
 PREP_DIR = os.environ.get("PREP_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)),

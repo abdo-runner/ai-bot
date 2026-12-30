@@ -2213,7 +2213,31 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
                     except Exception as exc:  # noqa: BLE001
                         log(f"remote timeout notice failed: {type(exc).__name__}: {exc}")
 
+        def _remote_fallback(jid=job_id, job_=job):
+            """لو مفيش worker استلم الجوب في ٦٠ ثانية: نقول للمستخدم ونرندره محليًا."""
+            _time.sleep(60)
+            if job_.get("status") != "remote" or job_.get("claimed_at"):
+                return
+            target_ = job_.get("chat_id")
+            bot_ = _holder.get("bot")
+            if target_ and bot_:
+                try:
+                    _bot_call(bot_.send_message, target_,
+                              "مفيش رندر خارجي متاح دلوقتي — هعمله على السيرفر، "
+                              "ممكن ياخد وقت أطول شوية. هبعتهولك أول ما يخلص.")
+                except Exception as exc:  # noqa: BLE001
+                    log(f"remote fallback notice failed: {type(exc).__name__}: {exc}")
+            prev_ = os.environ.get("VIDEO_RENDER_ENABLED", "1")
+            os.environ["VIDEO_RENDER_ENABLED"] = "1"
+            try:
+                _video_worker(jid, topic, False, chat_id, kind, daily)
+            except Exception as exc:  # noqa: BLE001
+                log(f"remote fallback render failed: {type(exc).__name__}: {exc}")
+            finally:
+                os.environ["VIDEO_RENDER_ENABLED"] = prev_
+
         threading.Thread(target=_remote_watchdog, daemon=True).start()
+        threading.Thread(target=_remote_fallback, daemon=True).start()
         try:
             _remote_enqueue(job_id, topic, chat_id, kind)
         except Exception as exc:  # noqa: BLE001
@@ -2233,6 +2257,21 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
             log(f"job notify failed: {type(exc).__name__}: {exc}")
 
     job["_tell"] = _tell
+
+    def _status_loop(job_=job):
+        """تحديث كل ٣٠ ثانية — المستخدم لازم يعرف هو مستني إيه."""
+        while job_.get("status") in ("running", "queued", "remote"):
+            _time.sleep(30)
+            if job_.get("status") not in ("running", "queued", "remote"):
+                return
+            el = int(_time.time() - float(job_.get("started") or _time.time()))
+            left = max(1, int((VIDEO_JOB_LIMIT - el) / 60) + 1)
+            try:
+                _tell(f"🎬 فيديو — شغال، فاضل حوالي {left} دقيقة.")
+            except Exception:  # noqa: BLE001
+                return
+
+    threading.Thread(target=_status_loop, daemon=True).start()
     _log_job("video", topic, "running")
     if jobs_db is not None:
         try:

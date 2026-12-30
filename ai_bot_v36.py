@@ -931,6 +931,18 @@ class Gemini(OpenAIProvider):
     def __init__(self, api_key: str | None = None) -> None:
         super().__init__(api_key or os.getenv("GOOGLE_API_KEY"))
         self.vision_model = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+
+    async def chat(self, messages: Messages, *, model: str | None = None) -> str:
+        """موديل قوي الأول، ولو رجع 429/timeout ننزل فورًا للـflash — المستخدم مش هيشوف خطأ."""
+        try:
+            return await super().chat(messages, model=model)
+        except Exception as exc:  # noqa: BLE001
+            low = str(exc).lower()
+            if ("429" in low or "quota" in low or "timeout" in low
+                    or "timed out" in low or "502" in low or "503" in low):
+                logger.warning("gemini fallback to flash: %s", str(exc)[:80])
+                return await super().chat(messages, model="gemini-3-flash-preview")
+            raise
 gemini = Gemini()
 class Gemini2(Gemini):
     """مفتاح Gemini تاني — بياخد الكلمة لما الأول يرجع 429."""
@@ -2350,7 +2362,8 @@ def brief_intent(text: str):
     action = any(w in low for w in ("اعمل", "أعمل", "عايز", "عاوز", "محتاج", "اصنع",
                                     "جهز", "جهّز", "اكتب", "سجل", "صمم", "ولد", "انشئ",
                                     "أنشئ", "انشي", "أنشي", "عامل", "طلع"))
-    if any(w in low for w in ("فيديو", "ريلز", "شورت", "مونتاج")):
+    # لازم فعل طلب صريح — «فين الفيديو» أو «وصل؟» مش طلب إنشاء
+    if any(w in low for w in ("فيديو", "ريلز", "شورت", "مونتاج")) and action:
         return "video"
     if not action:
         return None
@@ -2611,6 +2624,47 @@ def _topic_from(text: str) -> str:
         keep.append(wl)
     topic = " ".join(keep).strip()
     return topic[:300] if len(topic) >= 3 else ""
+
+
+VIDEO_STATUS_WORDS = ("فين الفيديو", "فين فيديو", "وصل الفيديو", "وصل؟", "خلص الفيديو",
+                     "خلص؟", "جهز الفيديو", "جهز؟", "فاضل قد ايه", "فاضل كام", "بقى فين",
+                     "عامل ايه في الفيديو", "ايه اخبار الفيديو", "where is the video",
+                     "is it ready", "any update")
+
+
+def _video_job_state(uid) -> str:
+    """حالة آخر جوب فيديو للمستخدم — نص واحد مفهوم."""
+    try:
+        import app as _app  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return ""
+    jobs = getattr(_app, "VIDEO_JOBS", {}) or {}
+    mine = [(jid, j) for jid, j in jobs.items() if int(j.get("chat_id") or 0) == int(uid)]
+    if not mine:
+        return ""
+    jid, job = mine[-1]
+    st = str(job.get("status") or "")
+    elapsed = int(time.time() - float(job.get("started") or time.time()))
+    topic = str(job.get("topic") or "").strip()
+    head = f"🎬 فيديو «{topic}»\n" if topic else "🎬 الفيديو بتاعك\n"
+    if st in ("queued", "pending"):
+        pos = job.get("queue_pos")
+        return head + (f"مستني دوره في الطابور" + (f" (#{pos})" if pos else "") + " — هبدأ فيه على طول.")
+    if st in ("running", "remote"):
+        mins = max(1, elapsed // 60)
+        return head + f"شغال من {mins} دقيقة، لسه بيرندر. هبعتهولك أول ما يخلص."
+    if st == "done":
+        return head + "خلص وجاهز — المفروض وصلك في الشات فوق."
+    if st == "error":
+        return head + "وقف: " + str(job.get("error") or "مشكلة في الرندر")[:120]
+    return head + "حالته: " + (st or "غير معروفة")
+
+
+def is_video_status_question(text: str) -> bool:
+    t = (text or "").strip().lower()
+    if not t or len(t) > 80:
+        return False
+    return any(w in t for w in VIDEO_STATUS_WORDS)
 
 
 async def brief_start(bot, message: Message, text: str) -> bool:
@@ -3017,6 +3071,11 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 message.chat.id, f"نزل لك {_granted} نقطة للنهاردة.")
         if await brief_on_text(bot, message):
             return
+        if is_video_status_question(text):
+            _st = _video_job_state(message.from_user.id)
+            if _st:
+                await bot.send_message(message.chat.id, _st)
+                return
         if await brief_start(bot, message, text):
             return
         if text.strip() in ("الغاء", "إلغاء", "الغي"):
