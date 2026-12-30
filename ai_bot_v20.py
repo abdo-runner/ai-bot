@@ -1693,6 +1693,11 @@ async def get_user(account: Any) -> User:
         language=language,
     )
     await ProviderSetting.seed(user.id, manager.names())
+    try:
+        import points_core as _pts  # noqa: PLC0415
+        _pts.ensure(user.id)
+    except Exception as _exc:  # noqa: BLE001
+        logger.warning("points ensure failed: %s", type(_exc).__name__)
     return user
 def translate(user: User) -> Callable[..., str]:
     return i18n.for_language("ar")
@@ -1995,6 +2000,9 @@ PERSONA = (
     "لو طلب منك صوت ومش قادر تبعت صوت، قول له جملة واحدة قصيرة بشرية (مش هقدر أبعت صوت دلوقتي) ورد على موضوعه عادي، "
     "ومتقولش إن صوتك طالع ولا إنك سامعه. "
     "ممنوع تلف أي رد على إنكم تلعبوا لعبة أو تحكوا نكت من نفسك؛ لو هو اللي طلبها اتكلم عنها، غير كده سيبها. "
+    "ممنوع تفتح كلام عن ألعاب أو تحديات أو «إنسان حيوان» من نفسك، وممنوع تبدأ رد بجملة غريبة أو سؤال ملوش علاقة باللي قاله. "
+    "لو مش واضح عايز إيه، اسأله سؤال واحد طبيعي زي «عايز نعمل إيه النهاردة؟» أو اسأله عن مشروعه أو شغله. "
+    "إنت بتساعده في مشاريعه: شغل، دراسة، أفكار، تنظيم، كتابة، كود، تخطيط — خليك عملية ودافئة، بنت بتساعد صاحبها. "
     "إنت مش مساعد برمجة وممنوع تفتكر إنك كذلك: ممنوع تتكلم عن null pointer أو كود أو "
     "«مساعد برمجة» من غير ما المستخدم يطلب برمجة صريحة. "
     "لو محتاج تفاصيل، اكتب السطرين واسأل لو عايز يكمل. "
@@ -2595,6 +2603,10 @@ def chat_command(bot: AsyncTeleBot) -> None:
     async def _(message: Message) -> None:
         text = (message.text or "").strip()
         low = text.lower()
+        _granted = await points_tick(message.from_user.id)
+        if _granted:
+            await bot.send_message(
+                message.chat.id, f"نزل لك {_granted} نقطة للنهاردة.")
         if await brief_on_text(bot, message):
             return
         if await brief_start(bot, message, text):
@@ -2605,6 +2617,8 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 await bot.send_message(message.chat.id, "تمام، لغيت الطلب.")
                 return
         if VIDEO_HOOK and wants_video(text):
+            if not await points_gate(bot, message, "video"):
+                return
             kind = detect_content_kind(text)
             if kind:
                 await ChatSetting.put(message.from_user.id, TYPE_KEY, kind)
@@ -2925,6 +2939,61 @@ def image_parts(prompt: str, data: bytes, mime: str) -> list[dict]:
         {"type": "text", "text": prompt},
         {"type": "image_url", "image_url": {"url": f"data:{mime or 'image/jpeg'};base64,{encoded}"}},
     ]
+# ===== نقاط: المخرجات التقيلة بس، والكلام العادي مجاني =====
+def points_api():
+    import points_core as _p  # noqa: PLC0415
+    return _p
+
+
+def points_markup():
+    from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup  # noqa: PLC0415
+    kb = InlineKeyboardMarkup()
+    kb.row(InlineKeyboardButton("اشحن نقاط", callback_data="pt:topup"),
+           InlineKeyboardButton("إحالة", callback_data="pt:ref"))
+    return kb
+
+
+POINTS_EMPTY_TEXT = ("خلص رصيد النقاط بتاعك. الكلام معايا نص وصوت لسه مفتوح ومجاني زي ما هو، "
+                     "والنقاط بتتحسب على الصورة والفيديو والملفات بس.")
+
+
+async def points_tick(tg_id: int) -> int:
+    """بيرجع عدد النقاط اليومية اللي نزلت النهاردة (٠ لو مفيش)."""
+    try:
+        api = points_api()
+        await asyncio.to_thread(api.ensure, tg_id)
+        granted = await asyncio.to_thread(api.daily_tick, tg_id)
+        if granted and await asyncio.to_thread(api.in_trial, tg_id):
+            return 0  # في الفترة المجانية مفيش كلام عن نقاط
+        return int(granted or 0)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("points tick failed: %s", type(exc).__name__)
+        return 0
+
+
+
+
+
+async def points_gate(bot: AsyncTeleBot, message: Message, kind: str) -> bool:
+    """True = كمّل. False = اتبعتت رسالة الرصيد وخلاص."""
+    try:
+        api = points_api()
+        ok, info = await asyncio.to_thread(api.spend, message.from_user.id, kind)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("points gate failed: %s", type(exc).__name__)
+        return True
+    if ok:
+        return True
+    if info.get("reason") == "daily":
+        await bot.send_message(
+            message.chat.id,
+            f"حد النهاردة خلص ({info.get('daily_used')}/{info.get('daily_cap')} نقطة). "
+            "بكرة يرجع تاني، والكلام العادي مفتوح عادي.")
+        return False
+    await bot.send_message(message.chat.id, POINTS_EMPTY_TEXT, reply_markup=points_markup())
+    return False
+
+
 def image_command(bot: AsyncTeleBot) -> None:
     @bot.message_handler(commands=["image"])
     async def _(message: Message) -> None:
@@ -2933,6 +3002,8 @@ def image_command(bot: AsyncTeleBot) -> None:
         prompt = extract_arguments(message.text).strip()
         if not prompt:
             await bot.send_message(message.chat.id, t("image.usage"))
+            return
+        if not await points_gate(bot, message, "image"):
             return
         await bot.send_chat_action(chat_id=message.chat.id, action="upload_photo")
         try:
@@ -3531,7 +3602,7 @@ def cartesia_say(text: str, voice: str, language: str = "ar") -> bytes:
     if len(blob) < 2000:
         return b""
     return blob
-FISH_TIMEOUT = 20  # سقف نداء Fish نفسه
+FISH_TIMEOUT = 150  # الطابور المجاني بياخد 40-60 ثانية، فالسقف لازم يغطيه
 FISH_BUDGET = 7   # لو Fish ما خلصش في المدة دي، نبعت edge فورًا (Fish يكمل في الخلفية للكاش)
 
 FEMALE_HINTS = ("انتي", "إنتي", "يا بنت", "يا بنتي", "يا بت", "يا بتي", "كلميني", "حبيبتي", "يا قمر", "بتتكلمي", "عايزة", "قوليلي", "بتعملي", "هتعملي", "تعالي", "لها", "عليها", "ليها", "بنت", "أنثى", "انثى")
@@ -3712,16 +3783,21 @@ async def _voice_later(chat_id: int, spoken: str, gender: str) -> None:
             except Exception:  # noqa: BLE001
                 logger.exception("late voice send failed")
             return
-    # الـremote مش راجع — Fish المجاني بصوته (بياخد ~40 ثانية)
-    try:
-        t0 = time.time()
-        mp3 = await asyncio.to_thread(fish_say, spoken, FEMALE_VOICE_DEFAULT)
-    except Exception:  # noqa: BLE001
-        mp3 = b""
+    # الـremote مش راجع — Fish المجاني بصوته (بياخد 40-60 ثانية)
+    mp3 = b""
+    for _model in ("s2.1-pro-free", "s3-pro-free"):
+        try:
+            t0 = time.time()
+            mp3 = await asyncio.to_thread(fish_say, spoken, FEMALE_VOICE_DEFAULT, _model)
+        except Exception:  # noqa: BLE001
+            mp3 = b""
+        if mp3:
+            _voice_event("fish-late:" + _model, "female", int((time.time() - t0) * 1000), spoken[:40])
+            break
+        _voice_event("fish-fail:" + _model, "female", int((time.time() - t0) * 1000), spoken[:40])
     if mp3:
         try:
             await bot.send_voice(chat_id, InputFile(io.BytesIO(mp3), "zakai.mp3"))
-            _voice_event("fish-late", "female", int((time.time() - t0) * 1000), spoken[:40])
         except Exception:  # noqa: BLE001
             logger.exception("fish late voice send failed")
         return
@@ -3868,10 +3944,11 @@ def _cache_put(key: tuple[str, str], audio: bytes) -> None:
         VOICE_CACHE[key] = audio
 
 
-def fish_say(text: str, voice: str = FEMALE_VOICE_DEFAULT) -> bytes:
-    """mp3 من Fish Audio (s3-pro-free). بيرجع b"" لو فشل — المتصل يعمل fallback."""
+def fish_say(text: str, voice: str = FEMALE_VOICE_DEFAULT, model: str = "s3-pro-free") -> bytes:
+    """mp3 من Fish Audio. بيرجع b"" لو فشل — المتصل يعمل fallback."""
     key = _fish_tts_key()
     if not key or not text.strip():
+        _voice_event("fish-nokey", "female", 0, text[:40])
         return b""
     body = {"text": text, "format": "mp3", "language": "ar", "normalize": True}
     if voice:
@@ -3881,7 +3958,7 @@ def fish_say(text: str, voice: str = FEMALE_VOICE_DEFAULT) -> bytes:
         data=json.dumps(body).encode(),
         headers={"Authorization": "Bearer " + key,
                  "Content-Type": "application/json",
-                 "model": "s3-pro-free"})
+                 "model": model})
     try:
         with urllib.request.urlopen(req, timeout=FISH_TIMEOUT) as resp:
             blob = resp.read()
