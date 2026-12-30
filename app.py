@@ -988,7 +988,7 @@ def channel_form_save(token: str):
 CHANNEL_FORM_HTML = """<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>بيانات القناة — زكاي</title>
+<title>بيانات القناة — ذكية</title>
 <style>
 :root{--bg:#08090d;--panel:#12151d;--line:#232838;--txt:#eef1f7;--mut:#8b93a7;--acc:#6d5efc;--ok:#31d0aa}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -1012,8 +1012,8 @@ button{margin-top:24px;width:100%;border:0;border-radius:12px;padding:14px;font-
 </style></head><body><div class="wrap">
 <span class="badge"><span class="dot"></span> لينك آمن — بياناتك مش بتظهر في تليجرام</span>
 <h1>بيانات قناتك</h1>
-<p class="sub">اكتب بيانات القناة اللي زكاي هيديرها. مفيش باسوردات هنا — الإذن بيتم من لينك جوجل.</p>
-{% if saved %}<div class="ok">البيانات وصلت ✅ — رجع لتليجرام وكمّل مع زكاي.</div>{% endif %}
+<p class="sub">اكتب بيانات القناة اللي ذكية هيديرها. مفيش باسوردات هنا — الإذن بيتم من لينك جوجل.</p>
+{% if saved %}<div class="ok">البيانات وصلت ✅ — رجع لتليجرام وكمّل مع ذكية.</div>{% endif %}
 <form method="post">
   <label>اسم القناة</label>
   <input name="channel_name" required placeholder="مثال: الربح من الإنترنت">
@@ -1023,7 +1023,7 @@ button{margin-top:24px;width:100%;border:0;border-radius:12px;padding:14px;font-
   <input name="niche" placeholder="مثال: شروحات ربح من الإنترنت، فيديوهات قصيرة">
   <label>البلد / الجمهور</label>
   <input name="country" placeholder="مصر">
-  <label>ملاحظات لزكاي</label>
+  <label>ملاحظات لذكية</label>
   <textarea name="notes" placeholder="أسلوب الكلام، طول الفيديو، أي حاجة تحب يراعيها"></textarea>
   <button type="submit">حفظ البيانات</button>
 </form>
@@ -1528,7 +1528,7 @@ def _bot_call(fn, *args, **kwargs):
 def _gemini_meta(topic: str, script: str, hint: str = "") -> dict:
     """كابشن + وصف + هاشتاجات بالمصري، جاهزين للنشر على المنصات التلاتة."""
     fallback = {"caption": topic[:90], "description": (script or topic)[:400],
-                "hashtags": "#زكاي #محتوى_مصري"}
+                "hashtags": "#ذكية #محتوى_مصري"}
     if not GOOGLE_KEY:
         return fallback
     prompt = ("انت كاتب محتوى مصري. رجّع JSON بس من غير أي كلام تاني بالشكل ده:\n"
@@ -3055,7 +3055,7 @@ def api_video_job():
     """يبدأ job فيديو حقيقي في الخلفية ويرجّع الآيدي."""
     if not SETUP_KEY or request.args.get("key") != SETUP_KEY:
         abort(403)
-    topic = (request.args.get("topic") or "فكرة سريعة من زكاي").strip()[:300]
+    topic = (request.args.get("topic") or "فكرة سريعة من ذكية").strip()[:300]
     do_send = request.args.get("send") == "1"
     job_id = secrets.token_hex(6)
     VIDEO_JOBS[job_id] = {"status": "queued", "topic": topic, "started": time.time()}
@@ -3182,7 +3182,7 @@ def api_render_test():
         abort(403)
     job_id = secrets.token_hex(6)
     RENDER_JOBS[job_id] = {"status": "running", "started": time.time()}
-    threading.Thread(target=_render_worker, args=(job_id, "جرب كده فيديو من زكاي على السيرفر"),
+    threading.Thread(target=_render_worker, args=(job_id, "جرب كده فيديو من ذكية على السيرفر"),
                      daemon=True).start()
     return jsonify(ok=True, job=job_id)
 

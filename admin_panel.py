@@ -1,4 +1,4 @@
-"""لوحة أدمن زكاي — كل حاجة من مكان واحد.
+"""لوحة أدمن ذكية — كل حاجة من مكان واحد.
 
 المسارات:
   /admin                 لوحة كاملة (تسجيل دخول بكلمة سر)
@@ -327,7 +327,7 @@ def telegram_users() -> list:
 
 # --------------------------------------------------------------- panel pages
 LOGIN_PAGE = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>لوحة الأدمن — زكاي</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>لوحة الأدمن — ذكية</title>
 <style>
 body{margin:0;min-height:100vh;display:grid;place-items:center;background:#070b14;color:#eef2fb;
 font-family:"Segoe UI",Tahoma,system-ui,sans-serif;
@@ -341,14 +341,14 @@ background:linear-gradient(135deg,#2f6bff,#57a0ff);color:#fff;font-size:15px;fon
 .err{margin-top:12px;color:#ff9b9b;font-size:13px}
 </style></head><body>
 <form class="card" method="post">
-<h1>لوحة أدمن زكاي</h1><p>لو جالك لينك من البوت (من أمر /admin) افتحه — بيدخلك على طول من غير باسورد.<br>الدخول المباشر هنا بكلمة سر الأدمن.</p>
+<h1>لوحة أدمن ذكية</h1><p>لو جالك لينك من البوت (من أمر /admin) افتحه — بيدخلك على طول من غير باسورد.<br>الدخول المباشر هنا بكلمة سر الأدمن.</p>
 <input name="password" type="password" placeholder="كلمة السر" autofocus required>
 <button type="submit">دخول</button>
 {% if error %}<div class="err">{{ error }}</div>{% endif %}
 </form></body></html>"""
 
 PANEL_PAGE = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>لوحة الأدمن — زكاي</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>لوحة الأدمن — ذكية</title>
 <meta name="csrf" content="{{ csrf }}">
 <style>
 :root{--bg:#070b14;--panel:#0e1526;--line:#1d2740;--txt:#eef2fb;--mut:#8b96b2;--acc:#2f6bff;--ok:#31d0aa;--bad:#ff7b7b}
@@ -393,7 +393,7 @@ img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px s
 .pill.bad{background:rgba(255,123,123,.15);color:var(--bad)}
 .pill.warn{background:rgba(255,200,90,.14);color:#ffc85a}
 </style></head><body>
-<header><div class="brand"><div class="mark">Z</div><div>لوحة أدمن زكاي</div></div>
+<header><div class="brand"><div class="mark">Z</div><div>لوحة أدمن ذكية</div></div>
 <div class="row"><span class="mut" id="who"></span>
 <button class="act" onclick="logout()">خروج</button></div></header>
 <nav id="tabs">
