@@ -3719,10 +3719,13 @@ def api_image():
     prompt_en = prompt
     try:
         translate = getattr(ai, "image_prompt_en", None)
-        loop = _holder.get("loop")
-        if translate is not None and loop is not None and re.search(r"[\u0600-\u06FF]", prompt):
-            fut = asyncio.run_coroutine_threadsafe(translate(prompt), loop)
-            prompt_en = (fut.result(timeout=25) or prompt).strip() or prompt
+        if translate is not None and re.search(r"[\u0600-\u06FF]", prompt):
+            # حلقة البوت مش مضمون إنها شغالة هنا، فبنشغل الترجمة في thread مستقل
+            import concurrent.futures as _cf
+
+            with _cf.ThreadPoolExecutor(max_workers=1) as pool:
+                prompt_en = (pool.submit(asyncio.run, translate(prompt)).result(timeout=25)
+                             or prompt).strip() or prompt
     except Exception as exc:  # noqa: BLE001
         log(f"image prompt translate skipped: {type(exc).__name__}: {exc}")
     url = provider.image(prompt_en, width=width, height=height, seed=seed)
