@@ -1,6 +1,6 @@
 """سجل الـjobs في Turso — مصدر الحقيقة للطابور، بيعيش بعد أي ريستارت أو ديبلوي.
 
-الجدول: jobs(id, tg_id, kind, params, status, created_at, started_at,
+الجدول: bot_jobs(id, tg_id, kind, params, status, created_at, started_at,
              finished_at, error, attempts, updated_at)
 status: pending | running | done | error
 
@@ -15,7 +15,7 @@ _TABLE = {"ok": False}
 _LOCK = threading.Lock()
 DIAG = {"last_error": "", "connects": 0, "writes": 0, "read_errors": 0}
 
-_CREATE = ("CREATE TABLE IF NOT EXISTS jobs ("
+_CREATE = ("CREATE TABLE IF NOT EXISTS bot_jobs ("
            "id TEXT PRIMARY KEY, tg_id TEXT, kind TEXT, params TEXT, status TEXT,"
            " created_at INTEGER, started_at INTEGER, finished_at INTEGER,"
            " error TEXT, attempts INTEGER DEFAULT 0, updated_at INTEGER)")
@@ -63,7 +63,7 @@ def open_job(job_id: str, kind: str, tg_id=None, params=None, status: str = "pen
     try:
         with _LOCK:
             conn.execute(
-                "INSERT OR REPLACE INTO jobs (id, tg_id, kind, params, status, created_at,"
+                "INSERT OR REPLACE INTO bot_jobs (id, tg_id, kind, params, status, created_at,"
                 " started_at, finished_at, error, attempts, updated_at)"
                 " VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, ?)",
                 (str(job_id), str(tg_id or ""), str(kind or ""), _params_text(params),
@@ -94,7 +94,7 @@ def patch(job_id: str, **fields) -> bool:
     vals.append(str(job_id))
     try:
         with _LOCK:
-            conn.execute("UPDATE jobs SET " + ", ".join(sets) + " WHERE id = ?", tuple(vals))
+            conn.execute("UPDATE bot_jobs SET " + ", ".join(sets) + " WHERE id = ?", tuple(vals))
             conn.commit()
         return True
     except Exception:  # noqa: BLE001
@@ -109,7 +109,7 @@ def start(job_id: str) -> bool:
     now = int(time.time())
     try:
         with _LOCK:
-            conn.execute("UPDATE jobs SET status = 'running', started_at = ?,"
+            conn.execute("UPDATE bot_jobs SET status = 'running', started_at = ?,"
                          " attempts = COALESCE(attempts, 0) + 1, updated_at = ? WHERE id = ?",
                          (now, now, str(job_id)))
             conn.commit()
@@ -125,7 +125,7 @@ def finish(job_id: str, status: str = "done", error: str = "") -> bool:
     now = int(time.time())
     try:
         with _LOCK:
-            conn.execute("UPDATE jobs SET status = ?, finished_at = ?, error = ?, updated_at = ?"
+            conn.execute("UPDATE bot_jobs SET status = ?, finished_at = ?, error = ?, updated_at = ?"
                          " WHERE id = ?",
                          (status, now, (error or "")[:500], now, str(job_id)))
             conn.commit()
@@ -161,7 +161,7 @@ def unfinished() -> list:
         return []
     try:
         cur = conn.execute("SELECT id, tg_id, kind, params, status, created_at,"
-                           " started_at, finished_at, error, attempts FROM jobs"
+                           " started_at, finished_at, error, attempts FROM bot_jobs"
                            " WHERE status IN ('pending', 'running') ORDER BY created_at")
         return _rows(cur)
     except Exception:  # noqa: BLE001
@@ -174,7 +174,7 @@ def recent(limit: int = 20) -> list:
         return []
     try:
         cur = conn.execute("SELECT id, tg_id, kind, params, status, created_at,"
-                           " started_at, finished_at, error, attempts FROM jobs"
+                           " started_at, finished_at, error, attempts FROM bot_jobs"
                            " ORDER BY created_at DESC LIMIT ?", (int(limit),))
         return _rows(cur)
     except Exception as exc:  # noqa: BLE001
@@ -189,7 +189,7 @@ def get(job_id: str) -> dict:
         return {}
     try:
         cur = conn.execute("SELECT id, tg_id, kind, params, status, created_at,"
-                           " started_at, finished_at, error, attempts FROM jobs WHERE id = ?",
+                           " started_at, finished_at, error, attempts FROM bot_jobs WHERE id = ?",
                            (str(job_id),))
         rows = _rows(cur)
         return rows[0] if rows else {}

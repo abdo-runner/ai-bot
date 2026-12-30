@@ -2801,7 +2801,13 @@ def _warm_catalog(limit: int = 8) -> None:
     _WARM["done"] = True
     try:
         import cine as _cine
-        import prep_catalog as _prep
+        # prep_catalog بيقرا sys.argv وقت الاستيراد — بنحميه من أرجومنتات gunicorn
+        _argv = sys.argv
+        sys.argv = [(_argv[0] if _argv else "app")]
+        try:
+            import prep_catalog as _prep
+        finally:
+            sys.argv = _argv
     except Exception as exc:  # noqa: BLE001
         log(f"warm skipped: {type(exc).__name__}: {exc}")
         return
