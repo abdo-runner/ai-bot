@@ -177,4 +177,7 @@ def register_bench(app) -> None:
             reply = _a.run(ai.manager.chat(msgs, model=model or None))
         except Exception as exc:  # noqa: BLE001
             return jsonify(ok=False, model=model, error="%s: %s" % (type(exc).__name__, str(exc)[:200]))
-        return jsonify(ok=True, model=model, text=text, reply=(reply or "").strip()[:600])
+        body = getattr(reply, "text", None)
+        if body is None:
+            body = reply if isinstance(reply, str) else str(reply)
+        return jsonify(ok=True, model=model, text=text, reply=(body or "").strip()[:600])
