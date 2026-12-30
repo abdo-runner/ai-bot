@@ -942,8 +942,11 @@ class Phind(BaseProvider):
         "Accept": "application/json",
     }
     async def chat(self, messages: Messages, *, model: str | None = None) -> str:
+        # Phind مابيقبلش رسالة system في الـhistory، فبنلزق نص الـpersona قدام رسالة المستخدم
+        _sys = "\n\n".join(flatten(m["content"]) for m in messages if m.get("role") == "system")
+        _user = flatten(messages[-1]["content"])
         payload = {
-            "message": flatten(messages[-1]["content"]),
+            "message": (_sys + "\n\n---\n\n" + _user) if _sys else _user,
             "history": [
                 {"role": item["role"], "content": flatten(item["content"])}
                 for item in messages[:-1]
@@ -1184,12 +1187,19 @@ class ProviderManager:
             candidates = self.ready(enabled)
             candidates = [item for item in candidates
                           if (PROVIDER_CONFIG.get(item.name) or {}).get("enabled", True)]
+            # Phind مساعد برمجة بطبيعته وبيعرض نفسه — ممنوع ياخد مسار الدردشة العادي
+            candidates = [item for item in candidates if item.name != "phind"]
+            if not candidates:
+                candidates = [item for item in self.ready(None)
+                              if item.name != "phind"
+                              and (PROVIDER_CONFIG.get(item.name) or {}).get("enabled", True)]
             # اللي كوتته خلصت بنستبعدها مؤقتًا، ولو كلهم مستبعدين بنجرّبهم كلهم تاني.
             warm = [item for item in candidates if not self.cooling(item.name)]
             if warm:
                 candidates = warm
-            candidates.sort(key=lambda item: int(
-                (PROVIDER_CONFIG.get(item.name) or {}).get("priority", 100) or 100))
+            # Gemini الأول دايمًا، وبعده ترتيب الأولويات
+            candidates.sort(key=lambda item: (0 if item.name == "gemini" else 1,
+                                              int((PROVIDER_CONFIG.get(item.name) or {}).get("priority", 100) or 100)))
             if not candidates:
                 raise ProviderError("no provider available")
         if vision:
@@ -2637,9 +2647,12 @@ SELF_REFUSE_EN = "I can't help with that. Anything else I can do for you?"
 
 def is_capability_question(text: str) -> bool:
     t = (text or "").strip().lower()
-    if not t or len(t) > 90:
+    if not t or len(t) > 400:
         return False
-    return any(w in t for w in CAP_ASK)
+    if any(w in t for w in CAP_ASK):
+        return True
+    # صيغ أطول: «انت ايه اللي بتعرف تعمل ايه» — مطابقة على جزئية
+    return any(w in t for w in ("بتعرف تعمل", "بتعرفي تعمل", "بتقدري تعمل", "تقدر تعمل"))
 
 
 def is_self_probe(text: str) -> bool:
