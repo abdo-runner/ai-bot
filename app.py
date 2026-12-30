@@ -263,9 +263,6 @@ async def _setup_telegram_ui(bot) -> None:
     try:
         await bot.set_my_commands(scope=None, language_code=None, commands=[
             BotCommand("start", "ابدأ من هنا"),
-            BotCommand("admin", "لوحة الأدمن"),
-            BotCommand("buy", "القناة التانية"),
-            BotCommand("help", "مساعدة"),
         ])
         log("أوامر البوت اتسجلت")
     except Exception as exc:  # noqa: BLE001
@@ -2172,6 +2169,17 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
         return
     job.update(status="running", queue_pos=0)
     started = job["started"]
+    def _tell(text: str) -> None:
+        target = job.get("chat_id")
+        bot = _holder.get("bot")
+        if not target or not bot:
+            return
+        try:
+            _bot_call(bot.send_message, target, text)
+        except Exception as exc:  # noqa: BLE001
+            log(f"job notify failed: {type(exc).__name__}: {exc}")
+
+    job["_tell"] = _tell
     _log_job("video", topic, "running")
 
     def _watchdog(job=job, topic=topic):
@@ -2179,6 +2187,10 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
         if job.get("status") in ("queued", "running"):
             job.update(status="error", error="timeout: الجوب عدّى السقف الزمني")
             _log_job("video", topic, "failed", "watchdog timeout")
+            tell = job.get("_tell")
+            if callable(tell):
+                tell("الفيديو واخد وقت أطول من المسموح، فوقفت المحاولة دي. "
+                     "أقدر أجربه تاني بمشاهد أقل أو مدة أقصر — قولي تحب أنهي.")
 
     threading.Thread(target=_watchdog, daemon=True).start()
 
@@ -2188,6 +2200,8 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
         job.update(status="error", error=f"cine: {type(exc).__name__}: {exc}")
         _log_job("video", topic, "failed", str(exc))
         return
+        _tell("مقدرتش أكمّل الفيديو المرة دي — " + str(job.get("error") or "")[:120]
+              + ". قولي تحب أجرب تاني بإعدادات مختلفة؟")
 
     spec = _content_spec(kind)
     job["kind"] = kind or ""
@@ -2204,12 +2218,16 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
         job.update(status="error", error=f"كتالوج اللقطات: {exc}")
         _log_job("video", topic, "failed", str(exc))
         return
+        _tell("مقدرتش أكمّل الفيديو المرة دي — " + str(job.get("error") or "")[:120]
+              + ". قولي تحب أجرب تاني بإعدادات مختلفة؟")
 
     lines = cine.split_script(script)
     if len(lines) < 3:
         job.update(status="error", error="السكربت قصير أوي (أقل من ٣ جمل)")
         _log_job("video", topic, "failed", "short script")
         return
+        _tell("مقدرتش أكمّل الفيديو المرة دي — " + str(job.get("error") or "")[:120]
+              + ". قولي تحب أجرب تاني بإعدادات مختلفة؟")
 
     job["steps"] = "voice"
     job["peak_mb"] = cine.peak_mb()
@@ -2616,7 +2634,7 @@ def queue_position(job_id: str) -> int:
     return 0
 
 
-VIDEO_ETA_TEXT = "تمام، بجهّز الفيديو دلوقتي — بياخد عادة ٢–٤ دقايق وهبعتهولك هنا أول ما يخلص."
+VIDEO_ETA_TEXT = "تمام، بجهّز الفيديو وهبعتهولك هنا أول ما يخلص."
 
 
 def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = None,
