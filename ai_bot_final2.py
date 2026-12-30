@@ -858,7 +858,15 @@ class OpenAIProvider(BaseProvider):
         chosen = model or self.model
         if self.vision_model and has_images(messages):
             chosen = self.vision_model
-        return {"model": chosen, "messages": messages, "stream": stream, "temperature": 0.4}
+        data = {"model": chosen, "messages": messages, "stream": stream, "temperature": 0.4}
+        # ردود قصيرة = توليد أسرع. السقف من البيئة عشان يسهل تعديله
+        try:
+            cap = int(os.environ.get("CHAT_MAX_TOKENS", "360"))
+        except Exception:  # noqa: BLE001
+            cap = 360
+        if cap > 0:
+            data["max_tokens"] = cap
+        return data
     async def chat(self, messages: Messages, *, model: str | None = None) -> str:
         timeout = aiohttp.ClientTimeout(total=self.timeout)
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -1000,9 +1008,14 @@ class Gemini(OpenAIProvider):
         """كل المفاتيح في نفس الطلب: 429 على مفتاح → اللي بعده فورًا، من غير أي رسالة للمستخدم."""
         import provider_health as _ph  # noqa: PLC0415
         last: Exception | None = None
+        tried: set[str] = set()
         for tag, key in self._ordered_keys():
             self.api_key = key
-            for chosen in (model, "gemini-3-flash-preview"):
+            for chosen in (model, "gemini-3.5-flash-lite", "gemini-flash-lite-latest",
+                           "gemini-3-flash-preview"):
+                if chosen in tried:
+                    continue
+                tried.add(chosen)
                 try:
                     text = await super().chat(messages, model=chosen)
                     if text and text.strip():
