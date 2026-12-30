@@ -136,6 +136,38 @@ def fetch(query: str, limit: int = 5, budget: float = 4.5) -> dict:
     return {"engine": "none", "items": [], "ms": int((time.time() - started) * 1000)}
 
 
+def _parse_date(raw: str):
+    """تاريخ الخبر كـdatetime، أو None."""
+    if not raw:
+        return None
+    try:
+        from email.utils import parsedate_to_datetime  # noqa: PLC0415
+        return parsedate_to_datetime(raw)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def fresh_items(items: list[dict], days: int = 45) -> tuple[list[dict], str]:
+    """يرجّع (الأخبار الحديثة بس مرتبة بالأحدث، تاريخ أحدث خبر قديم لو مفيش حديث)."""
+    from datetime import datetime, timedelta, timezone  # noqa: PLC0415
+    dated = []
+    for item in items:
+        dt = _parse_date(item.get("date", ""))
+        if dt is None:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dated.append((dt, item))
+    if not dated:
+        return items[:5], ""
+    dated.sort(key=lambda pair: pair[0], reverse=True)
+    # المرجع هو النهاردة مش أحدث خبر — عشان خبر قديم مايتقالش عليه «حاضر»
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    fresh = [item for dt, item in dated if dt >= cutoff]
+    stale = "" if fresh else _short_date(dated[0][1].get("date", ""))
+    return fresh, stale
+
+
 AR_MONTHS = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
              "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر")
 
@@ -153,28 +185,32 @@ def _short_date(raw: str) -> str:
 
 
 def context_block(query: str, today: str = "") -> str:
-    """بلوك «معلومات حيّة»: عناوين الأخبار بس + تاريخ كل خبر — من غير أي كلام من عندنا."""
+    """بلوك «معلومات حيّة»: أخبار حديثة بس + تاريخ كل خبر — ولو مفيش حديث يمنع التخمين."""
     result = fetch(query)
     items = result.get("items") or []
     if not items:
         return ""
+    fresh, stale_date = fresh_items(items, days=45)
+    if not fresh:
+        head = f"تاريخ النهاردة: {today}. " if today else ""
+        return (head + f"مفيش أخبار حديثة عن «{query}» — آخر خبر متاح بتاريخ {stale_date or 'قديم'}. "
+                "قواعد إلزامية: قول للمستخدم بصراحة إنك مش متأكد من وضعه الحالي، "
+                "وممنوع تذكر أي نادي أو رقم أو إنجاز أو تاريخ من ذاكرتك أو من أخبار قديمة. "
+                "رد ٣-٤ جمل مصرية قصيرة بدون قوائم، واسأله سؤال محدد لو محتاج توضيح.")
     lines = []
     if today:
         lines.append(f"تاريخ النهاردة: {today}.")
-    lines.append(f"عناوين أخبار اتجابت دلوقتي من {result['engine']} عن: {query}")
-    for item in items:
+    lines.append(f"أحدث الأخبار ({result['engine']}) عن: {query}")
+    for item in fresh[:5]:
         title = (item.get("title") or "").strip()
         if not title:
             continue
         meta = " — ".join(x for x in (_short_date(item.get("date", "")), item.get("source") or "") if x)
         lines.append(f"- {title}" + (f" ({meta})" if meta else ""))
     lines.append(
-        "قواعد إلزامية: (١) العناوين دي هي كل اللي تعرفه عن الموضوع — ممنوع تضيف أي معلومة من دماغك، "
-        "وممنوع تذكر ماضي اللاعب أو الفريق أو الجهة أو أي نادي/شركة قديمة، وممنوع أي تاريخ أو رقم مش مكتوب فوق. "
-        "(٢) ابدأ بالوضع الحالي اللي العناوين بتقوله، وبعدين رأيك فيه. "
-        "(٣) لو العناوين مش كفاية عشان تجاوب، قول بصراحة إنك مش متأكد ومتخمنش. "
-        "(٤) رد ٣-٤ جمل مصرية قصيرة، بدون قوائم ولا ترقيم ولا عناوين، زي واحد صاحبه بيسأله. "
-        "(٥) معرفتك العامة عن الشخص أو الموضوع ده ممنوعة تمامًا في الرد: ممنوع رقم، ممنوع إنجاز، ممنوع نادي، "
-        "ممنوع اسم مش موجود في العناوين فوق — حتى لو متأكد منه ١٠٠٪. "
-        "(٦) قبل ما تبعت، راجع كل جملة في ردك: هل اللي فيها موجود في العناوين؟ لو لأ، اشطبها فورًا.")
+        "قواعد إلزامية: (١) السطور دي هي كل اللي تعرفه عن الموضوع — ممنوع تضيف أي معلومة من دماغك، "
+        "وممنوع أي رقم أو إنجاز أو نادي مش مكتوب فوق، وممنوع تعتبر خبر قديم إنه حاصل دلوقتي — لو تاريخ الخبر قديم قول تاريخه بصراحة. "
+        "(٢) ابدأ بالوضع الحالي اللي الأخبار بتقوله، وبعدين رأيك فيه. "
+        "(٣) لو الأخبار مش كفاية، قول إنك مش متأكد ومتخمنش. "
+        "(٤) رد ٣-٤ جمل مصرية قصيرة، بدون قوائم ولا ترقيم ولا عناوين.")
     return "\n".join(lines)
