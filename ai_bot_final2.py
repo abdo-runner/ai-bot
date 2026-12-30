@@ -1351,8 +1351,10 @@ class ProviderManager:
         enabled: Iterable[str] | None = None,
         model: str | None = None,
     ) -> ChatResult:
+        _t_all = time.monotonic()
         messages = _with_persona(messages)
         messages = await _with_live_info(messages)
+        _live_ms = int((time.monotonic() - _t_all) * 1000)
         candidates = self._candidates(provider, enabled, vision=has_images(messages))
         failures: list[str] = []
         for current in candidates:
@@ -1361,9 +1363,25 @@ class ProviderManager:
                 text = await current.chat(messages, model=model)
                 if not text or not text.strip():
                     raise ProviderError("empty response")
+                text = text.strip()
+                # فلتر برمجي: مفيش إعادة توليد — لو فيه اختراع نروح لملخص العناوين فورًا
+                block = str(LIVE_INFO_LAST.get("block") or "")
+                if block:
+                    why = _invents(text, block)
+                    if why:
+                        logger.warning("live answer rejected (%s) — summary fallback", why)
+                        text = _headlines_summary(block)
+                        LIVE_INFO_LAST["rejected"] = why
+                try:
+                    VOICE_TIMING["live_ms"] = _live_ms
+                    VOICE_TIMING["model_ms"] = int((time.monotonic() - started) * 1000)
+                    VOICE_TIMING["total_ms"] = int((time.monotonic() - _t_all) * 1000)
+                    VOICE_TIMING["engine"] = current.name
+                except Exception:  # noqa: BLE001
+                    pass
                 self.note_success(current.name)
                 return ChatResult(
-                    text=text.strip(),
+                    text=text,
                     provider=current.name,
                     model=model or current.model,
                     elapsed=round(time.monotonic() - started, 2),
@@ -2305,6 +2323,43 @@ def _today_ar() -> str:
     return f"{AR_DAYS[now.weekday()]} {now.day} {AR_MONTHS[now.month - 1]} {now.year}"
 
 
+# أندية/جهات معروفة — لو ظهرت في الرد ومش في العناوين يبقى الموديل اخترع من ذاكرته
+KNOWN_ENTITIES = (
+    "الأهلي", "الزمالك", "الاتحاد", "فرانكفورت", "آينتراخت", "توتنهام", "ليفربول", "مانشستر",
+    "سيتي", "يونايتد", "أرسنال", "تشيلسي", "بايرن", "دورتموند", "إنتر", "ميلان", "يوفنتوس",
+    "باريس", "سان جيرمان", "ريال", "برشلونة", "أتلتيكو", "الهلال", "النصر", "الأهلي المصري",
+    "بيراميدز", "المصري", "الإسماعيلي", "سموحة", "زد", "سيراميكا", "الجونة", "إنبي",
+)
+
+NUM_RE = re.compile(r"[0-9\u0660-\u0669]+")
+
+
+def _invents(text: str, source: str) -> str:
+    """بيرجّع سبب الرفض لو الرد فيه حقيقة مش موجودة في العناوين، أو فاضي لو سليم."""
+    reply = text or ""
+    src = source or ""
+    for name in KNOWN_ENTITIES:
+        if name in reply and name not in src:
+            return "entity:" + name
+    for number in NUM_RE.findall(reply):
+        if len(number) >= 2 and number not in src:
+            return "number:" + number
+    return ""
+
+
+def _headlines_summary(block: str) -> str:
+    """ملخص من العناوين نفسها — بيستخدم لما الرد يبقى فيه اختراع."""
+    lines = [ln.strip() for ln in (block or "").splitlines() if ln.strip().startswith("- ")]
+    picked = []
+    for line in lines[:2]:
+        clean = line[2:].strip()
+        clean = re.sub(r"\s*\([^)]*\)\s*$", "", clean)
+        picked.append(clean)
+    if not picked:
+        return FALLBACK_LINE
+    return "آخر اللي عندي: " + " — ".join(picked) + ". والتقييم لسه مش واضح."
+
+
 async def _with_live_info(messages: Messages) -> Messages:
     """لو آخر سؤال عن حاضر (لاعب/نادي/سعر/خبر)، بنجيب معلومة حيّة من النت ونحطها في البرومبت."""
     try:
@@ -2318,11 +2373,13 @@ async def _with_live_info(messages: Messages) -> Messages:
         import live_info as _live  # noqa: PLC0415
         if not _live.needs_live(last_user):
             return messages
+        _t_live = time.monotonic()
         block = await asyncio.wait_for(
             asyncio.to_thread(_live.context_block, last_user.strip()[:220], _today_ar()),
             timeout=7.0)
         LIVE_INFO_LAST.clear()
-        LIVE_INFO_LAST.update({"query": last_user[:120], "ok": bool(block)})
+        LIVE_INFO_LAST.update({"query": last_user[:120], "ok": bool(block), "block": block,
+                               "ms": int((time.monotonic() - _t_live) * 1000)})
         if not block:
             return messages
         return list(messages) + [{"role": "system", "content": block}]
