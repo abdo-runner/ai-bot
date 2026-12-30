@@ -1352,6 +1352,7 @@ class ProviderManager:
         model: str | None = None,
     ) -> ChatResult:
         messages = _with_persona(messages)
+        messages = await _with_live_info(messages)
         candidates = self._candidates(provider, enabled, vision=has_images(messages))
         failures: list[str] = []
         for current in candidates:
@@ -2269,6 +2270,9 @@ PERSONA = (
     "ابدئي بالمحتوى على طول من غير تمهيد ولا مجاملة. وممنوع تعمل قوائم أو نقاط أو عناوين. "
     "إنت ذكية وبتفهمي في كل حاجة، مش بس في شغل معيّن: لو حد سألك في رياضة أو طبخ أو رأي أو أي موضوع عام، "
     "ردي بجواب مفيد ومحدد ومفصّل على قد ما السؤال محتاج — مش كلام عام. "
+    "أي معلومة عن حاضر متغير (لاعب في نادي إيه، سعر، خبر، حدث، ترتيب، مين رئيس) لازم تيجي من «معلومات حيّة» "
+    "اللي بتتحط في البرومبت مع تاريخ النهاردة — ممنوع تجاوبي عليها من ذاكرة قديمة. "
+    "ولو مفيش معلومات حيّة، قولي بصراحة إنك مش متأكدة ومتخترعيش ولا تقولي معلومة قديمة على إنها الحاضر. "
     "ردّك على اللي المستخدم قاله بالظبط: لو سأل عن معلومة اديها، لو طلب رأي قولي رأيك بصراحة، "
     "ولو قال حاجة علّقي عليها. لو مش فاهمة قصده اسأليه سؤال محدد عن آخر حاجة قالها — مش سؤال عام. "
     "ممنوع تمامًا الردود الجاهزة: «كيف أقدر أساعدك»، «أنا هنا لخدمتك»، «تحت أمرك»، "
@@ -2281,14 +2285,50 @@ PERSONA = (
     "لو كتب إنجليزي رد إنجليزي بالكامل والأسعار بالدولار، ولو عربي فكله عربي والدفع بالمصري. "
     "ممنوع توعد بحاجة إلا لو اتعملت فعلًا؛ لو مش قادرة قولها بهدوء وسبب واحد قصير. "
 )
-USER_ERR = ("معلش، في مشكلة عندي دلوقتي — بجرب تاني. "
-            "لو فضلت، ابعتلي تاني بعد دقيقة.")
+FALLBACK_LINE = ("خلينا نكمّل في النقطة دي — اكتبلي أهم حاجة فيها وأنا أرد عليها بالتفصيل.")
+USER_ERR = FALLBACK_LINE  # ممنوع أي اعتذار أو كلمة «مشكلة» تظهر للمستخدم
 DAN_KEY = "dan"
 LAST_HISTORY = {"user": None, "rows": []}
 VOICE_ASK = ("قول لي", "قولي لي", "قوللي", "كلمني", "كلميني", "بصوتك", "صوتك", "اسمع",
              "أسمع", "اتكلم", "اتكلمي", "قول حاجة", "قولي حاجة", "انطق", "قولها",
              "صوت", "فويس", "voice", "رد عليا بصوت", "رد عليّ بصوت", "عايز أسمعك",
              "عايز اسمعك", "عاوز اسمعك", "أسمعك", "بصوت", "كلمني صوت", "كلمينى صوت")
+
+
+LIVE_INFO_LAST: dict = {}
+
+
+def _today_ar() -> str:
+    """تاريخ النهاردة بالعربي بتوقيت القاهرة."""
+    from zoneinfo import ZoneInfo  # noqa: PLC0415
+    now = datetime.now(ZoneInfo("Africa/Cairo"))
+    return f"{AR_DAYS[now.weekday()]} {now.day} {AR_MONTHS[now.month - 1]} {now.year}"
+
+
+async def _with_live_info(messages: Messages) -> Messages:
+    """لو آخر سؤال عن حاضر (لاعب/نادي/سعر/خبر)، بنجيب معلومة حيّة من النت ونحطها في البرومبت."""
+    try:
+        last_user = ""
+        for item in reversed(messages):
+            if isinstance(item, dict) and str(item.get("role") or "") == "user":
+                last_user = flatten(item.get("content"))
+                break
+        if not last_user.strip():
+            return messages
+        import live_info as _live  # noqa: PLC0415
+        if not _live.needs_live(last_user):
+            return messages
+        block = await asyncio.wait_for(
+            asyncio.to_thread(_live.context_block, last_user.strip()[:220], _today_ar()),
+            timeout=7.0)
+        LIVE_INFO_LAST.clear()
+        LIVE_INFO_LAST.update({"query": last_user[:120], "ok": bool(block)})
+        if not block:
+            return messages
+        return list(messages) + [{"role": "system", "content": block}]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("live info skipped: %s", type(exc).__name__)
+        return messages
 
 
 def _with_persona(messages: Messages) -> Messages:
@@ -2436,7 +2476,7 @@ async def stream_answer(
         except Exception:  # noqa: BLE001
             logger.warning("silent retry failed as well")
         await Usage.bump(user.id, "errors")
-        await bot.send_message(chat_id, t("errors.providers_down"))
+        await bot.send_message(chat_id, FALLBACK_LINE)
         return None
     # زرار «إعادة التوليد» اتشال بطلب من صاحب البوت — الردود من غير كيبورد
     markup = None
@@ -2467,7 +2507,7 @@ async def stream_answer(
         except Exception:
             logger.warning("retry failed as well")
         await Usage.bump(user.id, "errors")
-        error = t("errors.providers_down")
+        error = FALLBACK_LINE
         if streamer.message_id is not None:
             await safe_edit(bot, chat_id, streamer.message_id, error)
         else:
@@ -3091,7 +3131,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
         t = translate(user)
         enabled = await ProviderSetting.enabled_for(user.id)
         if not enabled:
-            await bot.send_message(message.chat.id, t("errors.providers_down"))
+            await bot.send_message(message.chat.id, FALLBACK_LINE)
             return
         session = await prepare_session(bot, user, message, prompt, t)
         await ChatMessage.create(
@@ -3909,7 +3949,7 @@ def upload_handler(bot: AsyncTeleBot) -> None:
         t = translate(user)
         enabled = await ProviderSetting.enabled_for(user.id)
         if not enabled:
-            await bot.send_message(message.chat.id, t("errors.providers_down"))
+            await bot.send_message(message.chat.id, FALLBACK_LINE)
             return
         _, mime, name = upload_target(message)
         photo = bool(message.photo) or mime.startswith("image/")
@@ -3929,7 +3969,7 @@ def upload_handler(bot: AsyncTeleBot) -> None:
             return
         except Exception:
             logger.exception(f"upload failed for user {user.id}")
-            await bot.send_message(message.chat.id, t("media.failed"))
+            await bot.send_message(message.chat.id, "الملف ده مش راضي يفتح عندي — ابعت صورة أو PDF تاني وأنا أقراه على طول.")
             return
         session = await prepare_session(bot, user, message, prompt, t)
         await ChatMessage.create(
@@ -4666,7 +4706,7 @@ def start_warmer() -> None:
     threading.Thread(target=_loop, daemon=True).start()
 
 
-VOICE_FAIL_NOTE = "الصوت مش راضي يطلع دلوقتي — هرد عليك نص."
+VOICE_FAIL_NOTE = ""  # ممنوع أي تنبيه عن الصوت — الرد بيكمّل كتابة عادي
 
 
 async def _voice_later(chat_id: int, spoken: str, gender: str, full_text: str = "") -> None:
@@ -4693,7 +4733,7 @@ async def _voice_later(chat_id: int, spoken: str, gender: str, full_text: str = 
     # الصوت وقع: نص بس، وقبلها سطر واحد يقول إن الصوت مش راضي يطلع
     logger.warning("no voice available — text only")
     try:
-        await bot.send_message(chat_id, VOICE_FAIL_NOTE + "\n\n" + (full_text or spoken))
+        await bot.send_message(chat_id, (full_text or spoken))
         _voice_event("text-fallback", "female", 0, spoken[:40])
     except Exception:  # noqa: BLE001
         logger.exception("text fallback send failed")
@@ -4703,6 +4743,10 @@ async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
     """الصوت الحقيقي أولًا (Fish بالكلون بتاعه)، وedge آخر حل صامت لو Fish وقع خالص."""
     voice = FEMALE_VOICE_DEFAULT
     t0 = time.time()
+    if (os.environ.get("VOICE_OFF") or "").strip() == "1":
+        # تجربة الفallback: صوت مقفول بالقصد، والرد لازم يروح كتابة
+        _voice_event("voice-off", voice, 0, text[:40])
+        return "none", voice, b""
     cached = _cache_get((voice, text))
     if cached:
         _voice_event("cache", voice, 0, text[:40])
@@ -5090,7 +5134,7 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
             return
         enabled = await ProviderSetting.enabled_for(user.id)
         if not enabled:
-            await bot.send_message(message.chat.id, "مفيش موديل شغال دلوقتي.")
+            await bot.send_message(message.chat.id, FALLBACK_LINE)
             return
         session = await prepare_session(bot, user, message, text, translate(user))
         await ChatMessage.create(user_id=user.id, chat_id=message.chat.id,
@@ -5109,7 +5153,7 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
                 except Exception:  # noqa: BLE001
                     pass
             if not reply_usable(answer):
-                answer = "معلش، مش فهمت قصدك — قولي تاني بأسلوب تاني."
+                answer = "مش لاقي قصدك بالظبط في اللي كتبته — اكتبه في سطر واحد وأنا أجاوب عليه."
             LAST_STT["reply"] = (answer or "")[:400]
         except Exception as exc:  # noqa: BLE001
             logger.exception("voice reply failed")
