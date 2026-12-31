@@ -41,6 +41,7 @@ except Exception:  # noqa: BLE001
     free_chain = None
 
 import onboard_boot  # noqa: E402  (يسجّل صفحات الأونبوردنج)
+import appbuild  # noqa: E402  — صفحات التطبيقات المولّدة /a/<slug>
 
 from flask import (Flask, abort, jsonify, request, send_file, redirect, session,
                    render_template_string, Response)
@@ -4641,3 +4642,9 @@ try:
     log("site pages registered")
 except Exception as exc:  # noqa: BLE001
     log(f"site pages register failed: {type(exc).__name__}: {exc}")
+
+try:
+    appbuild.register(app)
+    log("appbuild registered")
+except Exception as exc:  # noqa: BLE001
+    log(f"appbuild register failed: {type(exc).__name__}: {exc}")
