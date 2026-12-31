@@ -3113,7 +3113,7 @@ def queue_position(job_id: str) -> int:
     return 0
 
 
-VIDEO_ETA_TEXT = "تمام، بجهّز الفيديو وهبعتهولك هنا أول ما يخلص."
+VIDEO_ETA_TEXT = "تمام، بجهّز الفيديو."
 
 
 def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = None,

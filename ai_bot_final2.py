@@ -3257,7 +3257,7 @@ def _video_eta() -> str:
         from app import VIDEO_ETA_TEXT
         return VIDEO_ETA_TEXT
     except Exception:  # noqa: BLE001
-        return "تمام، بجهّز الفيديو دلوقتي — بياخد عادة ٢–٤ دقايق وهبعتهولك هنا أول ما يخلص."
+        return "تمام، بجهّز الفيديو."
 
 
 CAP_ASK = ("بتعرف تعمل ايه", "بتعرف تعمل إيه", "بتعرفي تعمل ايه", "بتعملي ايه", "بتعمل ايه",
@@ -7400,6 +7400,27 @@ _TOOLCALL_RE = re.compile(r"(action_input|\baction\s*:|\"action\"|```|\{\s*\")",
 
 _JSON_START_RE = re.compile(r"^\s*(?:```json|```|\{|\[)")
 
+# ممنوع أي ادعاء بحركة مش منفذة: «بجهز/هبعتلك/جاري التنفيذ». الفلتر ده بيلغي الجملة دي.
+_CLAIM_RE = re.compile(
+    r"(?:^|[\s،,])(?:بجهّ?ز|بتجهّ?ز|هجهّ?ز|جاري\s*(?:التجهيز|التنفيذ|الإرسال|التحضير)|"
+    r"هبعتلك|هبعتهالك|هبعتهولك|هبعتها\s*لك|هبعت\s*لك|في\s*الطريق\s*إليك|"
+    r"استنى\s*(?:لحظة|شوية)|ثواني\s*وهيبقى\s*جاهز)", re.I)
+_NO_CLAIM_FALLBACK = "تمام، قوليلي إيه اللي محتاجه بالظبط."
+
+
+def _strip_false_claims(text: str) -> str:
+    """يشيل أي جملة بتدّعي تجهيز أو إرسال حصل. لو مفيش كلام باقي بيرجّع رد محايد."""
+    if not text:
+        return text
+    kept = []
+    for sentence in re.split(r"(?<=[.!?؟\n])\s*", text):
+        if _CLAIM_RE.search(sentence):
+            continue
+        if sentence.strip():
+            kept.append(sentence.strip())
+    out = " ".join(kept).strip()
+    return out or _NO_CLAIM_FALLBACK
+
 
 def _salvage_json(text: str) -> str:
     """لو الرد JSON فيه حقل كلام، ناخد الكلام؛ وإلا فاضي (مفيش إرسال)."""
@@ -7428,13 +7449,13 @@ def _clean_out(text: str) -> str:
         # رد أداة/JSON: نجرّب نستخرج كلام مفهوم، وإلا مفيش إرسال خالص
         salvaged = _salvage_json(text)
         if salvaged:
-            return salvaged
+            return _strip_false_claims(salvaged)
         return ""
     if not _TOOLCALL_RE.search(text):
-        return text
+        return _strip_false_claims(text)
     kept = []
     for line in text.splitlines():
         if _TOOLCALL_RE.search(line):
             continue
         kept.append(line)
-    return "\n".join(kept).strip()
+    return _strip_false_claims("\n".join(kept).strip())
