@@ -4231,12 +4231,24 @@ class _SimMsg:
         return True
 
 
+SIM_MEDIA_DIR = os.path.join(tempfile.gettempdir(), "zakai_sim_media")
+
+
 def _input_size(obj) -> int:
     try:
         if obj is None:
             return 0
         if isinstance(obj, (bytes, bytearray)):
             return len(obj)
+        if hasattr(obj, "read") and not isinstance(obj, str):
+            try:
+                pos = obj.tell() if hasattr(obj, "tell") else None
+                blob = obj.read()
+                if pos is not None and hasattr(obj, "seek"):
+                    obj.seek(pos)
+                return len(blob or b"")
+            except Exception:  # noqa: BLE001
+                return 0
         if isinstance(obj, str):
             return os.path.getsize(obj) if os.path.exists(obj) else 0
         for attr in ("file", "data", "input_file", "media"):
@@ -4289,6 +4301,27 @@ def _make_sim_wrapper(name: str, orig):
             rec["caption"] = str(kwargs.get("caption") or "")[:300]
             rec["duration"] = kwargs.get("duration")
             rec["file"] = f if isinstance(f, str) else type(f).__name__
+            try:
+                os.makedirs(SIM_MEDIA_DIR, exist_ok=True)
+                ext = {"send_video": "mp4", "send_photo": "jpg", "send_document": "bin",
+                       "send_animation": "mp4", "send_audio": "mp3", "send_voice": "ogg"}.get(name, "bin")
+                dest = os.path.join(SIM_MEDIA_DIR, "%d-%d.%s" % (_now_ms(), os.getpid(), ext))
+                if isinstance(f, str) and os.path.exists(f):
+                    import shutil as _sh  # noqa: PLC0415
+                    _sh.copyfile(f, dest)
+                elif hasattr(f, "read"):
+                    pos = f.tell() if hasattr(f, "tell") else None
+                    blob = f.read()
+                    if pos is not None and hasattr(f, "seek"):
+                        f.seek(pos)
+                    with open(dest, "wb") as fh:
+                        fh.write(blob or b"")
+                    rec["bytes"] = len(blob or b"")
+                if os.path.exists(dest):
+                    rec["saved"] = os.path.basename(dest)
+                    rec["saved_bytes"] = os.path.getsize(dest)
+            except Exception as exc:  # noqa: BLE001
+                rec["save_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:120])
         _sim_add(rec)
         return _SimMsg(chat, message_id=1)
 
@@ -4367,6 +4400,17 @@ def api_selftest_say_events():
     events = _sim_read(int(since) if since.isdigit() else 0)
     return jsonify(ok=True, count=len(events), running=SIM["running"],
                    installed=SIM["installed"], events=events)
+
+
+@app.get("/api/selftest/say/media/<name>")
+@require_api_key
+def api_selftest_say_media(name: str):
+    """تنزيل آخر ميديا اتسجلت في اختبار البوت (فيديو/صورة) عشان تتحقق منها."""
+    safe = os.path.basename(name)
+    path = os.path.join(SIM_MEDIA_DIR, safe)
+    if not os.path.exists(path):
+        return jsonify(ok=False, error="مفيش ملف بالاسم ده"), 404
+    return send_file(path, as_attachment=True, download_name=safe)
 
 
 @app.get("/api/selftest/video")
