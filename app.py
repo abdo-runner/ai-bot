@@ -2428,6 +2428,16 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
     import time as _time
     job = VIDEO_JOBS[job_id]
     log(f"video worker start {job_id} topic={topic[:40]!r} chat={chat_id}")
+    # جوبات قديمة راجعة من الاستعادة بتعمل حلقة أعطال (OOM) — بنسيبها تمشي
+    try:
+        _age = time.time() - float(job.get("started") or time.time())
+    except Exception:  # noqa: BLE001
+        _age = 0.0
+    if _age > 900:
+        job.update(status="error", error="stale job")
+        log(f"video job {job_id} stale ({int(_age)}s) — skipped")
+        _log_job("video", topic, "failed", "stale")
+        return
     # المسار الأول: لقطات حقيقية من BigModel CogVideoX في نفس العملية (لو المفتاح موجود).
     # لو فشل، بنرجع للرندر الخارجي بهدوء — من غير أي رسالة خطأ للمستخدم.
     try:
