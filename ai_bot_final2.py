@@ -3482,7 +3482,11 @@ def chat_command(bot: AsyncTeleBot) -> None:
                                    OVERRIDE_REFUSE if looks_arabic(prompt) else OVERRIDE_REFUSE_EN)
             return
         _tmark("guards", _t0, _cid)
-        _img_subject = _image_request(prompt)
+        try:
+            _img_subject = _image_request(prompt)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("image intent check failed: %s", type(exc).__name__)
+            _img_subject = None
         _uid_now = int(message.from_user.id)
         if _img_subject is None:
             _waiting = _img_pending_take(_uid_now)
@@ -3506,6 +3510,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
         if _img_subject is not None:
             _subject = _img_subject.strip()
             _IMG_LAST_SUBJECT[_uid_now] = {"subject": _subject, "at": time.time()}
+            logger.info("image request accepted: subject=%r", _subject[:120])
             try:
                 await bot.send_chat_action(message.chat.id, "upload_photo")
                 raw = await generate_image(_subject, width=1024, height=1024)
