@@ -2574,6 +2574,24 @@ def _image_request(prompt: str) -> str | None:
     return subject
 
 
+_IMG_PENDING: dict = {}
+
+
+def _img_pending_set(uid: int, extra: str = "") -> None:
+    _IMG_PENDING[int(uid)] = (time.time(), extra)
+
+
+def _img_pending_take(uid: int, ttl: int = 900) -> str | None:
+    hit = _IMG_PENDING.get(int(uid))
+    if not hit:
+        return None
+    if time.time() - hit[0] > ttl:
+        _IMG_PENDING.pop(int(uid), None)
+        return None
+    _IMG_PENDING.pop(int(uid), None)
+    return hit[1] or ""
+
+
 def _looks_build(text: str) -> bool:
     """طلب بناء/برمجة: ده اللي بياخد الموديل الأقوى، مش الدردشة العادية."""
     low = (text or "").lower()
@@ -3433,8 +3451,22 @@ def chat_command(bot: AsyncTeleBot) -> None:
             return
         _tmark("guards", _t0, _cid)
         _img_subject = _image_request(prompt)
+        _uid_now = int(message.from_user.id)
+        if _img_subject is None:
+            _waiting = _img_pending_take(_uid_now)
+            if _waiting is not None and prompt.strip():
+                _img_subject = prompt.strip()
+        if _img_subject is not None and not _img_subject.strip():
+            # طلب صورة من غير موضوع: سؤال واحد قصير، والإجابة اللي بعدها تكمّل التوليد
+            _img_pending_set(_uid_now)
+            try:
+                await bot.send_message(message.chat.id, "الصورة عن إيه؟")
+            except Exception:  # noqa: BLE001
+                pass
+            _tmark("image_ask", _t0, _cid)
+            return
         if _img_subject is not None:
-            _subject = _img_subject.strip() or "منظر جميل لمصر القديمة والقاهرة التاريخية وقت الغروب"
+            _subject = _img_subject.strip()
             try:
                 await bot.send_chat_action(message.chat.id, "upload_photo")
                 raw = await generate_image(_subject, width=1024, height=1024)
