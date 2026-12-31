@@ -61,6 +61,8 @@ jobs:
             printf '%s' "$HTML_B64" | base64 -d > www/index.html
           elif [ -n "$HTML_URL" ]; then
             curl -fsSL "$HTML_URL" -o www/index.html
+          elif [ -f apk_default.html ]; then
+            cp apk_default.html www/index.html
           fi
           test -s www/index.html
 
