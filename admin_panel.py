@@ -282,6 +282,12 @@ def admin_link() -> str:
 _CACHE: dict = {}
 
 
+def _esc(value) -> str:
+    """تهريب HTML بسيط لرسم الأرقام من السيرفر."""
+    return (str("" if value is None else value).replace("&", "&amp;")
+            .replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
+
+
 def _cached(key: str, ttl: int, fn):
     """كاش بسيط في الميموري — اللوحة بتتفتح كتير والأرقام مش بتتغير كل ثانية."""
     now = time.time()
@@ -439,8 +445,8 @@ img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px s
 <button data-t="data">البيانات والنسخ</button>
 </nav>
 <main>
-<section id="ov" class="on"><h2>نظرة عامة</h2><div class="grid" id="kpis"></div>
-<div class="card"><h2>حالة الخدمة</h2><div id="health" class="mut">…</div></div></section>
+<section id="ov" class="on"><h2>نظرة عامة</h2><div class="grid" id="kpis">{{ kpis_html|safe }}</div>
+<div class="card"><h2>حالة الخدمة</h2><div id="health" class="mut">{{ health_html|safe }}</div></div></section>
 
 <section id="pay"><h2>المدفوعات</h2>
 <div class="card mut">مفيش أي حاجة بتتفتح غير لما تدوس «تأكيد». الرفض بيسيب الحساب زي ما هو.</div>
@@ -548,7 +554,7 @@ async function loadOverview(){try{const d=await api('/admin/api/overview');
  ['إحالات',k.referrals],['رسائل بوت',k.messages]
 ].map(x=>'<div class="kpi"><span>'+esc(x[0])+'</span><b>'+esc(x[1])+'</b></div>').join('');
  document.querySelector('#health').innerHTML=d.health.map(x=>'<div>'+x+'</div>').join('')
- +'<pre>'+esc(JSON.stringify(d.counts,null,1))+'</pre>'}catch(e){document.querySelector('#health').textContent=e.message}}
+ +'<pre>'+esc(JSON.stringify(d.counts,null,1))+'</pre>'}catch(e){const h=document.querySelector('#health');if(!h.textContent.trim()||h.textContent.trim()==='…'){h.textContent=e.message}else{h.insertAdjacentHTML('beforeend','<div class="mut">تحديث فشل: '+esc(e.message)+'</div>')}}}
 
 async function loadPayments(){try{const d=await api('/admin/api/payments');
  const rows=(d.payments||[]).map(p=>'<tr><td>#'+p.id+'</td><td>'+esc(p.email)+'</td><td>'+esc(p.method_label||p.method)+
@@ -661,7 +667,13 @@ def register(app) -> None:
             r1 = client.get("/admin?t=" + tok)
             out["panel"] = r1.status_code
             out["panel_len"] = len(r1.data or b"")
-            out["has_tabs"] = b'id="tabs"' in (r1.data or b"")
+            body = r1.data or b""
+            out["has_tabs"] = b'id="tabs"' in body
+            out["kpis_in_html"] = body.count(b'class="kpi"')
+            out["health_in_html"] = body.count(b'id="health"')
+            import re as _re  # noqa: PLC0415
+            m = _re.search(rb'<div class="kpi"><span>[^<]*</span><b>[^<]*</b>', body)
+            out["first_kpi"] = m.group(0).decode("utf-8", "ignore") if m else ""
             r2 = client.get("/admin/api/overview?t=" + tok)
             out["overview"] = r2.status_code
             out["overview_len"] = len(r2.data or b"")
@@ -698,8 +710,26 @@ def register(app) -> None:
     @app.get("/admin")
     @require_admin
     def admin_panel():
+        kpis_html = ""
+        health_html = ""
+        try:
+            data = _overview_payload().get_json() or {}
+            k = data.get("kpis") or {}
+            items = [("المستخدمين", k.get("users")), ("قنوات", k.get("channels")),
+                     ("فيديوهات النهاردة", k.get("videos_today")),
+                     ("مدفوعات معلّقة", k.get("pending")),
+                     ("مدفوعات مؤكدة", k.get("approved")),
+                     ("إجمالي التحصيل", "$%s" % float(k.get("total_usd") or 0)),
+                     ("إحالات", k.get("referrals")), ("رسائل بوت", k.get("messages"))]
+            kpis_html = "".join(
+                '<div class="kpi"><span>%s</span><b>%s</b></div>' % (_esc(a), _esc(b))
+                for a, b in items)
+            health_html = "".join("<div>%s</div>" % h for h in (data.get("health") or []))
+        except Exception as exc:  # noqa: BLE001
+            health_html = "<div>مقدرتش أقرأ الأرقام: %s</div>" % _esc(type(exc).__name__)
         return render_template_string(PANEL_PAGE, csrf=_csrf(),
-                                      tok=(request.args.get("t") or ""))
+                                      tok=(request.args.get("t") or ""),
+                                      kpis_html=kpis_html, health_html=health_html)
 
     # ------------------------------------------------------------- overview
     @app.get("/admin/api/overview")
