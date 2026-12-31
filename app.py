@@ -1069,10 +1069,13 @@ def _channel_fast_path(bot, ai, msg: dict) -> bool:
     loop = _holder["loop"]
     uid = int(frm["id"])
     if plat == "telegram":
-        try:
-            m_obj = ai.Message.de_json(msg)
-        except Exception:  # noqa: BLE001
-            m_obj = None
+        m_obj = None
+        for _args in ((msg, bot), (msg,)):
+            try:
+                m_obj = ai.Message.de_json(*_args)
+                break
+            except Exception:  # noqa: BLE001
+                m_obj = None
         if m_obj is not None:
             asyncio.run_coroutine_threadsafe(
                 ai.channel_setup_reply(bot, m_obj, uid), loop).result(timeout=60)
@@ -1118,8 +1121,10 @@ def hook(secret: str):
         if _channel_fast_path(bot, ai, msg):
             STATE["updates"] += 1
             return "", 200
-    except Exception:  # noqa: BLE001
-        app.logger.exception("channel fast path failed")
+    except Exception as _exc:  # noqa: BLE001
+        app.logger.error("channel fast path failed: %s: %s",
+                         type(_exc).__name__, str(_exc)[:200])
+        app.logger.exception("channel fast path traceback")
     STATE["updates"] += 1
     STATE["last_update_id"] = payload.get("update_id")
     STATE["last_update_at"] = int(time.time())
@@ -4565,8 +4570,10 @@ def api_selftest_say():
         if _channel_fast_path(bot, _holder["ai"], payload_pre.get("message") or {}):
             return jsonify(ok=True, ms=0, error="", chat_id=payload_pre.get("message", {}).get("chat", {}).get("id"),
                            installed=SIM["installed"], events=_sim_read(0))
-    except Exception:  # noqa: BLE001
-        app.logger.exception("sim channel fast path failed")
+    except Exception as _exc:  # noqa: BLE001
+        app.logger.error("sim channel fast path failed: %s: %s",
+                         type(_exc).__name__, str(_exc)[:200])
+        app.logger.exception("sim channel fast path traceback")
     payload = {"update_id": int(time.time()) % 2147483000,
                "message": {"message_id": 1, "date": int(time.time()),
                            "chat": {"id": uid, "type": "private", "first_name": "Test"},
