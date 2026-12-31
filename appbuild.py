@@ -247,6 +247,16 @@ def register(app) -> None:
         spec = make_spec(intent, values, topic, "ar")
         if intent == "doc":
             spec = fill_doc(spec)
+        else:
+            # محتوى حقيقي من الموديل — من غيره الموقع بيطلع قالب فاضي
+            try:
+                import asyncio as _aio  # noqa: PLC0415
+                import app as _app  # noqa: PLC0415
+                _loop = (_app._holder or {}).get("loop")
+                if _loop is not None:
+                    spec = _aio.run_coroutine_threadsafe(enrich(spec), _loop).result(timeout=40)
+            except Exception as exc:  # noqa: BLE001
+                _note("studio enrich failed: %s: %s" % (type(exc).__name__, str(exc)[:140]))
         html_text, meta = build(spec)
         stored = _store_sync(spec["slug"], html_text, meta)
         return jsonify(ok=bool(stored), url="/a/" + spec["slug"], slug=spec["slug"],
