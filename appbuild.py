@@ -182,6 +182,14 @@ def register(app) -> None:
         resp.headers["X-Robots-Tag"] = "noindex"
         return resp
 
+    @app.route("/a/<slug>/preview.png", methods=["GET"])
+    def _appbuild_preview(slug):
+        from flask import send_file  # noqa: PLC0415
+        path = preview_png(slug)
+        if not path:
+            return jsonify(ok=False, error="مفيش حاجة بالرابط ده"), 404
+        return send_file(path, mimetype="image/png", max_age=60)
+
     @app.route("/a/<slug>/edit", methods=["POST"])
     def _appbuild_edit(slug):
         """تعديل على نفس اللينك: HTML الحالي + الطلب → HTML معدّل → publish → فحص 200."""
@@ -1646,6 +1654,91 @@ ul{padding-inline-start:22px}
 .meta{font-size:12px;color:#8a93a3;margin-top:34px;border-top:1px solid #eef0f5;padding-top:12px}
 @media print{body{background:#fff;padding:0}.sheet{box-shadow:none;border-radius:0;padding:0}}
 """
+
+
+def _plain(fragment: str) -> str:
+    txt = re.sub(r"<[^>]+>", " ", fragment or "")
+    return re.sub(r"\s+", " ", _html.unescape(txt)).strip()
+
+
+def preview_png(slug: str) -> str:
+    """صورة معاينة من بيانات الموقع نفسه: الاسم + اللون + الهيرو + أول ٣ أقسام."""
+    rec = fetch(slug)
+    if not rec or rec is KV_DOWN:
+        return ""
+    page = rec.get("html") or ""
+    meta = rec.get("meta") or {}
+    title = _plain((re.search(r"<title>(.*?)</title>", page, re.S) or [None, ""])[1]) \
+        or str(meta.get("title") or slug)
+    hero = _plain((re.search(r"<h1[^>]*>(.*?)</h1>", page, re.S) or [None, ""])[1]) or title
+    acc = (re.search(r"--acc:\s*(#[0-9a-fA-F]{3,8})", page) or [None, "#4f46e5"])[1]
+    subs = [_plain(x) for x in re.findall(r"<h3[^>]*>(.*?)</h3>", page, re.S)][:3]
+    try:
+        from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415
+        import arabic_reshaper  # noqa: PLC0415
+        from bidi.algorithm import get_display  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return ""
+    font_path = ""
+    for cand in (os.environ.get("ZK_FONT") or "",
+                 os.path.join(os.path.dirname(os.path.abspath(__file__)), "NotoNaskhArabic.ttf"),
+                 "/tmp/NotoNaskhArabic.ttf", "/app/NotoNaskhArabic.ttf"):
+        if cand and os.path.exists(cand):
+            font_path = cand
+            break
+    if not font_path:
+        try:
+            import urllib.request  # noqa: PLC0415
+            font_path = "/tmp/NotoNaskhArabic.ttf"
+            urllib.request.urlretrieve(
+                "https://github.com/google/fonts/raw/main/ofl/notonaskharabic/"
+                "NotoNaskhArabic%5Bwght%5D.ttf", font_path)
+        except Exception:  # noqa: BLE001
+            font_path = ""
+    def shape(t: str) -> str:
+        try:
+            return get_display(arabic_reshaper.reshape(t))
+        except Exception:  # noqa: BLE001
+            return t
+    def col(hexv: str):
+        h = hexv.lstrip("#")
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        try:
+            return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+        except Exception:  # noqa: BLE001
+            return (79, 70, 229)
+    W, H = 900, 1100
+    img = Image.new("RGB", (W, H), (12, 15, 30))
+    d = ImageDraw.Draw(img)
+    accent = col(acc)
+    d.rectangle([0, 0, W, 10], fill=accent)
+    def font(sz):
+        if font_path:
+            try:
+                return ImageFont.truetype(font_path, sz)
+            except Exception:  # noqa: BLE001
+                pass
+        return ImageFont.load_default()
+    y = 70
+    d.text((W - 50, y), shape(title)[:60], font=font(46), fill=(255, 255, 255), anchor="ra")
+    y += 90
+    for i in range(0, len(hero), 42):
+        d.text((W - 50, y), shape(hero[i:i + 42]), font=font(34), fill=(210, 214, 235), anchor="ra")
+        y += 50
+    y += 30
+    d.rectangle([60, y, W - 60, y + 3], fill=accent)
+    y += 40
+    for s in subs:
+        d.ellipse([W - 62, y + 12, W - 46, y + 28], fill=accent)
+        d.text((W - 80, y), shape(s)[:56], font=font(28), fill=(235, 237, 245), anchor="ra")
+        y += 56
+    y += 20
+    d.text((W - 50, H - 70), shape("معاينة — " + str(slug)), font=font(22),
+           fill=(120, 126, 150), anchor="ra")
+    out = os.path.join("/tmp", "preview_%s.png" % re.sub(r"[^a-z0-9]", "", slug.lower())[:24])
+    img.save(out, "PNG")
+    return out
 
 
 def build_doc(spec: dict) -> str:
