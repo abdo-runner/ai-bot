@@ -3166,6 +3166,24 @@ def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = N
                       VIDEO_ETA_TEXT)
         except Exception as exc:  # noqa: BLE001
             log(f"start notice failed: {type(exc).__name__}: {exc}")
+
+    def _ensure_dispatched() -> None:
+        """لو الـworker ماسكش الجوب في ٤ ثواني، بنبعته بنفسنا — الطلب ما يعلّقش في الطابور."""
+        for _ in range(12):
+            time.sleep(0.5)
+            job = VIDEO_JOBS.get(job_id) or {}
+            if str(job.get("status") or "") not in ("queued", ""):
+                return
+        log("dispatch watchdog: enqueueing %s directly" % job_id)
+        try:
+            _remote_enqueue(job_id, topic, chat_id, kind)
+        except Exception as exc:  # noqa: BLE001
+            log(f"watchdog enqueue failed: {type(exc).__name__}: {exc}")
+
+    try:
+        threading.Thread(target=_ensure_dispatched, daemon=True).start()
+    except Exception:  # noqa: BLE001
+        pass
     return job_id
 
 
@@ -4345,14 +4363,22 @@ def _install_sim_capture(bot) -> None:
                  "edit_message_text", "edit_message_reply_markup", "delete_message",
                  "answer_callback_query", "send_message_draft")
         done = 0
+        cls = type(bot)
         for name in names:
-            orig = getattr(bot, name, None)
-            if orig is None:
+            orig = getattr(cls, name, None) or getattr(bot, name, None)
+            if orig is None or getattr(orig, "_sim_wrapped", False):
                 continue
-            setattr(bot, name, _make_sim_wrapper(name, orig))
+            wrapper = _make_sim_wrapper(name, orig)
+            try:
+                wrapper._sim_wrapped = True
+            except Exception:  # noqa: BLE001
+                pass
+            # على الكلاس: أي نسخة من البوت بتتعترض، مش النسخة اللي اتظبطت بس
+            setattr(cls, name, wrapper)
             done += 1
         SIM["installed"] = True
-        log("sim capture installed on %d methods (chat %s)" % (done, SIM_CHAT_ID))
+        log("sim capture installed on %s.%d methods (chat %s)"
+            % (cls.__name__, done, SIM_CHAT_ID))
     except Exception as exc:  # noqa: BLE001
         log("sim capture failed: %s: %s" % (type(exc).__name__, exc))
 
