@@ -329,6 +329,7 @@ def _boot() -> None:
             pass
         bot = ai.initialize()
         _holder["bot"] = bot
+        _install_sim_capture(bot)
 
         # توافق: واجهات الـdrafts الجديدة مش موثوقة هنا، بنعطّلها عشان الملف يرجع
         # لطريقة الرسالة العادية بدل ما يعلّق.
@@ -343,6 +344,14 @@ def _boot() -> None:
                 log("disabled " + name)
 
         loop.run_until_complete(ai.setup(ai.global_config["database"]))
+
+        # تسخين كاش القنوات قبل أول مستخدم — قراءة قاعدة البيانات كانت بتاخد ١٥ ثانية
+        try:
+            threading.Thread(target=lambda: getattr(ai, "must_join_channels", lambda: None)(),
+                             daemon=True).start()
+            log("join channels cache primed")
+        except Exception as exc:  # noqa: BLE001
+            log(f"join prime failed: {type(exc).__name__}: {exc}")
 
         # لوحة الأدمن: جداول/أعمدة جديدة + نسخة احتياطية قبل أي تغيير في المخطط.
         try:
@@ -3112,7 +3121,7 @@ def queue_position(job_id: str) -> int:
     return 0
 
 
-VIDEO_ETA_TEXT = "تمام، بجهّز الفيديو وهبعتهولك هنا أول ما يخلص."
+VIDEO_ETA_TEXT = "تمام، بجهّز الفيديو."
 
 
 def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = None,
@@ -3157,6 +3166,24 @@ def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = N
                       VIDEO_ETA_TEXT)
         except Exception as exc:  # noqa: BLE001
             log(f"start notice failed: {type(exc).__name__}: {exc}")
+
+    def _ensure_dispatched() -> None:
+        """لو الـworker ماسكش الجوب في ٤ ثواني، بنبعته بنفسنا — الطلب ما يعلّقش في الطابور."""
+        for _ in range(12):
+            time.sleep(0.5)
+            job = VIDEO_JOBS.get(job_id) or {}
+            if str(job.get("status") or "") not in ("queued", ""):
+                return
+        log("dispatch watchdog: enqueueing %s directly" % job_id)
+        try:
+            _remote_enqueue(job_id, topic, chat_id, kind)
+        except Exception as exc:  # noqa: BLE001
+            log(f"watchdog enqueue failed: {type(exc).__name__}: {exc}")
+
+    try:
+        threading.Thread(target=_ensure_dispatched, daemon=True).start()
+    except Exception:  # noqa: BLE001
+        pass
     return job_id
 
 
@@ -3940,6 +3967,75 @@ SELFTEST_IMAGE_PATH = "/tmp/zakai_selftest_image.bin"
 SELFTEST_IMAGE_INFO: dict = {}
 
 
+@app.get("/api/selftest/files/<kind>")
+@require_api_key
+def api_selftest_file_download(kind: str):
+    """بيرجّع الملف اللي اتبني في /api/selftest/files عشان يفتح ويتشاف."""
+    path = os.path.join("/tmp", "selftest_file_" + "".join(ch for ch in kind if ch.isalnum()))
+    if not os.path.exists(path):
+        return jsonify(ok=False, error="مفيش ملف — نادي /api/selftest/files الأول"), 404
+    mimes = {"pdf": "application/pdf",
+             "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+             "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+             "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+             "txt": "text/plain; charset=utf-8", "csv": "text/csv; charset=utf-8",
+             "html": "text/html; charset=utf-8", "python": "text/x-python; charset=utf-8"}
+    return send_file(path, mimetype=mimes.get(kind, "application/octet-stream"),
+                     as_attachment=True, download_name="selftest." + kind)
+
+
+@app.get("/api/selftest/files")
+@require_api_key
+def api_selftest_files():
+    """بيبني كل أنواع الملفات على السيرفر ويرجّع الأحجام — دليل حقيقي مش كلام."""
+    topic = (request.args.get("t") or "خطة تسويق لمحل ملابس نسائية في القاهرة").strip()
+    out = []
+    try:
+        import files_make as _fm  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="import: %s: %s" % (type(exc).__name__, str(exc)[:160])), 200
+    def _make_py(spec):
+        title = (spec.get("title") or "app").strip()
+        slug = "".join(ch for ch in title if ch.isalnum() or ch in "-_")[:24] or "app"
+        code = ("#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n"
+                "# ملف مولّد لـ: %s\n\n"
+                "def main() -> None:\n"
+                "    print(\"أهلاً بيك\")\n\n\n"
+                "if __name__ == \"__main__\":\n    main()\n" % title)
+        return code.encode("utf-8"), slug + ".py"
+
+    makers = [("pdf", getattr(_fm, "make_pdf", None)),
+              ("docx", getattr(_fm, "make_docx", None)),
+              ("xlsx", getattr(_fm, "make_xlsx", None)),
+              ("pptx", getattr(_fm, "make_pptx", None)),
+              ("txt", getattr(_fm, "make_txt", None)),
+              ("csv", getattr(_fm, "make_csv", None)),
+              ("html", getattr(_fm, "make_html_doc", None)),
+              ("python", _make_py)]
+    for kind, fn in makers:
+        started = time.time()
+        if fn is None:
+            out.append({"kind": kind, "ok": False, "error": "missing function"})
+            continue
+        try:
+            spec = _fm.build_plan(topic, topic[:40])
+            body, name = fn(spec)
+            if body:
+                try:
+                    with open(os.path.join("/tmp", "selftest_file_" + kind), "wb") as fh:
+                        fh.write(body)
+                except OSError:
+                    pass
+            out.append({"kind": kind, "ok": bool(body), "bytes": len(body or b""),
+                        "name": name, "ms": int((time.time() - started) * 1000),
+                        "head": (body or b"")[:120].decode("utf-8", "ignore")})
+        except Exception as exc:  # noqa: BLE001
+            out.append({"kind": kind, "ok": False,
+                        "error": "%s: %s" % (type(exc).__name__, str(exc)[:160]),
+                        "ms": int((time.time() - started) * 1000)})
+    return jsonify(ok=all(item.get("ok") for item in out), files=out)
+
+
 @app.get("/api/selftest/guard")
 @require_api_key
 def api_selftest_guard():
@@ -4010,6 +4106,617 @@ def api_selftest_image_last():
     if not os.path.exists(SELFTEST_IMAGE_PATH):
         return jsonify(ok=False, error="مفيش صورة من آخر اختبار"), 404
     return send_file(SELFTEST_IMAGE_PATH, mimetype="image/jpeg")
+
+
+MODEL_TEST_PROMPTS = (
+    ("logic", "لو ٣ قطط بيخلصوا ٣ علب تونة في ٣ دقايق، ١٠٠ قطة هيخلصوا كام علبة في ١٠٠ دقيقة؟"),
+    ("math", "احسب ١٧٪ من ٢٤٨٠ جنيه وقول الناتج بالخطوات."),
+    ("open", "اشرح في ٣ سطور ليه السما زرقا."),
+    ("style", "اكتب رسالة اعتذار قصيرة بالعامية المصرية لعميل اتأخرت طلبيته يومين."),
+    ("compare", "قارن بين فتح فرع جديد وزيادة الإنتاج، ٣ نقط لكل اختيار."),
+)
+
+
+def _model_probe(model: str, prompt: str) -> dict:
+    """يقيس زمن أول توكن والزمن الكلي لموديل واحد على برومبت واحد (streaming)."""
+    if not GOOGLE_KEY:
+        return {"ok": False, "model": model, "error": "GOOGLE_API_KEY مش موجود"}
+    url = ("https://generativelanguage.googleapis.com/v1beta/models/%s"
+           ":streamGenerateContent?alt=sse&key=%s" % (model, GOOGLE_KEY))
+    body = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode()
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    t0 = time.time()
+    ttft = None
+    out = []
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                chunk = line[5:].strip()
+                if not chunk or chunk == "[DONE]":
+                    continue
+                if ttft is None:
+                    ttft = int((time.time() - t0) * 1000)
+                try:
+                    data = json.loads(chunk)
+                except Exception:  # noqa: BLE001
+                    continue
+                for cand in (data.get("candidates") or []):
+                    for part in (((cand.get("content") or {}).get("parts")) or []):
+                        piece = part.get("text") or ""
+                        if piece:
+                            out.append(piece)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "model": model, "ttft_ms": ttft,
+                "total_ms": int((time.time() - t0) * 1000),
+                "error": "%s: %s" % (type(exc).__name__, exc)[:200]}
+    text = "".join(out).strip()
+    return {"ok": bool(text), "model": model, "ttft_ms": ttft,
+            "total_ms": int((time.time() - t0) * 1000), "chars": len(text),
+            "text": text[:700]}
+
+
+@app.get("/api/selftest/model")
+@require_api_key
+def api_selftest_model():
+    """?m=model1,model2 — يجرب كل موديل على ٥ برومبتات مصرية ويرجّع الأزمنة والردود."""
+    models = [m.strip() for m in (request.args.get("m") or "").split(",") if m.strip()]
+    if not models:
+        return jsonify(ok=False, error="حدد موديل أو أكتر في m"), 400
+    only = (request.args.get("case") or "").strip()
+    rows = []
+    for model in models[:4]:
+        cases = []
+        for name, prompt in MODEL_TEST_PROMPTS:
+            if only and name != only:
+                continue
+            res = _model_probe(model, prompt)
+            res["case"] = name
+            res["prompt"] = prompt
+            cases.append(res)
+        ok_count = sum(1 for c in cases if c.get("ok"))
+        ttfts = [c["ttft_ms"] for c in cases if c.get("ttft_ms")]
+        rows.append({"model": model, "ok": ok_count, "total": len(cases),
+                     "ttft_avg_ms": int(sum(ttfts) / len(ttfts)) if ttfts else None,
+                     "cases": cases})
+    return jsonify(ok=True, results=rows)
+
+
+SIM_CHAT_ID = int(os.environ.get("SIM_CHAT_ID", "999000111") or 0)
+SIM: dict = {"events": [], "installed": False, "running": False}
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+SIM_FILE = os.path.join(tempfile.gettempdir(), "zakai_sim_events.jsonl")
+
+
+def _sim_add(rec: dict) -> None:
+    """يسجّل الحدث في الذاكرة وفي ملف مشترك — عشان كل الـworkers يشوفوا نفس التسجيل."""
+    rec.setdefault("at", _now_ms())
+    rec.setdefault("pid", os.getpid())
+    SIM["events"].append(rec)
+    if len(SIM["events"]) > 300:
+        del SIM["events"][:150]
+    try:
+        with open(SIM_FILE, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _sim_clear() -> None:
+    SIM["events"] = []
+    try:
+        open(SIM_FILE, "w", encoding="utf-8").close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _sim_read(since: int = 0) -> list:
+    out = []
+    try:
+        with open(SIM_FILE, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                if int(rec.get("at") or 0) > since:
+                    out.append(rec)
+    except Exception:  # noqa: BLE001
+        pass
+    return out[-300:]
+
+
+class _SimMsg:
+    """رسالة وهمية بترجع من طبقة الإرسال وقت الاختبار — من غير أي اتصال بتليجرام."""
+
+    def __init__(self, chat_id, message_id: int = 1):
+        self.chat = type("SimChat", (), {"id": chat_id, "type": "private"})()
+        self.message_id = message_id
+        self.text = ""
+
+    async def edit_text(self, text, **kw):
+        _sim_add({"kind": "edit_text", "text": str(text)[:1500]})
+        self.text = str(text)
+        return self
+
+    async def edit_reply_markup(self, **kw):
+        return self
+
+    async def delete(self):
+        _sim_add({"kind": "delete"})
+        return True
+
+
+SIM_MEDIA_DIR = os.path.join(tempfile.gettempdir(), "zakai_sim_media")
+
+
+def _input_size(obj) -> int:
+    try:
+        if obj is None:
+            return 0
+        if isinstance(obj, (bytes, bytearray)):
+            return len(obj)
+        if hasattr(obj, "read") and not isinstance(obj, str):
+            try:
+                pos = obj.tell() if hasattr(obj, "tell") else None
+                blob = obj.read()
+                if pos is not None and hasattr(obj, "seek"):
+                    obj.seek(pos)
+                return len(blob or b"")
+            except Exception:  # noqa: BLE001
+                return 0
+        if isinstance(obj, str):
+            return os.path.getsize(obj) if os.path.exists(obj) else 0
+        for attr in ("file", "data", "input_file", "media"):
+            val = getattr(obj, attr, None)
+            if val is None:
+                continue
+            if isinstance(val, (bytes, bytearray)):
+                return len(val)
+            if isinstance(val, str) and os.path.exists(val):
+                return os.path.getsize(val)
+            if hasattr(val, "read"):
+                try:
+                    pos = val.tell() if hasattr(val, "tell") else None
+                    blob = val.read()
+                    if pos is not None and hasattr(val, "seek"):
+                        val.seek(pos)
+                    return len(blob or b"")
+                except Exception:  # noqa: BLE001
+                    return 0
+    except Exception:  # noqa: BLE001
+        return 0
+    return 0
+
+
+def _is_sim_chat(chat) -> bool:
+    return str(chat or "").startswith("999000")
+
+
+def _make_sim_wrapper(name: str, orig):
+    async def wrapper(*args, **kwargs):
+        chat = kwargs.get("chat_id")
+        if chat is None and args:
+            # edit_message_text(text, chat_id, message_id) — الشات هو الوسيط التاني مش الأول
+            chat = args[1] if (name == "edit_message_text" and len(args) > 1) else args[0]
+        if not _is_sim_chat(chat):
+            return await orig(*args, **kwargs)
+        rec = {"at": _now_ms(), "kind": name}
+        if name in ("send_message", "edit_message_text"):
+            txt = kwargs.get("text")
+            if txt is None and len(args) > 1:
+                txt = args[1]
+            rec["text"] = str(txt)[:1500]
+            rec["len"] = len(str(txt or ""))
+        elif name in ("send_photo", "send_video", "send_document", "send_animation",
+                      "send_audio", "send_voice"):
+            key = name.split("_", 1)[1]
+            f = kwargs.get(key)
+            if f is None and len(args) > 1:
+                f = args[1]
+            rec["bytes"] = _input_size(f)
+            rec["caption"] = str(kwargs.get("caption") or "")[:300]
+            rec["duration"] = kwargs.get("duration")
+            rec["file"] = f if isinstance(f, str) else type(f).__name__
+            try:
+                os.makedirs(SIM_MEDIA_DIR, exist_ok=True)
+                ext = {"send_video": "mp4", "send_photo": "jpg", "send_document": "bin",
+                       "send_animation": "mp4", "send_audio": "mp3", "send_voice": "ogg"}.get(name, "bin")
+                dest = os.path.join(SIM_MEDIA_DIR, "%d-%d.%s" % (_now_ms(), os.getpid(), ext))
+                if isinstance(f, str) and os.path.exists(f):
+                    import shutil as _sh  # noqa: PLC0415
+                    _sh.copyfile(f, dest)
+                elif hasattr(f, "read"):
+                    pos = f.tell() if hasattr(f, "tell") else None
+                    blob = f.read()
+                    if pos is not None and hasattr(f, "seek"):
+                        f.seek(pos)
+                    with open(dest, "wb") as fh:
+                        fh.write(blob or b"")
+                    rec["bytes"] = len(blob or b"")
+                if os.path.exists(dest):
+                    rec["saved"] = os.path.basename(dest)
+                    rec["saved_bytes"] = os.path.getsize(dest)
+            except Exception as exc:  # noqa: BLE001
+                rec["save_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+        _sim_add(rec)
+        return _SimMsg(chat, message_id=1)
+
+    return wrapper
+
+
+def _install_sim_capture(bot) -> None:
+    if SIM["installed"] or bot is None:
+        return
+    try:
+        names = ("send_message", "send_photo", "send_video", "send_animation", "send_document",
+                 "send_audio", "send_voice", "send_media_group", "send_chat_action",
+                 "edit_message_text", "edit_message_reply_markup", "delete_message",
+                 "answer_callback_query", "send_message_draft",
+                 "send_rich_message", "send_rich_message_draft")
+        done = 0
+        cls = type(bot)
+        for name in names:
+            orig = getattr(cls, name, None) or getattr(bot, name, None)
+            if orig is None or getattr(orig, "_sim_wrapped", False):
+                continue
+            wrapper = _make_sim_wrapper(name, orig)
+            try:
+                wrapper._sim_wrapped = True
+            except Exception:  # noqa: BLE001
+                pass
+            # على الكلاس: أي نسخة من البوت بتتعترض، مش النسخة اللي اتظبطت بس
+            setattr(cls, name, wrapper)
+            done += 1
+        SIM["installed"] = True
+        log("sim capture installed on %s.%d methods (chat %s)"
+            % (cls.__name__, done, SIM_CHAT_ID))
+    except Exception as exc:  # noqa: BLE001
+        log("sim capture failed: %s: %s" % (type(exc).__name__, exc))
+
+
+@app.get("/api/selftest/say")
+@require_api_key
+def api_selftest_say():
+    """يشغّل مسار البوت الحقيقي على رسالة نصية من محادثة اختبار ويسجّل كل اللي كان هيتبعت."""
+    text = (request.args.get("t") or "").strip()
+    if not text:
+        return jsonify(ok=False, error="اكتب t"), 400
+    bot = _holder.get("bot")
+    loop = _holder.get("loop")
+    if bot is None or loop is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    _install_sim_capture(bot)
+    try:
+        wait = min(115.0, float(request.args.get("wait") or 60))
+    except Exception:  # noqa: BLE001
+        wait = 60.0
+    try:
+        uid = int(request.args.get("uid") or SIM_CHAT_ID)
+    except Exception:  # noqa: BLE001
+        uid = SIM_CHAT_ID
+    _sim_clear()
+    SIM["running"] = True
+    payload = {"update_id": int(time.time()) % 2147483000,
+               "message": {"message_id": 1, "date": int(time.time()),
+                           "chat": {"id": uid, "type": "private", "first_name": "Test"},
+                           "from": {"id": uid, "is_bot": False, "first_name": "Test",
+                                    "language_code": "ar"},
+                           "text": text}}
+    t0 = time.time()
+    err = ""
+    try:
+        from telebot.types import Update  # noqa: PLC0415
+        upd = Update.de_json(payload)
+        fut = asyncio.run_coroutine_threadsafe(bot.process_new_updates([upd]), loop)
+        fut.result(timeout=wait)
+    except Exception as exc:  # noqa: BLE001
+        err = "%s: %s" % (type(exc).__name__, str(exc)[:200])
+    finally:
+        SIM["running"] = False
+    return jsonify(ok=not err, ms=int((time.time() - t0) * 1000), error=err,
+                   chat_id=uid, installed=SIM["installed"], events=_sim_read(0))
+
+
+@app.get("/api/selftest/say/events")
+@require_api_key
+def api_selftest_say_events():
+    """الأحداث اللي اتسجلت بعد رد /api/selftest/say (للفيديو اللي بيخلص في الخلفية)."""
+    since = (request.args.get("since") or "").strip()
+    events = _sim_read(int(since) if since.isdigit() else 0)
+    return jsonify(ok=True, count=len(events), running=SIM["running"],
+                   installed=SIM["installed"], events=events)
+
+
+@app.get("/api/selftest/say/media/<name>")
+@require_api_key
+def api_selftest_say_media(name: str):
+    """تنزيل آخر ميديا اتسجلت في اختبار البوت (فيديو/صورة) عشان تتحقق منها."""
+    safe = os.path.basename(name)
+    path = os.path.join(SIM_MEDIA_DIR, safe)
+    if not os.path.exists(path):
+        return jsonify(ok=False, error="مفيش ملف بالاسم ده"), 404
+    return send_file(path, as_attachment=True, download_name=safe)
+
+
+@app.get("/api/selftest/last-replies")
+@require_api_key
+def api_selftest_last_replies():
+    """آخر ردود البوت من قاعدة البيانات — قناة قياس مستقلة عن أي اعتراض إرسال."""
+    try:
+        uid = int(request.args.get("uid") or SIM_CHAT_ID)
+    except Exception:  # noqa: BLE001
+        uid = SIM_CHAT_ID
+    try:
+        limit = max(1, min(10, int(request.args.get("n") or 3)))
+    except Exception:  # noqa: BLE001
+        limit = 3
+    ai = _holder.get("ai")
+    loop = _holder.get("loop")
+    if ai is None or loop is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+
+    async def _q():
+        rows = await ai.ChatMessage.filter(user_id=uid, role="assistant",
+                                           order_by="id DESC", limit=limit)
+        out = []
+        for row in rows:
+            data = getattr(row, "_data", {}) or {}
+            out.append({"content": str(data.get("content") or "")[:900],
+                        "at": data.get("created_at")})
+        return out
+
+    try:
+        replies = asyncio.run_coroutine_threadsafe(_q(), loop).result(timeout=20)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 500
+    return jsonify(ok=True, user_id=uid, count=len(replies), replies=replies)
+
+# ---------------------------------------------------------------------------
+# تشخيص داخلي: سجل في الذاكرة + كشف أي معالج بيمسك الرسالة (بدون داشبورد)
+# ---------------------------------------------------------------------------
+_LOG_RING = None
+
+
+def _install_log_ring() -> None:
+    global _LOG_RING
+    try:
+        import logging as _lg
+        from collections import deque as _dq
+        if _LOG_RING is None:
+            _LOG_RING = _dq(maxlen=800)
+
+        class _Ring(_lg.Handler):
+            def emit(self, record):
+                try:
+                    _LOG_RING.append("%s %s: %s" % (
+                        record.levelname, record.name, record.getMessage()))
+                except Exception:  # noqa: BLE001
+                    pass
+
+        root = _lg.getLogger()
+        for h in list(root.handlers):
+            if isinstance(h, _Ring):
+                return
+        rh = _Ring()
+        rh.setLevel(_lg.INFO)
+        root.addHandler(rh)
+        root.setLevel(_lg.INFO)
+        for name in list(_lg.Logger.manager.loggerDict):
+            try:
+                _lg.getLogger(name).setLevel(_lg.INFO)
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_install_log_ring()
+
+
+@app.get("/api/selftest/log")
+@require_api_key
+def api_selftest_log():
+    """آخر سطور اللوج من الذاكرة — ?grep=فلتر ?n=عدد."""
+    try:
+        n = max(1, min(800, int(request.args.get("n") or 200)))
+    except Exception:  # noqa: BLE001
+        n = 200
+    pat = (request.args.get("grep") or "").strip()
+    lines = list(_LOG_RING or [])
+    if pat:
+        lines = [ln for ln in lines if pat in ln]
+    return jsonify(ok=True, count=len(lines), lines=lines[-n:])
+
+
+@app.get("/api/selftest/provider")
+@require_api_key
+def api_selftest_provider():
+    """نداء مزوّد واحد مباشرة بالاسم — الزمن والرد والخطأ، من غير البوت ولا تليجرام."""
+    name = (request.args.get("name") or "").strip()
+    text = (request.args.get("t") or "قول جملة قصيرة بالعربي").strip()
+    ai = _holder.get("ai")
+    loop = _holder.get("loop")
+    if ai is None or loop is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    mgr = getattr(ai, "manager", None)
+    if mgr is None:
+        return jsonify(ok=False, error="مفيش manager"), 503
+    names = [name] if name else [p.name for p in mgr.ready(None)]
+    out = []
+
+    async def _one(nm):
+        prov = mgr.get(nm)
+        if prov is None:
+            return {"name": nm, "error": "unknown"}
+        started = time.time()
+        try:
+            text_out = await asyncio.wait_for(
+                prov.chat([{"role": "user", "content": text}]), timeout=40)
+            return {"name": nm, "model": getattr(prov, "model", ""),
+                    "ms": int((time.time() - started) * 1000),
+                    "chars": len(text_out or ""), "text": (text_out or "")[:160]}
+        except Exception as exc:  # noqa: BLE001
+            return {"name": nm, "model": getattr(prov, "model", ""),
+                    "ms": int((time.time() - started) * 1000),
+                    "error": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
+
+    async def _all():
+        return [await _one(nm) for nm in names]
+
+    try:
+        rows = asyncio.run_coroutine_threadsafe(_all(), loop).result(timeout=180)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 500
+    return jsonify(ok=True, text=text, results=rows)
+
+
+@app.get("/api/selftest/dispatch")
+@require_api_key
+def api_selftest_dispatch():
+    """أي معالج رسايل بيمسك النص ده فعلًا؟ بيرجّع الملف والسطر لكل معالج مطابق."""
+    text = (request.args.get("t") or "").strip()
+    if not text:
+        return jsonify(ok=False, error="اكتب t"), 400
+    try:
+        uid = int(request.args.get("uid") or SIM_CHAT_ID)
+    except Exception:  # noqa: BLE001
+        uid = SIM_CHAT_ID
+    bot = _holder.get("bot")
+    if bot is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    payload = {"update_id": int(time.time()) % 2147483000,
+               "message": {"message_id": 1, "date": int(time.time()),
+                           "chat": {"id": uid, "type": "private", "first_name": "Test"},
+                           "from": {"id": uid, "is_bot": False, "first_name": "Test",
+                                    "language_code": "ar"},
+                           "text": text}}
+    try:
+        from telebot.types import Update  # noqa: PLC0415
+        msg = Update.de_json(payload).message
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 500
+    matches = []
+    for idx, h in enumerate(getattr(bot, "message_handlers", []) or []):
+        f = (h or {}).get("filters") or {}
+        ok = True
+        why = ""
+        ct = f.get("content_types")
+        if ct and msg.content_type not in ct:
+            ok, why = False, "content_type"
+        fn = f.get("func")
+        if ok and fn:
+            try:
+                ok = bool(fn(msg))
+                why = "" if ok else "func_false"
+            except Exception as exc:  # noqa: BLE001
+                ok, why = False, "func_err:%s" % type(exc).__name__
+        if ok:
+            cb = getattr((h or {}).get("function"), "__code__", None)
+            matches.append({"index": idx,
+                            "file": (cb.co_filename.split("/")[-1] if cb else ""),
+                            "line": (cb.co_firstlineno if cb else 0),
+                            "name": getattr((h or {}).get("function"), "__name__", "")})
+    return jsonify(ok=True, total_handlers=len(getattr(bot, "message_handlers", []) or []),
+                   matches=matches)
+
+
+@app.get("/api/selftest/probe")
+@require_api_key
+def api_selftest_probe():
+    """قرارات النية على نص معيّن — من غير أي إرسال ولا شبكة."""
+    text = (request.args.get("t") or "").strip()
+    ai = _holder.get("ai")
+    if ai is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    out = {}
+    for name in ("_image_request", "is_capability_question", "is_balance_question",
+                 "is_self_probe", "is_override", "wants_video", "detect_content_kind",
+                 "is_video_status_question", "looks_arabic", "_wants_story", "_wants_voice",
+                 "_looks_build"):
+        fn = getattr(ai, name, None)
+        if fn is None:
+            continue
+        try:
+            out[name] = fn(text)
+        except Exception as exc:  # noqa: BLE001
+            out[name] = "ERR:%s" % type(exc).__name__
+    import shutil as _sh  # noqa: PLC0415
+    env = {k: bool(os.environ.get(k)) for k in
+           ("BIGMODEL_API_KEY", "ZHIPU_API_KEY", "HF_TOKEN", "GEMINI_API_KEY",
+            "CLOUDFLARE_API_TOKEN", "GROQ_API_KEY")}
+    return jsonify(ok=True, text=text, decisions=out,
+                   ffmpeg=_sh.which("ffmpeg") or "", env=env)
+
+
+@app.get("/api/selftest/timing")
+@require_api_key
+def api_selftest_timing():
+    """علامات الزمن من آخر رسالة اختبار: كل مرحلة بالمللي ثانية. ?clear=1 يمسح."""
+    path = "/tmp/zakai_timing.jsonl"
+    rows = []
+    try:
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rows.append(json.loads(line))
+                    except Exception:  # noqa: BLE001
+                        continue
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 500
+    if (request.args.get("clear") or "") in ("1", "true"):
+        try:
+            open(path, "w", encoding="utf-8").close()
+        except Exception:  # noqa: BLE001
+            pass
+    return jsonify(ok=True, count=len(rows), marks=rows[-60:])
+
+
+@app.get("/api/selftest/video")
+@require_api_key
+def api_selftest_video():
+    """يشغّل مسار الفيديو الحقيقي جوه البوت (بدون بوابة النقاط) ويسجّل اللي بيتبعت."""
+    topic = (request.args.get("topic") or "").strip() or "فيديو قصير"
+    try:
+        sec = int(request.args.get("sec") or 10)
+    except Exception:  # noqa: BLE001
+        sec = 10
+    bot = _holder.get("bot")
+    loop = _holder.get("loop")
+    if bot is None or loop is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    _install_sim_capture(bot)
+    _sim_clear()
+    try:
+        import videomake  # noqa: PLC0415
+
+        async def _run():
+            try:
+                await videomake.flow_go(bot, SIM_CHAT_ID, SIM_CHAT_ID,
+                                        {"topic": topic, "duration": str(sec),
+                                         "style": "realistic", "size": "1024:1024"}, None)
+            except Exception as exc:  # noqa: BLE001
+                _sim_add({"kind": "error",
+                          "text": "%s: %s" % (type(exc).__name__, str(exc)[:200])})
+
+        asyncio.run_coroutine_threadsafe(_run(), loop)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 500
+    return jsonify(ok=True, started=True, chat_id=SIM_CHAT_ID, topic=topic, sec=sec)
 
 
 @app.post("/api/image")
