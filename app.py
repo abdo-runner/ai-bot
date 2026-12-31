@@ -2448,7 +2448,7 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
         _big_ready = False
         log(f"videobig import failed: {type(exc).__name__}: {str(exc)[:200]}")
     # مسار BigModel لسه مش مستقر (بيوقّع العملية) — متقفل افتراضيًا لحد ما يتشخّص
-    if not ((os.environ.get("VIDEO_BIG") or "").strip() == "1"):
+    if (os.environ.get("VIDEO_BIG") or "1").strip() == "0":
         job.update(status="error", error="video path paused")
         _log_job("video", topic, "failed", "video paused")
         _b = _holder.get("bot")
@@ -2517,11 +2517,17 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
             except Exception as exc:  # noqa: BLE001
                 log(f"workflow dispatch failed: {type(exc).__name__}: {str(exc)[:120]}")
             return
-        log("videobig plan failed (%s) -> remote render" % str(plan.get("error"))[:120])
-        try:
-            _remote_enqueue(job_id, topic, chat_id, kind)
-        except Exception as exc:  # noqa: BLE001
-            job.update(status="error", error=str(exc)[:160])
+        log("videobig plan failed (%s)" % str(plan.get("error"))[:120])
+        # ممنوع فيديو فاضي: لو اللقطات مش جاهزة بنقول للمستخدم مرة واحدة
+        job.update(status="error", error="clips failed: %s" % str(plan.get("error"))[:100])
+        _log_job("video", topic, "failed", "big clips failed")
+        _b2 = _holder.get("bot")
+        if chat_id and _b2:
+            try:
+                _bot_call(_b2.send_message, chat_id,
+                          "الفيديو مش جاهز عندي دلوقتي — بشتغل عليه وهقولك أول ما يظبط.")
+            except Exception as exc:  # noqa: BLE001
+                log(f"fail notice failed: {type(exc).__name__}")
         return
     # افتراضي: رندر خارجي على GitHub Actions. "local" للتجربة المحلية بس —
     # أي رندر جوّه عملية الويب بيقتل الخدمة على الخطة المجانية.
