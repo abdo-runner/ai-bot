@@ -3255,7 +3255,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
                                    OVERRIDE_REFUSE if looks_arabic(prompt) else OVERRIDE_REFUSE_EN)
             return
         user = await get_user(message.from_user)
-        if not is_sudo(message.from_user.id):
+        if message.chat.type == "private" and not is_sudo(message.from_user.id):
             try:
                 _ok_join, _missing = await _joined_all(bot, message.from_user.id)
                 if not _ok_join:
@@ -3518,6 +3518,21 @@ def chat_command(bot: AsyncTeleBot) -> None:
             await bot.send_message(message.chat.id, translate(user)("chat.usage"))
             return
         await respond(message, prompt)
+
+    # القروبات (جروب المناقشة بتاع القناة وغيره): بيرد عادي كفرد، مش لازم أدمن.
+    # تليجرام لازم privacy mode مقفول من BotFather عشان يوصلوا الرسايل العادية.
+    @bot.message_handler(
+        func=lambda m: (m.chat.type in ("group", "supergroup")
+                        and not (m.text or "").startswith("/")
+                        and not getattr(m.from_user, "is_bot", False)),
+        content_types=["text"],
+    )
+    async def _(message: Message) -> None:
+        text = (message.text or "").strip()
+        if len(text) < 2:
+            return
+        await respond(message, text)
+
     @bot.message_handler(
         func=lambda m: m.chat.type == "private" and not (m.text or "").startswith("/"),
         content_types=["text"],
@@ -4905,6 +4920,8 @@ def _fish_tts_key() -> str:
 VOICE_CACHE: dict[tuple[str, str], bytes] = {}
 LAST_STT: dict[str, str] = {}
 VOICE_EVENTS: list[dict] = []
+# عدّاد تراكمي لكل محرك صوت — دليل على اللي بيتكلم فعلًا (fish / cache / none)
+VOICE_ENGINE_COUNTS: dict[str, int] = {}
 
 
 EDGE_FOR_GENDER = {"male": "ar-EG-ShakirNeural", "female": FEMALE_EDGE_FALLBACK}
@@ -5079,11 +5096,10 @@ async def _voice_later(chat_id: int, spoken: str, gender: str, full_text: str = 
 
 
 async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
-    """الصوت الحقيقي أولًا (Fish بالكلون بتاعه)، وedge آخر حل صامت لو Fish وقع خالص."""
+    """صوت ذكية الحقيقي من Fish بالكلون بتاعه — ومفيش أي صوت تاني بديل."""
     voice = FEMALE_VOICE_DEFAULT
     t0 = time.time()
     if (os.environ.get("VOICE_OFF") or "").strip() == "1":
-        # تجربة الفallback: صوت مقفول بالقصد، والرد لازم يروح كتابة
         _voice_event("voice-off", voice, 0, text[:40])
         return "none", voice, b""
     cached = _cache_get((voice, text))
@@ -5102,16 +5118,7 @@ async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
                 _cache_put((voice, text), audio)
             return "fish", voice, audio
     _voice_event("fish-fail", voice, int((time.time() - t0) * 1000), text[:40])
-    try:  # آخر حل صامت: مش بيتستخدم إلا لو Fish فشل تمامًا
-        import tts_free  # noqa: PLC0415
-
-        edge_voice = os.environ.get("EDGE_TTS_VOICE") or "ar-EG-SalmaNeural"
-        audio = await asyncio.to_thread(tts_free.say, text, edge_voice)
-        if audio:
-            _voice_event("edge-fallback", edge_voice, int((time.time() - t0) * 1000), text[:40])
-            return "edge-fallback", edge_voice, audio
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("edge fallback failed: %s", type(exc).__name__)
+    # مفيش صوت بديل: لو Fish وقع، الرد بيروح كتابة — أحسن من صوت تاني مش صوتها.
     return "none", voice, b""
 
 
@@ -5126,6 +5133,11 @@ def log_voice(user_id, gender: str, engine: str, voice: str, chars: int, ms: int
 
 
 def _voice_event(engine: str, voice: str, ms: int, extra: str = "") -> None:
+    try:
+        _k = (engine or "?").split(":")[0]
+        VOICE_ENGINE_COUNTS[_k] = int(VOICE_ENGINE_COUNTS.get(_k, 0)) + 1
+    except Exception:  # noqa: BLE001
+        pass
     try:
         VOICE_EVENTS.append({"ts": time.strftime("%H:%M:%S"), "engine": engine,
                              "voice": voice, "ms": int(ms), "note": extra[:120]})
