@@ -187,13 +187,57 @@ def post_result(job_id, status, report=None, error="", mp4=None, caption=""):
     log("result posted:", raw.decode("utf-8", "replace")[:200])
 
 
+def _gemini_text(prompt, timeout=60):
+    """نداء نص واحد لموديلات Gemini — للسكربت والكابشن على الـrunner (ذاكرة 7 جيجا)."""
+    key = os.environ.get("GOOGLE_API_KEY", "").strip()
+    if not key:
+        return ""
+    for model in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"):
+        try:
+            url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+                   "%s:generateContent?key=%s" % (model, key))
+            req = urllib.request.Request(
+                url,
+                data=json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode())
+            parts = data["candidates"][0]["content"]["parts"]
+            text = " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
+            if text:
+                log("text model ok:", model)
+                return text
+        except Exception as exc:  # noqa: BLE001
+            log("text model failed:", model, type(exc).__name__, str(exc)[:120])
+    return ""
+
+
+def make_script(topic, target=None):
+    seconds = int(target or 20)
+    words = max(25, int(seconds * 2.2))
+    prompt = ("اكتب سكربت فيديو قصير جدًا (%d ثانية كلام، حوالي %d كلمة) بالمصري الطبيعي "
+              "عن الموضوع ده، من غير مقدمات ولا عناوين ولا إيموجي. "
+              "كل جملة قصيرة ٧-٩ كلمات وكل جملة في سطر لوحدها. الكلام بس.\n"
+              "الموضوع: %s" % (seconds, words, topic))
+    return _gemini_text(prompt)
+
+
+def make_caption(topic):
+    txt = _gemini_text("اكتب كابشن قصير جدًا (سطر واحد) بالمصري عن: " + topic)
+    return (txt or topic).strip()[:300]
+
+
 def run_job(job):
     job_id = job["id"]
     topic = job.get("topic") or "فكرة سريعة"
-    script = (job.get("script") or "").strip() or topic
+    script = (job.get("script") or "").strip()
+    if not script:
+        script = make_script(topic, job.get("target")) or topic
     voice = job.get("voice") or "ar-EG-ShakirNeural"
     rate = job.get("rate") or "-12%"
     caption = job.get("caption") or ""
+    if not caption:
+        caption = make_caption(topic)
     os.makedirs(WORK, exist_ok=True)
     log("job", job_id, "topic:", topic)
 
