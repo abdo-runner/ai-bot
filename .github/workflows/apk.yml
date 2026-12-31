@@ -1,0 +1,139 @@
+name: build-apk
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/apk.yml"
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "App display name"
+        required: true
+        default: "Zakai App"
+      slug:
+        description: "App slug (used for artifact name)"
+        required: true
+        default: "app"
+      html_b64:
+        description: "Base64 of the app index.html (preferred)"
+        required: false
+        default: "PCFkb2N0eXBlIGh0bWw+CjxodG1sIGxhbmc9ImFyIiBkaXI9InJ0bCI+PGhlYWQ+PG1ldGEgY2hhcnNldD0idXRmLTgiPgo8bWV0YSBuYW1lPSJ2aWV3cG9ydCIgY29udGVudD0id2lkdGg9ZGV2aWNlLXdpZHRoLCBpbml0aWFsLXNjYWxlPTEiPgo8dGl0bGU+2LLZg9in2Yo8L3RpdGxlPgo8c3R5bGU+CmJvZHl7bWFyZ2luOjA7Zm9udC1mYW1pbHk6c3lzdGVtLXVpLC1hcHBsZS1zeXN0ZW0sIlNlZ29lIFVJIixzYW5zLXNlcmlmO2JhY2tncm91bmQ6IzBmMTIyMDtjb2xvcjojZmZmOwpkaXNwbGF5OmZsZXg7bWluLWhlaWdodDoxMDB2aDthbGlnbi1pdGVtczpjZW50ZXI7anVzdGlmeS1jb250ZW50OmNlbnRlcn0KLmNhcmR7dGV4dC1hbGlnbjpjZW50ZXI7cGFkZGluZzozMnB4fQpoMXtmb250LXNpemU6MzRweDttYXJnaW46MCAwIDEycHh9CnB7b3BhY2l0eTouODtmb250LXNpemU6MThweDttYXJnaW46MCAwIDI0cHh9CmJ1dHRvbntiYWNrZ3JvdW5kOiM0ZjdjZmY7Y29sb3I6I2ZmZjtib3JkZXI6MDtib3JkZXItcmFkaXVzOjE0cHg7cGFkZGluZzoxNnB4IDI4cHg7Zm9udC1zaXplOjE4cHh9CiNvdXR7bWFyZ2luLXRvcDoyMHB4O2ZvbnQtc2l6ZToyMHB4O29wYWNpdHk6Ljl9Cjwvc3R5bGU+PC9oZWFkPgo8Ym9keT48ZGl2IGNsYXNzPSJjYXJkIj4KPGgxPtiy2YPYp9mKPC9oMT4KPHA+2KrYt9io2YrZgtmDINin2KrYqNmG2Ykg2YjYp9i02KrYutmELjwvcD4KPGJ1dHRvbiBvbmNsaWNrPSJkb2N1bWVudC5nZXRFbGVtZW50QnlJZCgnb3V0JykudGV4dENvbnRlbnQ9J9iq2YXYp9mF2Iwg2KfZhNiq2LfYqNmK2YIg2LTYutin2YQg4pyFJyI+2KfYtti62Lcg2YfZhtinPC9idXR0b24+CjxkaXYgaWQ9Im91dCI+PC9kaXY+CjwvZGl2PjwvYm9keT48L2h0bWw+"
+      html_url:
+        description: "URL to fetch index.html from (fallback)"
+        required: false
+        default: ""
+      app_id:
+        description: "Android package id"
+        required: false
+        default: "com.zakai.app"
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK
+        run: echo "ANDROID_HOME=$ANDROID_HOME"; ls "$ANDROID_HOME" | head -5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install deps
+        run: npm install --no-audit --no-fund
+
+      - name: Write web app
+        env:
+          HTML_B64: ${{ inputs.html_b64 }}
+          HTML_URL: ${{ inputs.html_url }}
+        run: |
+          set -e
+          mkdir -p www
+          if [ -n "$HTML_B64" ]; then
+            printf '%s' "$HTML_B64" | base64 -d > www/index.html
+          elif [ -n "$HTML_URL" ]; then
+            curl -fsSL "$HTML_URL" -o www/index.html
+          elif [ -f apk_default.html ]; then
+            cp apk_default.html www/index.html
+          fi
+          test -s www/index.html
+
+      - name: Set app id and name
+        env:
+          APP_ID: ${{ inputs.app_id }}
+          APP_NAME: ${{ inputs.app_name }}
+        run: |
+          export APP_ID="${APP_ID:-com.zakai.app}"
+          export APP_NAME="${APP_NAME:-Zakai App}"
+          python3 - <<'PY'
+          import json, os, re, pathlib
+          cfg = json.loads(pathlib.Path("capacitor.config.json").read_text())
+          cfg["appId"] = os.environ["APP_ID"]
+          cfg["appName"] = os.environ["APP_NAME"]
+          pathlib.Path("capacitor.config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
+          p = pathlib.Path("android/app/build.gradle")
+          t = p.read_text()
+          t = re.sub(r'applicationId "[^"]*"', 'applicationId "%s"' % os.environ["APP_ID"], t, count=1)
+          t = re.sub(r'namespace "[^"]*"', 'namespace "%s"' % os.environ["APP_ID"], t, count=1)
+          p.write_text(t)
+          s = pathlib.Path("android/app/src/main/res/values/strings.xml")
+          if s.exists():
+              s.write_text(s.read_text().replace("Zakai App", os.environ["APP_NAME"]))
+          PY
+
+      - name: Sync capacitor
+        run: npx cap sync android
+
+      - name: Ensure cordova plugins manifest
+        run: |
+          mkdir -p android/capacitor-cordova-android-plugins/src/main
+          if [ ! -f android/capacitor-cordova-android-plugins/src/main/AndroidManifest.xml ]; then
+            printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<manifest xmlns:android="http://schemas.android.com/apk/res/android">' '</manifest>' > android/capacitor-cordova-android-plugins/src/main/AndroidManifest.xml
+          fi
+
+      - name: Build debug APK
+        id: build
+        continue-on-error: true
+        working-directory: android
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace > build.log 2>&1
+          tail -40 build.log
+      - name: Show build log
+        if: always()
+        run: |
+          {
+            echo "### Gradle head"
+            echo '```'
+            head -40 android/build.log 2>/dev/null || echo "no log"
+            echo '```'
+            echo "### What went wrong"
+            echo '```'
+            grep -A 12 -m 2 "What went wrong\|FAILURE:" android/build.log 2>/dev/null || echo "no match"
+            echo '```'
+            echo "### Errors"
+            echo '```'
+            grep -n -i -m 20 -B 2 -A 6 "manifest merger\|ERROR:\|uses-sdk\|minSdk" android/build.log 2>/dev/null | head -80 || echo "no errors"
+            echo '```'
+          } >> $GITHUB_STEP_SUMMARY
+      - name: Fail if build failed
+        if: steps.build.outcome != 'success'
+        run: exit 1
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ inputs.slug }}
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+# rerun trigger
