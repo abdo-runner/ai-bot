@@ -3940,6 +3940,22 @@ SELFTEST_IMAGE_PATH = "/tmp/zakai_selftest_image.bin"
 SELFTEST_IMAGE_INFO: dict = {}
 
 
+@app.get("/api/selftest/guard")
+@require_api_key
+def api_selftest_guard():
+    """اختبار حاجز الـJSON: بيرجّع النص اللي هيتبعت فعلًا (فاضي = مفيش إرسال)."""
+    text = request.args.get("t") or ""
+    try:
+        ai = ensure_ai()
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="ai load: %s" % type(exc).__name__), 503
+    try:
+        cleaned = ai._clean_out(text)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s" % type(exc).__name__), 500
+    return jsonify(ok=True, sent=bool(cleaned), out=cleaned)
+
+
 @app.get("/api/selftest/image")
 @require_api_key
 def api_selftest_image():
