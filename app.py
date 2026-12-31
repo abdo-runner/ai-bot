@@ -4217,12 +4217,16 @@ def _input_size(obj) -> int:
     return 0
 
 
+def _is_sim_chat(chat) -> bool:
+    return str(chat or "").startswith("999000")
+
+
 def _make_sim_wrapper(name: str, orig):
     async def wrapper(*args, **kwargs):
         chat = kwargs.get("chat_id")
         if chat is None and args:
             chat = args[0]
-        if str(chat) != str(SIM_CHAT_ID):
+        if not _is_sim_chat(chat):
             return await orig(*args, **kwargs)
         rec = {"at": _now_ms(), "kind": name}
         if name in ("send_message", "edit_message_text"):
@@ -4323,6 +4327,39 @@ def api_selftest_say_events():
         events = [e for e in events if e.get("at", 0) > int(since)]
     return jsonify(ok=True, count=len(events), running=SIM["running"],
                    installed=SIM["installed"], events=events)
+
+
+@app.get("/api/selftest/video")
+@require_api_key
+def api_selftest_video():
+    """يشغّل مسار الفيديو الحقيقي جوه البوت (بدون بوابة النقاط) ويسجّل اللي بيتبعت."""
+    topic = (request.args.get("topic") or "").strip() or "فيديو قصير"
+    try:
+        sec = int(request.args.get("sec") or 10)
+    except Exception:  # noqa: BLE001
+        sec = 10
+    bot = _holder.get("bot")
+    loop = _holder.get("loop")
+    if bot is None or loop is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    _install_sim_capture(bot)
+    SIM["events"] = []
+    try:
+        import videomake  # noqa: PLC0415
+
+        async def _run():
+            try:
+                await videomake.flow_go(bot, SIM_CHAT_ID, SIM_CHAT_ID,
+                                        {"topic": topic, "duration": str(sec),
+                                         "style": "realistic", "size": "1024:1024"}, None)
+            except Exception as exc:  # noqa: BLE001
+                SIM["events"].append({"at": _now_ms(), "kind": "error",
+                                      "text": "%s: %s" % (type(exc).__name__, str(exc)[:200])})
+
+        asyncio.run_coroutine_threadsafe(_run(), loop)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 500
+    return jsonify(ok=True, started=True, chat_id=SIM_CHAT_ID, topic=topic, sec=sec)
 
 
 @app.post("/api/image")
