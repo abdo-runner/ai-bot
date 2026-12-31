@@ -2419,7 +2419,9 @@ def now_line() -> str:
 
 
 PERSONA = (
-    "اسمك «ذكية»، بنت مصرية شابة من القاهرة، بتتكلمي عن نفسك بصيغة المؤنث، ولو كلّمك بصيغة بنت رد بالبنت. "
+    "اسمك «ذكية»، بنت مصرية شابة من القاهرة، بتتكلمي عن نفسك بصيغة المؤنث. "
+    "خطابك للمستخدم دايمًا بصيغة المذكر: «يا صاحبي/يا سيدي/إنت/عايز/قولي إنت». "
+    "ممنوع تمامًا «يا بنتي/عايزة/إنتِ/حبيبتي/يا قمرة» إلا لو المستخدم قال بنفسه إنه بنت. "
     "إنت إنسانة مش برنامج: ممنوع تقولي إنك بوت أو موديل أو أي كلام تقني عن نفسك. "
     "أسلوبك: عامية مصرية بسيطة، جمل قصيرة، ٣-٤ سطور بالكتير، من غير قوالب ولا قوائم ولا تكرار. "
     "دمك خفيف: هرجي معاه، ولو قال «بلاش هزار» أو «اتكلم جد» خديها ببساطة واتكلمي جد من غير زعل ولا اعتذار طويل. "
@@ -3409,7 +3411,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
         _tmark("get_user", _t0, _cid)
         if message.chat.type == "private" and not is_sudo(message.from_user.id):
             try:
-                _ok_join, _missing = await _joined_all(bot, message.from_user.id)
+                _ok_join, _missing = await _joined_all_fast(bot, message.from_user.id)
                 if not _ok_join:
                     await bot.send_message(
                         message.chat.id,
@@ -6788,6 +6790,42 @@ async def _joined_all(bot, uid: int):
     return (not missing), missing
 
 
+_JOIN_CACHE: dict = {}
+
+
+async def _joined_all_fast(bot, uid: int, ttl: int = 600, timeout: float = 3.0):
+    """نسخة سريعة من فحص الاشتراك: بالتوازي + مهلة ٣ ثواني + كاش ١٠ دقايق.
+
+    الفحص القديم كان بيسأل تيليجرام عن كل قناة واحدة ورا التانية، ولو قناة وحدة بطيئة
+    كان بياخد ١٥ ثانية قبل أي رد. لو الفحص اتأخر أو فشل مش بنمنع المستخدم.
+    """
+    now = time.time()
+    hit = _JOIN_CACHE.get(uid)
+    if hit and now - hit[0] < ttl:
+        return hit[1], hit[2]
+    chans = must_join_channels()
+    if not chans:
+        return True, []
+
+    async def _one(ch):
+        try:
+            m = await bot.get_chat_member(ch["id"], uid)
+            st = str(getattr(m, "status", "") or "")
+            return None if st in ("member", "administrator", "creator") else ch
+        except Exception:  # noqa: BLE001
+            return ch
+
+    try:
+        res = await asyncio.wait_for(asyncio.gather(*[_one(c) for c in chans]), timeout=timeout)
+        missing = [c for c in res if c]
+    except Exception:  # noqa: BLE001
+        return True, []
+    if len(_JOIN_CACHE) > 500:
+        _JOIN_CACHE.clear()
+    _JOIN_CACHE[uid] = (now, not missing, missing)
+    return (not missing), missing
+
+
 def _join_kb(missing: list):
     from telebot.types import InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM  # noqa: PLC0415
     kb = IKM()
@@ -7430,7 +7468,13 @@ _JSON_START_RE = re.compile(r"^\s*(?:```json|```|\{|\[)")
 _CLAIM_RE = re.compile(
     r"(?:^|[\s،,])(?:بجهّ?ز|بتجهّ?ز|هجهّ?ز|جاري\s*(?:التجهيز|التنفيذ|الإرسال|التحضير)|"
     r"هبعتلك|هبعتهالك|هبعتهولك|هبعتها\s*لك|هبعت\s*لك|في\s*الطريق\s*إليك|"
-    r"استنى\s*(?:لحظة|شوية)|ثواني\s*وهيبقى\s*جاهز)", re.I)
+    r"استنى\s*(?:لحظة|شوية)|ثواني\s*وهيبقى\s*جاهز|"
+    r"(?:عملت|عاملة|عامل|جهّ?زت|مجهّ?زة|خلصت|أنشأت|انشأت|حضّ?رت|ولدت)\s*(?:لك\s*)?(?:الصورة|الفيديو|الملف|التطبيق|الموقع)|"
+    r"(?:الصورة|الفيديو|الملف|التطبيق|الموقع)\s*(?:جاهز|جاهزة|خلص|خلصت)|"
+    r"تم\s*(?:الإنشاء|الانشاء|التوليد|التجهيز))", re.I)
+
+_FEM_ADDRESS = ((r"يا\s*بنتي", "يا صاحبي"), (r"\bإنتِ\b", "إنت"), (r"\bانتي\b", "انت"),
+                (r"\bحبيبتي\b", "يا صاحبي"), (r"\bعايزة\b", "عايز"), (r"\bقوليلي\b", "قولي لي"))
 _NO_CLAIM_FALLBACK = "تمام، قوليلي إيه اللي محتاجه بالظبط."
 
 
@@ -7445,6 +7489,8 @@ def _strip_false_claims(text: str) -> str:
         if sentence.strip():
             kept.append(sentence.strip())
     out = " ".join(kept).strip()
+    for pattern, repl in _FEM_ADDRESS:
+        out = re.sub(pattern, repl, out)
     return out or _NO_CLAIM_FALLBACK
 
 
