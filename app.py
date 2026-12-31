@@ -2448,7 +2448,18 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
         _big_ready = False
         log(f"videobig import failed: {type(exc).__name__}: {str(exc)[:200]}")
     # مسار BigModel لسه مش مستقر (بيوقّع العملية) — متقفل افتراضيًا لحد ما يتشخّص
-    if _big_ready and (os.environ.get("VIDEO_BIG") or "").strip() == "1":
+    if not ((os.environ.get("VIDEO_BIG") or "").strip() == "1"):
+        job.update(status="error", error="video path paused")
+        _log_job("video", topic, "failed", "video paused")
+        _b = _holder.get("bot")
+        if chat_id and _b:
+            try:
+                _bot_call(_b.send_message, chat_id,
+                          "الفيديو مش جاهز عندي دلوقتي — بشتغل عليه وهقولك أول ما يظبط.")
+            except Exception as exc:  # noqa: BLE001
+                log(f"pause notice failed: {type(exc).__name__}")
+        return
+    if _big_ready:
         job.update(status="running", queue_pos=0)
         try:
             _seconds = int((opts or {}).get("target") or (opts or {}).get("duration") or 10)
@@ -4610,6 +4621,63 @@ def api_selftest_log():
     if pat:
         lines = [ln for ln in lines if pat in ln]
     return jsonify(ok=True, count=len(lines), lines=lines[-n:])
+
+
+@app.get("/api/selftest/mem")
+@require_api_key
+def api_selftest_mem():
+    """الذاكرة الحالية للعملية — RSS بالميجا، عشان نشوف أي خطوة بتاكل الذاكرة."""
+    out = {"ok": True, "pid": os.getpid()}
+    try:
+        with open("/proc/self/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith(("VmRSS:", "VmHWM:", "VmSize:")):
+                    key, val = line.split(":", 1)
+                    out[key] = val.strip()
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = type(exc).__name__
+    try:
+        import resource  # noqa: PLC0415
+        out["maxrss_mb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
+    except Exception:  # noqa: BLE001
+        pass
+    return jsonify(**out)
+
+
+@app.get("/api/selftest/plan")
+@require_api_key
+def api_selftest_plan():
+    """يشغّل plan_urls لوحده (بدون job وبدون Actions) — لتشخيص وقوع العملية."""
+    topic = (request.args.get("topic") or "غروب على كورنيش النيل").strip()
+    try:
+        sec = int(request.args.get("sec") or 5)
+    except Exception:  # noqa: BLE001
+        sec = 5
+    ai = _holder.get("ai")
+    loop = _holder.get("loop")
+    if ai is None or loop is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    try:
+        import videobig  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, step="import", error="%s: %s" % (type(exc).__name__, str(exc)[:200])), 500
+    mem_before = {}
+    try:
+        with open("/proc/self/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith(("VmRSS:", "VmHWM:")):
+                    mem_before[line.split(":")[0]] = line.split(":", 1)[1].strip()
+    except Exception:  # noqa: BLE001
+        pass
+    started = time.time()
+    try:
+        res = asyncio.run_coroutine_threadsafe(
+            asyncio.to_thread(videobig.plan_urls, topic, sec, ""), loop).result(timeout=300)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, step="plan", error="%s: %s" % (type(exc).__name__, str(exc)[:250]),
+                       seconds=round(time.time() - started, 1), mem_before=mem_before), 500
+    return jsonify(ok=bool(res.get("ok")), plan=res, seconds=round(time.time() - started, 1),
+                   mem_before=mem_before)
 
 
 @app.get("/api/selftest/bigmodel")
