@@ -5846,6 +5846,18 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
                 await bot.send_message(message.chat.id,
                                        "مش سامع الصوت كويس — ابعته تاني أو اكتب.")
             return
+        # الصوت = النص بالظبط: التفريغ بيدخل نفس الراوترز (فيديو/تطبيق/موقع/ملف/نقاط/إعدادات)
+        try:
+            message.text = text
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if await brief_on_text(bot, message):
+                return
+            if await brief_start(bot, message, text):
+                return
+        except Exception:  # noqa: BLE001
+            logger.warning("voice routing to brief failed")
         enabled = await ProviderSetting.enabled_for(user.id)
         if not enabled:
             await bot.send_message(message.chat.id, FALLBACK_LINE)
