@@ -397,6 +397,16 @@ def _boot() -> None:
         except Exception as exc:  # noqa: BLE001
             log("مقدرتش أجيب بيانات البوت: " + str(exc))
 
+        # بث لمرة واحدة عند الإقلاع (BROADCAST_ON_BOOT=1) — بيتشغّل جوه الـloop
+        try:
+            _ai = _holder.get("ai")
+            _fn = getattr(_ai, "_boot_broadcast", None) if _ai is not None else None
+            if _fn is not None:
+                loop.create_task(_fn(bot))
+                log("boot broadcast task queued")
+        except Exception as exc:  # noqa: BLE001
+            log("boot broadcast skipped: " + type(exc).__name__)
+
         STATE["bot_id"] = getattr(bot, "bot_id", None)
         STATE["ready"] = True
         log(f"جاهز — bot_id={STATE['bot_id']}")
