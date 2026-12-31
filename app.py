@@ -2447,7 +2447,8 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
     except Exception as exc:  # noqa: BLE001
         _big_ready = False
         log(f"videobig import failed: {type(exc).__name__}: {str(exc)[:200]}")
-    if _big_ready:
+    # مسار BigModel لسه مش مستقر (بيوقّع العملية) — متقفل افتراضيًا لحد ما يتشخّص
+    if _big_ready and (os.environ.get("VIDEO_BIG") or "").strip() == "1":
         job.update(status="running", queue_pos=0)
         try:
             _seconds = int((opts or {}).get("target") or (opts or {}).get("duration") or 10)
