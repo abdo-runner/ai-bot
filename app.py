@@ -2467,6 +2467,17 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
             _seconds = 10
         _seconds = max(5, min(60, _seconds))
         plan = {"ok": False, "error": "skipped"}
+        # الوقت المتوقع قبل ما يبدأ: عدد اللقطات ÷ ٢ في المرة × ٧٠ ث + التركيب
+        try:
+            _shots = max(1, min(8, int(round(_seconds / 5.0))))
+            _eta = ((_shots + 1) // 2) * 70 + 50
+            _b0 = _holder.get("bot")
+            if chat_id and _b0:
+                _bot_call(_b0.send_message, chat_id,
+                          "هجهّز فيديو %d ثانية (%d لقطة) — هيوصلك في حوالي %d دقيقة."
+                          % (_seconds, _shots, max(1, int(round(_eta / 60.0)))))
+        except Exception as exc:  # noqa: BLE001
+            log(f"eta line failed: {type(exc).__name__}")
         # الترجمة بقت جوّه plan_urls بنداء HTTP مباشر لـGroq (مفيش loop، مفيش وقوع)
         try:
             plan = videobig.plan_urls(topic, _seconds, "", None, True, "")

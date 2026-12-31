@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -315,56 +316,101 @@ def _plan(topic: str, count: int, style: str, say,
     english = (scene_en or "").strip() or (_english_scene(topic) if translate else "")
     if english:
         logger.info("big english scene: %s", english[:120])
+    # كل لقطة لازم تكون مختلفة ١٠٠٪: زاوية + تفصيلة مختلفة، ومفيش وصف متكرر
+    details = ("", "wider frame with open sky", "different corner of the same place",
+               "closer detail of the textures", "from a higher viewpoint",
+               "from street level looking up", "opposite side, warmer light",
+               "through an archway", "distant overview", "near the water edge")
+    seen: set[str] = set()
     while len(prompts) < count:
         idx = len(prompts)
         base = english or topic
-        prompts.append(("%s — %s, %s" % (base, shots_en[idx % len(shots_en)], look)).strip()[:400])
+        detail = details[idx % len(details)]
+        prompt = ("%s — %s%s, %s" % (base, shots_en[idx % len(shots_en)],
+                                     (", " + detail) if detail else "", look)).strip()[:400]
+        key = prompt[:60].lower()
+        if key in seen:
+            prompt = ("%s — %s, %s" % (base, _VARIANTS[idx % len(_VARIANTS)], look))[:400]
+            key = prompt[:60].lower()
+        seen.add(key)
+        prompts.append(prompt)
     while len(captions) < count:
         captions.append(topic)
     return prompts, captions, title
 
 def plan_urls(topic: str, seconds: int = 10, style: str = "", say=None,
               translate: bool = True, scene_en: str = "") -> dict:
-    """بيسجّل اللقطات على المزوّد ويستنى جاهزيتها، ويرجّع **روابط** بس.
+    """بيسجّل لقطات مختلفة على المزوّد بالتوازي، بيرجّع روابط + الوقت المتوقع.
 
-    مفيد للسيرفر الصغير: مفيش تنزيل ولا ffmpeg جوّه العملية — التركيب بره.
+    - لقطة لكل ٥ ثواني (٣٠ ث = ٦ لقطات).
+    - التوازي ٢ في المرة (المزوّد بيرفض أكتر من كده بـ429).
+    - كل لقطة ليها وصف مختلف فعليًا، ولو لقطة فشلت بتتعاد مرة واحدة بالباقي.
     """
     say = say or (lambda *a, **k: None)
     if not available():
         return {"ok": False, "error": "no-key"}
     seconds = max(5, min(60, int(seconds or 10)))
-    count = max(1, min(4, int(round(seconds / SHOT_SECONDS))))
+    count = max(1, min(8, int(round(seconds / SHOT_SECONDS))))
     prompts, captions, title = _plan(topic, count, style, say, translate=translate,
                                      scene_en=scene_en)
-    tasks = []
-    for i, prompt in enumerate(prompts):
-        try:
-            tasks.append(_submit(prompt))
-            logger.info("big submit ok task=%s (%d/%d)", tasks[-1], i + 1, len(prompts))
-        except Exception as exc:  # noqa: BLE001
-            logger.info("big submit failed: %s", str(exc)[:160])
-            try:  # فلتر المحتوى: وصف محايد
-                neutral = ("cinematic wide establishing shot, golden hour light, calm atmosphere, "
-                           "slow smooth camera move, high detail, no text")
-                tasks.append(_submit(neutral))
-            except Exception as exc2:  # noqa: BLE001
-                logger.info("big neutral submit failed: %s", str(exc2)[:160])
-        if i + 1 < len(prompts):
-            time.sleep(6)
+    started = time.time()
+    logger.info("big plan: %d shots for %ds", len(prompts), seconds)
+
+    lock = threading.Semaphore(2)      # سقف التزامن مع المزوّد
+    tasks: list[str] = []
+    submit_lock = threading.Lock()
+
+    def _submit_one(prompt: str) -> None:
+        with lock:
+            for attempt in range(2):
+                try:
+                    task_id = _submit(prompt if attempt == 0 else _vary(prompt))
+                    with submit_lock:
+                        tasks.append(task_id)
+                    logger.info("big submit ok task=%s (%d)", task_id, len(tasks))
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    logger.info("big submit failed (%d): %s", attempt + 1, str(exc)[:120])
+            return
+
+    threads = [threading.Thread(target=_submit_one, args=(p,), daemon=True) for p in prompts]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=180)
     if not tasks:
         return {"ok": False, "error": "no-tasks"}
+
     deadline = time.time() + 420
     urls: list[str] = []
     for task_id in tasks:
         try:
             urls.append(_wait(task_id, deadline))
-            logger.info("big task ready url ok (%d)", len(urls))
+            logger.info("big task ready url ok (%d/%d)", len(urls), len(tasks))
         except Exception as exc:  # noqa: BLE001
-            logger.info("big task failed: %s", str(exc)[:160])
+            logger.info("big task failed: %s", str(exc)[:120])
     if not urls:
         return {"ok": False, "error": "no-clips"}
+    elapsed = round(time.time() - started, 1)
+    # تقدير الوقت الكلي: اللي اتقاس + التركيب على الـrunner (~٤٥ ث)
+    eta = int(elapsed + 50)
+    logger.info("big plan done: %d/%d clips in %.1fs (eta %ds)", len(urls), len(tasks), elapsed, eta)
     return {"ok": True, "clips": urls, "captions": captions[:len(urls)],
-            "title": title, "seconds": seconds, "shots": len(urls)}
+            "title": title, "seconds": seconds, "shots": len(urls),
+            "elapsed": elapsed, "eta": eta}
+
+
+_VARIANTS = ("wide establishing shot", "low angle tracking shot", "close detail shot",
+             "aerial drone view", "slow dolly forward", "side pan", "overhead view",
+             "golden hour backlight", "blue hour wide shot", "night lights wide shot")
+
+
+def _vary(prompt: str) -> str:
+    """وصف بديل مختلف فعليًا — لما لقطة تفشل أو يتكرر وصف."""
+    pick = _VARIANTS[int(time.time() * 1000) % len(_VARIANTS)]
+    base = prompt.split(" — ")[0][:180]
+    return ("%s — %s, cinematic, high detail, no text" % (base, pick))[:400]
+
 
 def _english_scene(topic: str) -> str:
     """وصف إنجليزي قصير للمشهد — نداء HTTP مباشر لـGroq من نفس الـthread (بدون loop)."""
