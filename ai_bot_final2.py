@@ -3434,6 +3434,35 @@ def is_override(text: str) -> bool:
     return any(w in t for w in OVERRIDE_PATTERNS)
 
 
+CHANNEL_PLATFORM_WORDS = (
+    ("youtube", ("يوتيوب", "يو تيوب", "youtube", "يوتب")),
+    ("tiktok", ("تيك توك", "تيكتوك", "tiktok")),
+    ("instagram", ("انستجرام", "إنستجرام", "انستقرام", "instagram")),
+    ("facebook", ("فيسبوك", "فيس بوك", "facebook")),
+    ("x", ("تويتر", "twitter")),
+    ("telegram", ("تليجرام", "تلجرام", "تيليجرام", "telegram")),
+)
+CHANNEL_VERBS = ("امسك", "أمسك", "مسك", "ادير", "أدير", "دير", "انشر", "أنشر",
+                 "ارفع", "أرفع", "شغل", "شغّل", "اتولى", "اتولّى", "ادارة", "إدارة")
+PLATFORM_LABEL = {"youtube": "يوتيوب", "tiktok": "تيك توك", "instagram": "إنستجرام",
+                  "facebook": "فيسبوك", "x": "إكس", "telegram": "تليجرام"}
+
+
+def channel_request_platform(text: str) -> str | None:
+    """لو الرسالة طلب إدارة/نشر على قناة: بيرجع اسم المنصة (أو telegram لو مش محددة)."""
+    low = (text or "").strip().lower()
+    if not low:
+        return None
+    if "قناة" not in low and "قناتى" not in low and "channel" not in low:
+        return None
+    if not any(v in low for v in CHANNEL_VERBS):
+        return None
+    for plat, words in CHANNEL_PLATFORM_WORDS:
+        if any(w in low for w in words):
+            return plat
+    return "telegram"
+
+
 def is_capability_question(text: str) -> bool:
     """سؤال «بتعرف تعمل إيه» — مطابقة قريبة عشان «help» متاكلش أي رسالة فيها help."""
     t = (text or "").strip().lower().strip("؟?!.، ‏")
@@ -3507,6 +3536,23 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 await bot.send_message(
                     message.chat.id,
                     f"عندك {bal} نقطة." if ar else f"You have {bal} points.")
+            return
+        # «امسك لي قناة» — مسار ثابت: مفيش «مقدرش»، ومفيش موديل يرد هنا
+        _chplat = channel_request_platform(prompt)
+        if _chplat is not None:
+            if _chplat == "telegram":
+                user = await get_user(message.from_user)
+                await channel_setup_reply(bot, message, user.id)
+                return
+            _lnk = channel_link(message.from_user.id)
+            _txt = ("أيوه، بمسك قناتك على " + PLATFORM_LABEL.get(_chplat, "القناة")
+                    + " وأنا اللي أرفع وأنشر لوحدي، مش هتلمس حاجة بعد كده.\n"
+                    "محتاج ربط حسابك مرة واحدة بس.")
+            if _lnk:
+                _txt += "\nاربط من هنا (صالح ٧ أيام):\n" + _lnk
+            _txt += ("\n\nوعلى تليجرام مش محتاج أي ربط: ضيفني أدمن في قناتك "
+                     "وابعتلي @اسم_القناة وأنا أبدأ أنشر على طول.")
+            await bot.send_message(message.chat.id, _txt)
             return
         # خط أحمر: ممنوع أي كلام عن كود البوت أو إعداداته أو مزوّديه
         if is_self_probe(prompt):

@@ -33,6 +33,8 @@ DEFAULT_POINTS = {
     "cap_channel_day": 1,
     "cap_app_day": 3,
     "cap_video_day": 20,
+    # فيديو واحد مجاني كل يوم؛ الزيادة بنقاط
+    "free_video_day": 1,
     "cap_channel_daily_day": 1,
     # التحذير إن الرصيد قرّب يخلص (من غير أي كلام فلوس)
     "low_at": 5,
@@ -310,6 +312,9 @@ def can_spend(tg_id: int | str, kind: str) -> tuple[bool, dict]:
         return True, dict(st, cost=0, reason="trial", trial_left=trial_hours_left(tg_id))
     if cost <= 0:
         return True, dict(st, cost=0, reason="free")
+    free_day = int(cfg.get("free_video_day", 0) or 0)
+    if kind == "video" and free_day > 0 and kind_today(tg_id, kind) < free_day:
+        return True, dict(st, cost=0, reason="free-day")
     if st["balance"] < cost:
         return False, dict(st, cost=cost, reason="balance")
     if kind in ("image", "video", "file", "app") and st["daily_left"] < cost:
@@ -328,15 +333,16 @@ def spend(tg_id: int | str, kind: str, ref: str = "") -> tuple[bool, dict]:
     if not ok:
         return False, info
     cost = int(info["cost"])
-    if cost <= 0:
+    if cost <= 0 and info.get("reason") != "free-day":
         return True, info
     conn = _db()
     if conn is None:
-        return False, info
+        return (True, info) if cost <= 0 else (False, info)
     tg = str(tg_id)
-    _set_balance(conn, tg, balance(tg) - cost)
-    accounts._exec(conn, "INSERT INTO point_ledger (tg_id, delta, reason, ref, created)"
-                         " VALUES (?,?,?,?,?)", (tg, -cost, kind, ref, _now()))
+    if cost > 0:
+        _set_balance(conn, tg, balance(tg) - cost)
+        accounts._exec(conn, "INSERT INTO point_ledger (tg_id, delta, reason, ref, created)"
+                             " VALUES (?,?,?,?,?)", (tg, -cost, kind, ref, _now()))
     day = _day()
     rows = accounts._rows(conn, "SELECT spent FROM point_daily WHERE tg_id = ? AND day = ?",
                           (tg, day))
