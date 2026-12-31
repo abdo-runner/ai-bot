@@ -89,15 +89,30 @@ def register(app) -> None:
     def _studio_build():
         data = request.get_json(force=True, silent=True) or {}
         topic = str(data.get("topic") or "").strip()[:400]
-        intent = "website" if data.get("intent") == "website" else "app"
+        raw_intent = str(data.get("intent") or "app")
+        intent = raw_intent if raw_intent in ("app", "website", "doc", "video") else "app"
         values = data.get("values") or {}
         if not topic:
             return jsonify(ok=False, error="اكتب الطلب الأول")
+        if intent == "video":
+            job_id = _video_job_start(topic, values)
+            return jsonify(ok=True, job=job_id)
         spec = make_spec(intent, values, topic, "ar")
+        if intent == "doc":
+            spec = fill_doc(spec)
         html_text, meta = build(spec)
         stored = _store_sync(spec["slug"], html_text, meta)
         return jsonify(ok=bool(stored), url="/a/" + spec["slug"], slug=spec["slug"],
                        title=spec["title"])
+
+    @app.route("/builder/job/<job_id>", methods=["GET"])
+    def _studio_job(job_id):
+        job = _VIDEO_JOBS.get(job_id) or {}
+        if not job:
+            return jsonify(ok=False, state="error")
+        return jsonify(ok=True, state=job.get("state") or "running",
+                       url=job.get("url") or "", title=job.get("title") or "",
+                       seconds=job.get("seconds") or 0, note=job.get("note") or "")
 
     @app.route("/a/<slug>/download", methods=["GET"])
     def _appbuild_download(slug):
@@ -141,28 +156,44 @@ text-decoration:none;font-weight:700;font-size:14px;border:1px solid #2a3550}
 
 STUDIO_JS = r"""
 var intent='app';
-function pick(v){intent=v;document.querySelectorAll('.seg button').forEach(function(b){b.classList.toggle('on',b.dataset.v===v)});
- var ap=document.getElementById('appOpts'),wp=document.getElementById('siteOpts');
- ap.style.display=(v==='app')?'block':'none';wp.style.display=(v==='website')?'block':'none'}
+function pick(v){intent=v;
+ document.querySelectorAll('.seg button').forEach(function(b){b.classList.toggle('on',b.dataset.v===v)});
+ document.getElementById('appOpts').style.display=(v==='app')?'block':'none';
+ document.getElementById('siteOpts').style.display=(v==='website')?'block':'none';
+ document.getElementById('videoOpts').style.display=(v==='video')?'block':'none';
+ document.getElementById('docHint').style.display=(v==='doc')?'block':'none'}
 function val(id){var e=document.getElementById(id);return e?e.value:''}
-function build(){var t=val('topic').trim();
+function build(){
+ var t=val('topic').trim();
  if(!t){document.getElementById('topic').focus();return}
  var btn=document.getElementById('go');btn.disabled=true;btn.textContent='بيبني…';
+ document.getElementById('err').textContent='';
  var body={intent:intent,topic:t,values:{lang:val('lang'),colors:val('colors'),
    screens:val('screens'),pages:val('pages'),login:val('login'),pay:val('pay'),
-   audience:val('audience'),kind:val('kind')}};
+   audience:val('audience'),kind:val('kind'),duration:val('duration'),voice:val('voice')}};
  fetch('/builder/build',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
  .then(function(r){return r.json()}).then(function(d){
-   btn.disabled=false;btn.textContent='ابنِ';
-   if(!d.ok){document.getElementById('err').textContent='حصلت مشكلة — جرّب تاني.';return}
-   var out=document.getElementById('out');out.classList.add('on');
-   document.getElementById('frame').src=d.url+'?v='+Date.now();
-   document.getElementById('open').href=d.url;
-   document.getElementById('dl').href=d.url+'/download';
-   document.getElementById('title').textContent=d.title;
-   out.scrollIntoView({behavior:'smooth'})}).catch(function(){
-   btn.disabled=false;btn.textContent='ابنِ';
+   if(!d.ok){btn.disabled=false;btn.textContent='ابنِ';document.getElementById('err').textContent='حصلت مشكلة — جرّب تاني.';return}
+   if(d.job){waitJob(d.job,btn);return}
+   show(d);btn.disabled=false;btn.textContent='ابنِ';
+ }).catch(function(){btn.disabled=false;btn.textContent='ابنِ';
    document.getElementById('err').textContent='حصلت مشكلة — جرّب تاني.'})}
+function waitJob(id,btn){
+ document.getElementById('err').textContent='الفيديو بيتعمل دلوقتي — الصفحة بتحدّث لوحدها.';
+ var tick=setInterval(function(){
+  fetch('/builder/job/'+id).then(function(r){return r.json()}).then(function(d){
+   if(d.state==='done'){clearInterval(tick);document.getElementById('err').textContent='';
+     show(d);btn.disabled=false;btn.textContent='ابنِ'}
+   else if(d.state==='error'){clearInterval(tick);document.getElementById('err').textContent='حصلت مشكلة — جرّب تاني.';
+     btn.disabled=false;btn.textContent='ابنِ'}
+  })},4000)}
+function show(d){
+ var out=document.getElementById('out');out.classList.add('on');
+ document.getElementById('frame').src=d.url+'?v='+Date.now();
+ document.getElementById('open').href=d.url;
+ document.getElementById('dl').href=d.url+'/download';
+ document.getElementById('title').textContent=d.title||'';
+ out.scrollIntoView({behavior:'smooth'})}
 """
 
 STUDIO_HTML = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
@@ -171,7 +202,9 @@ STUDIO_HTML = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="u
 <h1>استوديو ذكية</h1><p class="lead">اكتب الطلب، اختار الشكل، واضغط ابنِ — بيطلع تطبيق أو موقع شغّال على رابط.</p>
 <div class="card">
 <div class="seg"><button class="on" data-v="app" onclick="pick('app')">تطبيق</button>
-<button data-v="website" onclick="pick('website')">موقع</button></div>
+<button data-v="website" onclick="pick('website')">موقع</button>
+<button data-v="video" onclick="pick('video')">فيديو</button>
+<button data-v="doc" onclick="pick('doc')">مستند</button></div>
 <label>عايز إيه بالظبط؟</label>
 <textarea id="topic" placeholder="مثال: تطبيق مهام لمتابعة شغلي اليومي — شاشات، أولويات، ومواعيد"></textarea>
 <div id="appOpts">
@@ -188,6 +221,16 @@ STUDIO_HTML = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="u
 <div><label>دفع</label><select id="pay2" onchange="document.getElementById('pay').value=this.value"><option value="no">لأ</option><option value="yes">أيوه</option></select></div>
 <div><label>مين هيستخدمه</label><select id="audience2" onchange="document.getElementById('audience').value=this.value"><option value="customers">عملاء</option><option value="public">الجمهور العام</option></select></div>
 </div></div>
+<div id="videoOpts" style="display:none">
+<div class="grid">
+<div><label>مدة الفيديو</label><select id="duration">
+<option value="10">١٠ ثواني</option><option value="30" selected>٣٠ ثانية</option>
+<option value="60">دقيقة</option></select></div>
+<div><label>الصوت</label><select id="voice">
+<option value="egyptian" selected>مصري</option><option value="arabic">عربي فصحى</option>
+<option value="foreign">أجنبي</option></select></div>
+</div></div>
+<div id="docHint" style="display:none"><p class="note">مستند مرتب جاهز للقراءة والطباعة والتنزيل.</p></div>
 <div class="grid">
 <div><label>اللغة</label><select id="lang"><option value="ar">عربي</option><option value="en">إنجليزي</option><option value="both">الاتنين</option></select></div>
 <div><label>الألوان</label><select id="colors"><option value="light">فاتح</option><option value="dark">غامق</option><option value="brand">ألوان البراند</option></select></div>
@@ -204,6 +247,107 @@ STUDIO_HTML = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="u
 
 def studio_page() -> str:
     return STUDIO_HTML.replace("__CSS__", STUDIO_CSS).replace("__JS__", STUDIO_JS)
+
+
+DOC_PROMPT = """اكتب مستند عربي منظم عن الموضوع ده، جاهز للاستخدام.
+رجّع JSON بس: {"title":"عنوان قصير","sub":"سطر وصف","sections":[{"h":"عنوان القسم","p":["فقرة","فقرة"]}]}
+٤ أقسام، كل قسم فقرة أو اتنين، كلام عملي مفيد ومطابق للموضوع، مفيش حشو ولا إيموجي.
+الموضوع: %s"""
+
+
+def _model_sync(prompt: str, timeout: int = 60) -> str:
+    """نداء موديل من داخل thread الـFlask عبر loop البوت — بيرجع نص فاضي لو مش متاح."""
+    try:
+        import asyncio  # noqa: PLC0415
+        import app as _app  # noqa: PLC0415
+        loop = (_app._holder or {}).get("loop")
+        ai = (_app._holder or {}).get("ai")
+        if loop is None or ai is None:
+            return ""
+        mgr = getattr(ai, "manager", None)
+        if mgr is None:
+            return ""
+        fut = asyncio.run_coroutine_threadsafe(
+            mgr.chat([{"role": "user", "content": prompt}]), loop)
+        reply = fut.result(timeout=timeout)
+        return getattr(reply, "text", "") or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def fill_doc(spec: dict) -> dict:
+    text = _model_sync(DOC_PROMPT % (spec.get("topic") or spec["title"]))
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            data = json.loads(text[start:end + 1])
+            if isinstance(data.get("title"), str) and len(data["title"]) >= 2:
+                spec["title"] = data["title"].strip()[:70]
+            if isinstance(data.get("sub"), str) and len(data["sub"]) >= 4:
+                spec["sub"] = data["sub"].strip()[:160]
+            body = []
+            for sec in (data.get("sections") or [])[:6]:
+                head = str(sec.get("h") or "").strip()
+                paras = sec.get("p") or []
+                if head and paras:
+                    body.append((head, [str(x) for x in paras][:3]))
+            if body:
+                spec["doc_body"] = body
+        except Exception:  # noqa: BLE001
+            pass
+    if not spec.get("doc_body"):
+        ar = spec.get("base") != "en"
+        t = spec.get("topic") or spec["title"]
+        spec["doc_body"] = (
+            [("الفكرة العامة", ["%s — المستند ده بيجمع أهم النقاط بشكل مرتب وجاهز للاستخدام." % t]),
+             ("اللي محتاجه", ["حدد الهدف من المستند", "اكتب النقاط الأساسية", "راجع الأرقام والأسماء"]),
+             ("الخطوات", ["ابدأ بالأهم", "قسّم الشغل على أيام", "راجع النتيجة قبل التسليم"]),
+             ("ملاحظات", ["تقدر تعدّل أي قسم وتنزّل نسخة جديدة في أي وقت."])]
+            if ar else
+            [("Overview", ["%s — a short, ready-to-use document." % t]),
+             ("What you need", ["Set the goal", "List the key points", "Check numbers and names"]),
+             ("Steps", ["Start with what matters", "Split the work by day", "Review before sending"]),
+             ("Notes", ["Edit any section and download a new copy any time."])])
+    return spec
+
+
+_VIDEO_JOBS: dict = {}
+
+
+def _video_job_start(topic: str, values: dict) -> str:
+    """فيديو من صفحة الويب: شغل في thread وحدّه الأعلى، والصفحة بتسأل على حالته."""
+    import threading  # noqa: PLC0415
+    job_id = secrets.token_hex(5)
+    seconds = 10 if str(values.get("duration")) == "10" else (
+        60 if str(values.get("duration")) == "60" else 30)
+    _VIDEO_JOBS[job_id] = {"state": "running", "at": int(time.time()), "title": topic[:70]}
+
+    def worker():
+        try:
+            import asyncio  # noqa: PLC0415
+            import videomake  # noqa: PLC0415
+            work = os.path.join(videomake.VID_DIR, job_id)
+            voice = {"arabic": "ar-SA-HamedNeural", "foreign": "en-US-GuyNeural"}.get(
+                str(values.get("voice") or ""), "ar-EG-ShakirNeural")
+            result = asyncio.run(videomake.build_video(topic, work, seconds=seconds, voice=voice))
+            if not result.get("ok"):
+                _VIDEO_JOBS[job_id].update(state="error", note=result.get("error") or "render")
+                return
+            name = job_id + ".mp4"
+            target = os.path.join(videomake.VID_DIR, name)
+            try:
+                import shutil  # noqa: PLC0415
+                shutil.copyfile(result["file"], target)
+            except Exception:  # noqa: BLE001
+                pass
+            _VIDEO_JOBS[job_id].update(state="done", url="/v/" + name,
+                                       seconds=result.get("seconds"),
+                                       title=(result.get("caption") or topic)[:70])
+        except Exception as exc:  # noqa: BLE001
+            _VIDEO_JOBS[job_id].update(state="error", note=type(exc).__name__)
+
+    threading.Thread(target=worker, daemon=True).start()
+    return job_id
 
 
 def _store_sync(slug: str, html_text: str, meta: dict) -> bool:
@@ -463,6 +607,11 @@ def make_spec(intent: str, values: dict, topic: str, ui_lang: str = "ar") -> dic
         "pages": str(values.get("pages") or "1"),
         "slug": new_slug(),
     }
+    if intent == "doc":
+        spec["archetype"] = "doc"
+        spec["fields"] = []
+        spec["seed"] = []
+        spec["tabs"] = []
     if intent == "website" and spec["kind"] == "shop":
         spec["archetype"] = "store"
         spec["fields"] = [dict(f) for f in ARCH["store"]["fields"]]
@@ -486,8 +635,13 @@ def _tabs(spec: dict) -> list:
 
 # ------------------------------------------------------- model enrichment
 _COPY_PROMPT = """اكتب محتوى عربي مختصر لتطبيق/موقع. رجّع JSON بس، بدون شرح:
-{"title":"اسم قصير (٤ كلمات كحد أقصى)","sub":"سطر وصف واحد","seed":[{"<field>":"قيمة"}]}
-القواعد: seed من ٢ لـ٤ صفوف، القيم قصيرة وواقعية ومطابقة للموضوع، ومفيش أي كلام عن إنها أمثلة.
+{"title":"اسم قصير (٤ كلمات كحد أقصى)","sub":"سطر وصف واحد",
+ "labels":{"<field>":"اسم الحقل بالعربي كما يليق بالموضوع"},
+ "seed":[{"<field>":"قيمة"}]}
+القواعد:
+- labels: لكل حقل في القائمة، اسم من كلمة أو كلمتين يليق بمجال الموضوع (مثال: لمخبز «المهمة» تبقى «الطلب»).
+- seed من ٢ لـ٤ صفوف، القيم قصيرة وواقعية ومطابقة للموضوع، ومفيش أي كلام عن إنها أمثلة.
+- ممنوع تغيير الموضوع: كل حاجة عن نفس اللي اتطلب بالحرف.
 الموضوع: %s
 الحقول: %s"""
 
@@ -515,6 +669,12 @@ async def enrich(spec: dict) -> dict:
             spec["title"] = data["title"].strip()
         if isinstance(data.get("sub"), str) and 4 <= len(data["sub"]) <= 140:
             spec["sub"] = data["sub"].strip()
+        labels = data.get("labels") or {}
+        if isinstance(labels, dict):
+            for f in spec["fields"]:
+                val = labels.get(f["k"])
+                if isinstance(val, str) and 1 <= len(val.strip()) <= 24:
+                    f["ar"] = val.strip()
         keys = {f["k"] for f in spec["fields"]}
         rows = []
         for row in (data.get("seed") or [])[:4]:
@@ -991,8 +1151,48 @@ def build_site(spec: dict) -> str:
     return _page(spec, body, script)
 
 
+DOC_CSS = """
+body{background:#eef0f5;margin:0;padding:24px 12px;font-family:system-ui,Tahoma,Arial,sans-serif}
+.sheet{max-width:820px;margin:0 auto;background:#fff;color:#141821;border-radius:10px;
+box-shadow:0 6px 30px rgba(15,20,35,.12);padding:52px 56px}
+h1{font-size:30px;margin:0 0 6px;line-height:1.3}
+.sub{color:#5b6472;margin:0 0 26px;font-size:15px}
+h2{font-size:18px;margin:26px 0 8px;padding-top:14px;border-top:1px solid #e6e9f2}
+p,li{font-size:15.5px;line-height:1.85;color:#232a36}
+ul{padding-inline-start:22px}
+.meta{font-size:12px;color:#8a93a3;margin-top:34px;border-top:1px solid #eef0f5;padding-top:12px}
+@media print{body{background:#fff;padding:0}.sheet{box-shadow:none;border-radius:0;padding:0}}
+"""
+
+
+def build_doc(spec: dict) -> str:
+    lang = "en" if spec.get("base") == "en" else "ar"
+    direction = "ltr" if lang == "en" else "rtl"
+    title = spec["title"]
+    sub = spec["sub"]
+    body = spec.get("doc_body") or []
+    parts = []
+    for head, text in body:
+        parts.append("<h2>%s</h2>" % _html.escape(head))
+        for para in (text if isinstance(text, list) else [text]):
+            parts.append("<p>%s</p>" % _html.escape(str(para)))
+    return ("<!doctype html><html lang=\"%s\" dir=\"%s\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            "<title>%s</title><style>%s</style></head><body><div class=\"sheet\">"
+            "<h1>%s</h1><p class=\"sub\">%s</p>%s"
+            "<div class=\"meta\">%s</div></div></body></html>"
+            % (lang, direction, _html.escape(title), DOC_CSS, _html.escape(title),
+               _html.escape(sub), "".join(parts),
+               _html.escape("ZakAI · " + time.strftime("%Y-%m-%d"))))
+
+
 def build(spec: dict) -> tuple[str, dict]:
     """يرجّع (html, meta)."""
+    if spec["intent"] == "doc":
+        html_text = build_doc(spec)
+        return html_text, {"slug": spec["slug"], "title": spec["title"], "intent": "doc",
+                           "file_name": spec["file_name"], "at": int(time.time()),
+                           "size": len(html_text)}
     if spec["intent"] == "website" and spec["archetype"] != "store":
         html_text = build_site(spec)
     else:
