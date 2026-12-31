@@ -91,11 +91,26 @@ jobs:
         run: npx cap sync android
 
       - name: Build debug APK
+        id: build
+        continue-on-error: true
         working-directory: android
         run: |
           echo "sdk.dir=$ANDROID_HOME" > local.properties
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleDebug --no-daemon --stacktrace > build.log 2>&1
+          tail -40 build.log
+      - name: Show build log
+        if: always()
+        run: |
+          {
+            echo "### Gradle tail"
+            echo '```'
+            tail -60 android/build.log 2>/dev/null || echo "no log"
+            echo '```'
+          } >> $GITHUB_STEP_SUMMARY
+      - name: Fail if build failed
+        if: steps.build.outcome != 'success'
+        run: exit 1
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
