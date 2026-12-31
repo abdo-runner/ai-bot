@@ -182,6 +182,39 @@ def register(app) -> None:
         resp.headers["X-Robots-Tag"] = "noindex"
         return resp
 
+    @app.route("/a/<slug>/edit", methods=["POST"])
+    def _appbuild_edit(slug):
+        """تعديل على نفس اللينك: HTML الحالي + الطلب → HTML معدّل → publish → فحص 200."""
+        rec = fetch(slug)
+        if rec is KV_DOWN:
+            return jsonify(ok=False, error="لسه بجهز، جرّب بعد ثانية"), 503
+        if not rec:
+            return jsonify(ok=False, error="مفيش حاجة بالرابط ده"), 404
+        data = request.get_json(force=True, silent=True) or {}
+        ask = str(data.get("request") or "").strip()[:400]
+        if not ask:
+            return jsonify(ok=False, error="اكتب التعديل المطلوب"), 400
+        prompt = ("ده كود صفحة HTML شغالة. عدّلها حسب الطلب، وارجع HTML كامل بس "
+                  "من غير أي شرح ومن غير ```:\n\nالطلب: %s\n\nالكود:\n%s"
+                  % (ask, rec["html"][:12000]))
+        out = (_model_sync(prompt, timeout=70) or "").strip()
+        if not out:
+            return jsonify(ok=False, error="مش قادر أعدّل دلوقتي"), 502
+        a, b = out.find("<!doctype"), out.rfind("</html>")
+        if a < 0 or b <= a:
+            a, b = out.find("<html"), out.rfind("</html>")
+        if a < 0 or b <= a:
+            return jsonify(ok=False, error="الموديل رجّع كود مش مفهوم"), 502
+        html_new = out[a:b + 7]
+        meta = dict(rec.get("meta") or {})
+        meta["at"] = int(time.time())
+        meta["edited"] = True
+        if not _store_sync(slug, html_new, meta):
+            return jsonify(ok=False, error="الحفظ فشل"), 500
+        back = fetch(slug)
+        ok = bool(back) and back is not KV_DOWN and back.get("html") == html_new
+        return jsonify(ok=ok, slug=slug, url="/a/" + slug, bytes=len(html_new)), (200 if ok else 502)
+
     @app.route("/builder", methods=["GET"])
     def _studio_page():
         return Response(studio_page(), mimetype="text/html")
@@ -867,6 +900,17 @@ def make_spec(intent: str, values: dict, topic: str, ui_lang: str = "ar") -> dic
     return seed_from_facts(spec)
 
 
+GENERIC_WORDS = ("موقع الكتروني متطور", "موقع إلكتروني متطور", "ابني موقعك الاحترافي",
+                 "منصة رقمية متكاملة", "سرعة فائقة", "تصميم عصري", "استضافة سحابية",
+                 "دعم فني", "حلول تقنية", "كل ما تحتاجه في مكان واحد")
+
+
+def _generic_copy(text) -> bool:
+    """كلام قالب فاضي مالوش علاقة بالنشاط — بنرفضه ونبني من وصف صاحب الحساب."""
+    t = (text or "").strip()
+    return bool(t) and any(w in t for w in GENERIC_WORDS)
+
+
 def _tabs(spec: dict) -> list:
     tabs = ["home", "list", "add"]
     want = {"3": 3, "5": 5, "7": 7}.get(str(spec.get("screens")), 5)
@@ -891,6 +935,10 @@ _COPY_PROMPT = """اكتب محتوى عربي حقيقي لتطبيق/موقع�
 - seed من ٣ لـ٤ صفوف واقعية بنفس أسماء وأرقام الوصف.
 - ممنوع تمامًا: «عنصر تجريبي»، «مثال»، «بيانات تجريبية»، «Sample»، «قيمة»، «0»، أو أي كلام عن إنها أمثلة.
 - ممنوع وصف عام يصلح لأي حد؛ كل سطر لازم يخص النشاط ده بالذات.
+- لو الوصف مش فيه اسم براند: اقترح اسم تجاري عربي قصير ومحدد وابدأ بيه العنوان.
+- العنوان لازم يذكر النشاط نفسه (مثال: «حلويات أم علي — حلويات بيتي في المعادي»).
+- ممنوع تمامًا أي عنوان أو سطر من دول: «موقع الكتروني متطور»، «ابني موقعك الاحترافي»،
+  «منصة رقمية متكاملة»، «سرعة فائقة»، «تصميم عصري»، «استضافة سحابية»، «دعم فني»، «حلول تقنية».
 الوصف: %s
 الحقول: %s"""
 
@@ -914,9 +962,11 @@ async def enrich(spec: dict) -> dict:
         if start < 0 or end <= start:
             return spec
         data = json.loads(text[start:end + 1])
-        if isinstance(data.get("title"), str) and 2 <= len(data["title"]) <= 60:
+        if (isinstance(data.get("title"), str) and 2 <= len(data["title"]) <= 60
+                and not _generic_copy(data["title"])):
             spec["title"] = data["title"].strip()
-        if isinstance(data.get("sub"), str) and 4 <= len(data["sub"]) <= 140:
+        if (isinstance(data.get("sub"), str) and 4 <= len(data["sub"]) <= 140
+                and not _generic_copy(data["sub"])):
             spec["sub"] = data["sub"].strip()
         labels = data.get("labels") or {}
         if isinstance(labels, dict):
@@ -937,7 +987,8 @@ async def enrich(spec: dict) -> dict:
         content = spec.get("content") or {}
         for key, limit in (("hero", 90), ("hero_sub", 140), ("about", 260), ("cta", 24)):
             val = data.get(key)
-            if isinstance(val, str) and 2 <= len(val.strip()) <= limit:
+            if (isinstance(val, str) and 2 <= len(val.strip()) <= limit
+                    and not _generic_copy(val)):
                 content[key] = val.strip()
         feats = []
         for f in (data.get("features") or [])[:3]:
@@ -947,7 +998,8 @@ async def enrich(spec: dict) -> dict:
                 a, b = f[0], f[1]
             else:
                 continue
-            if isinstance(a, str) and isinstance(b, str):
+            if (isinstance(a, str) and isinstance(b, str)
+                    and not _generic_copy(a) and not _generic_copy(b)):
                 feats.append((a.strip()[:60], b.strip()[:120]))
         if feats:
             content["features"] = feats
