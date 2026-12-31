@@ -1,0 +1,8 @@
+{
+  "appId": "com.zakai.app",
+  "appName": "Zakai App",
+  "webDir": "www",
+  "bundledWebRuntime": false,
+  "android": { "allowMixedContent": true },
+  "server": { "androidScheme": "https" }
+}

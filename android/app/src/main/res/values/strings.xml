@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Zakai App</string>
+    <string name="title_activity_main">Zakai App</string>
+    <string name="package_name">com.zakai.app</string>
+    <string name="custom_url_scheme">com.zakai.app</string>
+</resources>
