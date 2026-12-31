@@ -487,6 +487,14 @@ DOC_PROMPT = """اكتب مستند عربي منظم عن الموضوع ده،
 الموضوع: %s"""
 
 
+def _note(msg: str) -> None:
+    try:
+        import app as _app  # noqa: PLC0415
+        _app.log(msg)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _model_sync(prompt: str, timeout: int = 60) -> str:
     """نداء موديل من داخل thread الـFlask عبر loop البوت — بيرجع نص فاضي لو مش متاح."""
     try:
@@ -502,8 +510,12 @@ def _model_sync(prompt: str, timeout: int = 60) -> str:
         fut = asyncio.run_coroutine_threadsafe(
             mgr.chat([{"role": "user", "content": prompt}]), loop)
         reply = fut.result(timeout=timeout)
-        return getattr(reply, "text", "") or ""
-    except Exception:  # noqa: BLE001
+        text = getattr(reply, "text", "") or ""
+        if not text.strip():
+            _note("model returned empty text")
+        return text
+    except Exception as exc:  # noqa: BLE001
+        _note("model call failed: %s: %s" % (type(exc).__name__, str(exc)[:180]))
         return ""
 
 
@@ -971,8 +983,11 @@ async def enrich(spec: dict) -> dict:
         reply = await asyncio.wait_for(
             mgr.chat([{"role": "user", "content": prompt}]), timeout=25)
         text = getattr(reply, "text", "") or ""
+        if not text.strip():
+            _note("enrich: model returned empty")
         start, end = text.find("{"), text.rfind("}")
         if start < 0 or end <= start:
+            _note("enrich: no json in reply: %r" % (text or "")[:120])
             return spec
         data = json.loads(text[start:end + 1])
         if (isinstance(data.get("title"), str) and 2 <= len(data["title"]) <= 60
