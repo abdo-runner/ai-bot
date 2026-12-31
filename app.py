@@ -2290,6 +2290,11 @@ def _render_claim() -> dict | None:
     if conn is not None:
         try:
             with _RENDER_LOCK:
+                # أي جوب عدّى عليه ١٥ دقيقة بيتعلّم failed — جوب ميّت مينفعش يعطّل الطابور للأبد.
+                conn.execute("UPDATE render_queue SET status = 'failed', claimed_at = ? "
+                             "WHERE status IN ('pending', 'claimed') AND created < ?",
+                             (now, now - 900))
+                conn.commit()
                 rows = conn.execute(
                     "SELECT id, payload FROM render_queue WHERE status = 'pending'"
                     " OR (status = 'claimed' AND claimed_at < ?) ORDER BY created LIMIT 1",
