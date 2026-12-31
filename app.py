@@ -1072,19 +1072,15 @@ def _channel_fast_path(bot, ai, msg: dict) -> bool:
     loop = _holder["loop"]
     uid = int(frm["id"])
     if plat == "telegram":
-        m_obj = None
-        for _args in ((msg, bot), (msg,)):
-            try:
-                m_obj = ai.Message.de_json(*_args)
-                break
-            except Exception:  # noqa: BLE001
-                m_obj = None
-        if m_obj is not None:
-            asyncio.run_coroutine_threadsafe(
-                ai.channel_setup_reply(bot, m_obj, uid), loop).result(timeout=60)
-            app.logger.info("channel fast path: telegram setup asked uid=%s", uid)
-            return True
-        return False
+        class _Shim:
+            pass
+        shim = _Shim()
+        shim.chat = _Shim()
+        shim.chat.id = chat.get("id")
+        asyncio.run_coroutine_threadsafe(
+            ai.channel_setup_reply(bot, shim, uid), loop).result(timeout=60)
+        app.logger.info("channel fast path: telegram setup asked uid=%s", uid)
+        return True
     label = (getattr(ai, "PLATFORM_LABEL", {}) or {}).get(plat, "القناة")
     txt = ("أيوه، بمسك قناتك على " + label + " وأنا اللي أرفع وأنشر لوحدي، "
            "مش هتلمس حاجة بعد كده.\nمحتاج ربط حسابك مرة واحدة بس.")
