@@ -3254,6 +3254,18 @@ def chat_command(bot: AsyncTeleBot) -> None:
                                    OVERRIDE_REFUSE if looks_arabic(prompt) else OVERRIDE_REFUSE_EN)
             return
         user = await get_user(message.from_user)
+        if not is_sudo(message.from_user.id):
+            try:
+                _ok_join, _missing = await _joined_all(bot, message.from_user.id)
+                if not _ok_join:
+                    await bot.send_message(
+                        message.chat.id,
+                        "قبل ما نبدأ، لازم تكون مشترك في القناة 👇\n"
+                        "بعد ما تشترك دوس «✅ اشتركت».",
+                        reply_markup=_join_kb(_missing))
+                    return
+            except Exception:  # noqa: BLE001
+                pass
         try:
             await _pro_state_set(user.id, "pro:streak", "0")
             await _pro_state_set(user.id, "pro:active_day", time.strftime("%Y-%m-%d"))
@@ -6091,6 +6103,79 @@ CFG_LABELS = [("cost_image", "صورة"), ("cost_video", "فيديو"), ("cost_f
               ("daily_cap", "سقف يومي")]
 
 
+JOIN_KV = "config:mustjoin"
+
+
+def must_join_channels() -> list:
+    """قنوات الاشتراك الإجباري المحفوظة."""
+    try:
+        import site_pages  # noqa: PLC0415
+        data = site_pages._kv_get(JOIN_KV) or {}
+        chans = data.get("channels") or []
+        return [c for c in chans if isinstance(c, dict) and c.get("id")]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def must_join_save(chans: list) -> bool:
+    try:
+        import site_pages  # noqa: PLC0415
+        return bool(site_pages._kv_put(JOIN_KV, {"channels": chans}))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _joined_all(bot, uid: int):
+    """(اشترك في الكل؟، القنوات الناقصة)"""
+    chans = must_join_channels()
+    if not chans:
+        return True, []
+    missing = []
+    for ch in chans:
+        try:
+            m = await bot.get_chat_member(ch["id"], uid)
+            st = str(getattr(m, "status", "") or "")
+            if st not in ("member", "administrator", "creator"):
+                missing.append(ch)
+        except Exception:  # noqa: BLE001
+            missing.append(ch)
+    return (not missing), missing
+
+
+def _join_kb(missing: list):
+    from telebot.types import InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM  # noqa: PLC0415
+    kb = IKM()
+    for ch in missing:
+        handle = str(ch.get("handle") or ch.get("id") or "").lstrip("@")
+        title = ch.get("title") or ("@" + handle)
+        kb.row(IKB("➕ اشترك في " + title, url="https://t.me/" + handle))
+    kb.row(IKB("✅ اشتركت", callback_data="jg:check"))
+    return kb
+
+
+def _adm_join_text() -> str:
+    chans = must_join_channels()
+    lines = ["📢 <b>قناة الاشتراك الإجباري</b>", "━━━━━━━━━━━━━━"]
+    if not chans:
+        lines.append("مفيش قناة مطلوبة حاليًا — البوت مفتوح للكل.")
+    else:
+        for i, ch in enumerate(chans, 1):
+            lines.append(f"{i}. <b>{ch.get('title') or ch.get('id')}</b> — <code>{ch.get('id')}</code>")
+        lines.append("━━━━━━━━━━━━━━")
+        lines.append("أي مستخدم مش مشترك مش هيقدر يستخدم البوت.")
+    return "\n".join(lines)
+
+
+def _adm_join_kb():
+    from telebot.types import InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM  # noqa: PLC0415
+    kb = IKM()
+    for i, ch in enumerate(must_join_channels()):
+        kb.row(IKB("🗑 حذف " + str(ch.get("title") or ch.get("id")), callback_data="adm:chdel:%d" % i))
+    kb.row(IKB("➕ إضافة قناة", callback_data="adm:chadd"))
+    kb.row(IKB("⬅️ رجوع", callback_data="adm:home"), IKB("✖️ خروج", callback_data="adm:close"))
+    return kb
+
+
 def _adm_settings_text() -> str:
     cfg = _adm_config()
     lines = ["⚙️ <b>الإعدادات</b>", "━━━━━━━━━━━━━━"]
@@ -6113,6 +6198,7 @@ def _adm_settings_kb():
             row = []
     if row:
         kb.row(*row)
+    kb.row(IKB("📢 قناة الاشتراك الإجباري", callback_data="adm:ch"))
     kb.row(IKB("⬅️ رجوع", callback_data="adm:home"), IKB("✖️ خروج", callback_data="adm:close"))
     return kb
 
@@ -6130,6 +6216,39 @@ def _adm_points_text() -> str:
     lines.append("━━━━━━━━━━━━━━")
     lines.append("للتعديل: <code>اسم=رقم</code> مثال: <code>cost_video=3</code>")
     return "\n".join(lines)
+
+
+def join_gate_handler(bot: AsyncTeleBot) -> None:
+    """زرار «اشتركت»: يعيد الفحص من تليجرام نفسه قبل ما يسمح بالدخول."""
+
+    @bot.callback_query_handler(func=lambda c: (c.data or "") == "jg:check")
+    async def _(call: CallbackQuery) -> None:
+        if call.from_user is None:
+            await bot.answer_callback_query(call.id)
+            return
+        uid = int(call.from_user.id)
+        try:
+            ok, missing = await _joined_all(bot, uid)
+        except Exception:  # noqa: BLE001
+            ok, missing = False, must_join_channels()
+        if ok:
+            await bot.answer_callback_query(call.id, "تمام ✅")
+            chat_id = call.message.chat.id if call.message else uid
+            try:
+                user = await get_user(call.from_user)
+                t = translate(user)
+                await bot.send_message(chat_id, "تمام ✅ كمّل عادي.", reply_markup=main_menu(t))
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        await bot.answer_callback_query(call.id, "لسه مش مشترك في القناة", show_alert=True)
+        if call.message:
+            try:
+                await bot.edit_message_reply_markup(
+                    chat_id=call.message.chat.id, message_id=call.message.message_id,
+                    reply_markup=_join_kb(missing))
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def admin_panel_bot(bot: AsyncTeleBot) -> None:
@@ -6168,6 +6287,28 @@ def admin_panel_bot(bot: AsyncTeleBot) -> None:
             except Exception:  # noqa: BLE001
                 pass
             ADM_STATE.pop(int(call.from_user.id), None)
+            return
+        if section == "ch":
+            ADM_STATE.pop(int(call.from_user.id), None)
+            await _show(chat_id, _adm_join_text(), _adm_join_kb(), edit_id)
+            return
+        if section == "chadd":
+            ADM_STATE[int(call.from_user.id)] = {"action": "join_add"}
+            await _show(chat_id,
+                        "ابعت معرف القناة: <code>@username</code> أو <code>-100...</code>\n"
+                        "لازم البوت يكون أدمن فيها عشان يقدر يتأكد من العضوية.",
+                        _adm_back_kb(), edit_id)
+            return
+        if section == "chdel" and len(parts) >= 3:
+            try:
+                idx = int(parts[2])
+            except ValueError:
+                idx = -1
+            chans = must_join_channels()
+            if 0 <= idx < len(chans):
+                chans.pop(idx)
+                must_join_save(chans)
+            await _show(chat_id, _adm_join_text(), _adm_join_kb(), edit_id)
             return
         if section == "cfg" and len(parts) >= 3:
             key = parts[2]
@@ -6260,6 +6401,31 @@ def admin_panel_bot(bot: AsyncTeleBot) -> None:
         state = ADM_STATE.get(int(message.from_user.id)) or {}
         action = state.get("action")
         text = (message.text or "").strip()
+        if action == "join_add":
+            ident = text.strip()
+            if not ident:
+                await _show(message.chat.id, "مفيش نص.", _adm_join_kb())
+                return
+            target = ident if ident.startswith("-") else ("@" + ident.lstrip("@"))
+            try:
+                chat = await bot.get_chat(target)
+                title = getattr(chat, "title", "") or ident
+                handle = getattr(chat, "username", "") or ""
+                chans = must_join_channels()
+                chans.append({"id": getattr(chat, "id", target), "handle": handle,
+                              "title": title})
+                if must_join_save(chans):
+                    ADM_STATE.pop(int(message.from_user.id), None)
+                    await _show(message.chat.id,
+                                f"✅ اتضافت: <b>{title}</b>\n\n" + _adm_join_text(),
+                                _adm_join_kb())
+                else:
+                    await _show(message.chat.id, "الحفظ فشل.", _adm_join_kb())
+            except Exception as exc:  # noqa: BLE001
+                await _show(message.chat.id,
+                            "مقدرتش أقرأ القناة: " + type(exc).__name__
+                            + "\nاتأكد إن البوت أدمن فيها وإن المعرف صح.", _adm_join_kb())
+            return
         if action == "set" and state.get("key"):
             key = state.get("key")
             value = text.strip().replace("٬", "").replace(",", "")
@@ -6484,6 +6650,7 @@ def proactive_loop(bot: AsyncTeleBot) -> None:
 
 def register(bot: AsyncTeleBot) -> None:
     payment_handlers(bot)
+    join_gate_handler(bot)
     admin_panel_bot(bot)
     proactive_loop(bot)
     admin_button_handler(bot)
