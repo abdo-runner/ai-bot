@@ -1183,10 +1183,15 @@ async def image_prompt_en(text: str) -> str:
         if out and not AR_RE.search(out):
             return out[:400]
         if out:
-            logger.warning("image prompt still arabic, gloss fallback used")
+            logger.warning("image prompt still arabic, trying gloss")
     except Exception as exc:  # noqa: BLE001
         logger.warning("image prompt translate failed: %s", type(exc).__name__)
-    return (gloss_translate(text) or text)[:400]
+    gloss = (gloss_translate(text) or "").strip()
+    if gloss and not AR_RE.search(gloss):
+        return gloss[:400]
+    # مفيش ترجمة سليمة: منبعتش عربي خام للمزوّد (بيطلع صورة ملهاش علاقة)
+    logger.warning("image prompt could not be translated to english")
+    return ""
 
 
 def _image_bytes(url: str) -> bytes | None:
@@ -1277,7 +1282,9 @@ async def generate_image(prompt: str, width: int = 1024, height: int = 1024,
     """بايتس صورة حقيقية أو None — بيعيد لوحده من غير ما يكلّم المستخدم."""
     text = await image_prompt_en(prompt)
     if not text:
+        logger.warning("image prompt empty after translate: %r", (prompt or "")[:80])
         return None
+    logger.info("image prompt final: %s", text[:300])
     global IMAGE_LAST_ATTEMPTS
     attempts: list[dict] = []
     IMAGE_LAST_ATTEMPTS = attempts
@@ -1304,17 +1311,22 @@ async def generate_image(prompt: str, width: int = 1024, height: int = 1024,
         if raw:
             logger.info("image ok: %s %d ms %d bytes", name, ms, len(raw))
             return raw
-    for attempt in range(tries):
-        try:
-            url = pollinations.image(text, width=width, height=height,
-                                     seed=secrets.randbelow(1_000_000_000))
-            raw = await asyncio.to_thread(_image_bytes, url)
+    # Pollinations اتشال من مسار الإرسال: بيحط علامة مائية على الصورة.
+    for attempt in range(min(2, tries)):
+        for name, call in chain[:2]:
+            started = time.time()
+            try:
+                raw = await call()
+            except Exception as exc:  # noqa: BLE001
+                attempts.append({"provider": name + "#retry", "ok": False,
+                                 "ms": int((time.time() - started) * 1000),
+                                 "error": type(exc).__name__})
+                continue
+            attempts.append({"provider": name + "#retry", "ok": bool(raw),
+                             "ms": int((time.time() - started) * 1000), "error": "" if raw else "empty"})
             if raw:
-                attempts.append({"provider": "pollinations", "ok": True, "ms": 0, "error": ""})
+                logger.info("image ok (retry): %s %d bytes", name, len(raw))
                 return raw
-            attempts.append({"provider": "pollinations", "ok": False, "ms": 0, "error": "empty"})
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("image attempt %d failed: %s", attempt + 1, type(exc).__name__)
         await asyncio.sleep(2 + attempt * 3)
     return None
 
@@ -2575,6 +2587,8 @@ def _image_request(prompt: str) -> str | None:
 
 
 _IMG_PENDING: dict = {}
+_IMG_LAST_SUBJECT: dict = {}
+_CORRECTION_RE = re.compile(r"^(?:لا|لأ|مش|قصدي|قصدى|قصده|غلط|مش كده|تاني|تانى|بدل|غير|غيّر|عدّل|اعدل|أعدل)\b", re.I)
 
 
 def _img_pending_set(uid: int, extra: str = "") -> None:
@@ -3466,6 +3480,10 @@ def chat_command(bot: AsyncTeleBot) -> None:
             _waiting = _img_pending_take(_uid_now)
             if _waiting is not None and prompt.strip():
                 _img_subject = prompt.strip()
+        if _img_subject is None and _CORRECTION_RE.match(prompt.strip()):
+            # تصحيح لصورة سابقة: توليد جديد فورًا بنفس الطلب المعدّل
+            if _IMG_LAST_SUBJECT.get(_uid_now) or _IMG_LAST_SUBJECT:
+                _img_subject = prompt.strip()
         if _img_subject is not None and not _img_subject.strip():
             # طلب صورة من غير موضوع: سؤال واحد قصير، والإجابة اللي بعدها تكمّل التوليد
             _img_pending_set(_uid_now)
@@ -3477,6 +3495,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
             return
         if _img_subject is not None:
             _subject = _img_subject.strip()
+            _IMG_LAST_SUBJECT[_uid_now] = _subject
             try:
                 await bot.send_chat_action(message.chat.id, "upload_photo")
                 raw = await generate_image(_subject, width=1024, height=1024)
