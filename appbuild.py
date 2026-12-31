@@ -315,7 +315,10 @@ _VIDEO_JOBS: dict = {}
 
 
 def _video_job_start(topic: str, values: dict) -> str:
-    """فيديو من صفحة الويب: شغل في thread وحدّه الأعلى، والصفحة بتسأل على حالته."""
+    """فيديو من صفحة الويب: بنحطه في نفس طابور البوت، والرندر بيحصل على GitHub Actions.
+
+    مفيش أي رندر جوّه عملية الويب — ده اللي كان بيقتل الخدمة ويضيّع الفيديو.
+    """
     import threading  # noqa: PLC0415
     job_id = secrets.token_hex(5)
     seconds = 10 if str(values.get("duration")) == "10" else (
@@ -324,25 +327,28 @@ def _video_job_start(topic: str, values: dict) -> str:
 
     def worker():
         try:
-            import asyncio  # noqa: PLC0415
-            import videomake  # noqa: PLC0415
-            work = os.path.join(videomake.VID_DIR, job_id)
+            import time as _t  # noqa: PLC0415
+            import app  # noqa: PLC0415
             voice = {"arabic": "ar-SA-HamedNeural", "foreign": "en-US-GuyNeural"}.get(
                 str(values.get("voice") or ""), "ar-EG-ShakirNeural")
-            result = asyncio.run(videomake.build_video(topic, work, seconds=seconds, voice=voice))
-            if not result.get("ok"):
-                _VIDEO_JOBS[job_id].update(state="error", note=result.get("error") or "render")
-                return
-            name = job_id + ".mp4"
-            target = os.path.join(videomake.VID_DIR, name)
-            try:
-                import shutil  # noqa: PLC0415
-                shutil.copyfile(result["file"], target)
-            except Exception:  # noqa: BLE001
-                pass
-            _VIDEO_JOBS[job_id].update(state="done", url="/v/" + name,
-                                       seconds=result.get("seconds"),
-                                       title=(result.get("caption") or topic)[:70])
+            opts = {"target": seconds, "duration": seconds, "fast": False, "voice": voice}
+            app_id = app.start_video_job(topic, None, None, None, opts)
+            deadline = _t.time() + 900
+            while _t.time() < deadline:
+                job = app.VIDEO_JOBS.get(app_id) or {}
+                state = str(job.get("status") or "")
+                if state == "done":
+                    _VIDEO_JOBS[job_id].update(
+                        state="done", url=job.get("url") or ("/v/" + app_id + ".mp4"),
+                        seconds=job.get("render_seconds") or 0,
+                        title=(job.get("caption") or topic)[:70])
+                    return
+                if state in ("error", "quota_done"):
+                    _VIDEO_JOBS[job_id].update(state="error",
+                                               note=job.get("error") or state)
+                    return
+                _t.sleep(3)
+            _VIDEO_JOBS[job_id].update(state="error", note="timeout")
         except Exception as exc:  # noqa: BLE001
             _VIDEO_JOBS[job_id].update(state="error", note=type(exc).__name__)
 
