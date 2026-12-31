@@ -1061,9 +1061,12 @@ def _channel_fast_path(bot, ai, msg: dict) -> bool:
     if not text or chat.get("type") != "private" or not frm.get("id"):
         return False
     fn = getattr(ai, "channel_request_platform", None)
+    app.logger.info("fp probe: type=%r uid=%r fn=%s text=%r",
+                    chat.get("type"), frm.get("id"), bool(fn), text[:40])
     if fn is None:
         return False
     plat = fn(text)
+    app.logger.info("fp probe: plat=%r", plat)
     if plat is None:
         return False
     loop = _holder["loop"]
