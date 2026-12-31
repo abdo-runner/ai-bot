@@ -3500,26 +3500,10 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 except Exception:  # noqa: BLE001
                     logger.exception("doc send failed")
                 return
-            if intent == "video" and VIDEO_HOOK and topic:
-                if not await points_gate_ids(bot, chat_id, uid, "video"):
-                    return
-                opts = video_options(topic)
-                _dur = values.get("duration")
-                try:
-                    _dur_i = max(10, min(90, int(str(_dur)))) if _dur else None
-                except Exception:  # noqa: BLE001
-                    _dur_i = None
-                opts.update({"style": values.get("style"), "duration": _dur,
-                             "target": _dur_i or opts.get("target"),
-                             "voice": VOICE_MAP.get(values.get("voice") or "", values.get("voice")),
-                             "overlay": values.get("overlay"),
-                             "brief": brief})
-                await bot.send_message(chat_id, _video_eta())
-                try:
-                    VIDEO_HOOK(topic, chat_id, None, opts=opts)
-                except Exception as exc:  # noqa: BLE001
-                    logger.exception("video hook failed")
-                    await bot.send_message(chat_id, USER_ERR)
+            if intent == "video" and topic:
+                import videomake  # noqa: PLC0415
+                await videomake.flow_go(bot, chat_id, uid, dict(values, topic=topic))
+                return
             elif topic:
                 await respond(call.message, topic)
             else:
@@ -5227,16 +5211,63 @@ async def _voice_later(chat_id: int, spoken: str, gender: str, full_text: str = 
         logger.exception("text fallback send failed")
 
 
+_CARTESIA_VOICE_PICK: dict = {"at": 0.0, "id": ""}
+
+
+def _cartesia_voice_auto() -> str:
+    """يختار voice id من كتالوج Cartesia لو مفيش voice مضبوط — صوت عربي/بنت أولًا."""
+    now = time.time()
+    if _CARTESIA_VOICE_PICK["id"] and now - _CARTESIA_VOICE_PICK["at"] < 3600:
+        return _CARTESIA_VOICE_PICK["id"]
+    key = _cartesia_tts_key()
+    if not key:
+        return ""
+    try:
+        req = urllib.request.Request("https://api.cartesia.ai/voices",
+                                     headers={"Authorization": "Bearer " + key,
+                                              "Cartesia-Version": CARTESIA_VERSION})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode())
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("cartesia voices failed: %s", type(exc).__name__)
+        return ""
+    items = data if isinstance(data, list) else (data.get("data") or [])
+    pick = ""
+    for want_ar in (True, False):
+        for v in items:
+            if not isinstance(v, dict):
+                continue
+            vid = v.get("id") or ""
+            if not vid:
+                continue
+            lang = str(v.get("language") or "").lower()
+            gender = str(v.get("gender") or "").lower()
+            name = str(v.get("name") or "").lower()
+            if want_ar and not (lang.startswith("ar") or "arab" in name or "arab" in lang):
+                continue
+            if gender and gender not in ("female", "feminine") and want_ar:
+                continue
+            pick = vid
+            break
+        if pick:
+            break
+    if pick:
+        _CARTESIA_VOICE_PICK["id"] = pick
+        _CARTESIA_VOICE_PICK["at"] = now
+    return pick
+
+
 def _cartesia_voice_id() -> str:
-    """voice id لـCartesia: من env، أو من سر الأدمن، أو الافتراضي."""
+    """voice id لـCartesia: من env، أو سر الأدمن، أو اختيار تلقائي من الكتالوج."""
     cid = (CARTESIA_FEMALE_DEFAULT or "").strip()
     if cid:
         return cid
     try:
         import admin_panel  # noqa: PLC0415
-        return (admin_panel.secret_get("tts:cartesia_voice") or "").strip()
+        cid = (admin_panel.secret_get("tts:cartesia_voice") or "").strip()
     except Exception:  # noqa: BLE001
-        return ""
+        cid = ""
+    return cid or _cartesia_voice_auto()
 
 
 def voice_providers() -> dict:
@@ -5463,6 +5494,100 @@ def _split_for_telegram(text: str, limit: int = 3800) -> list[str]:
     if buf:
         parts.append(buf)
     return parts or [body[:limit]]
+
+
+# ---------------------------------------------------------------- تطبيع النص قبل الصوت
+_TASHKEEL = "\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed"
+_AR_ONES = ["صفر", "واحد", "اتنين", "تلاتة", "أربعة", "خمسة", "ستة", "سبعة", "تمانية", "تسعة"]
+_AR_TEENS = ["عشرة", "حداشر", "اتناشر", "تلتاشر", "أربعتاشر", "خمستاشر", "ستاشر",
+             "سبعتاشر", "تمنتاشر", "تسعتاشر"]
+_AR_TENS = ["", "عشرة", "عشرين", "تلاتين", "أربعين", "خمسين", "ستين", "سبعين", "تمانين", "تسعين"]
+_AR_HUND = ["", "مية", "ميتين", "تلتمية", "ربعمية", "خمسمية", "ستمية", "سبعمية", "تمنممية", "تسعمية"]
+_LATIN_MAP = {"facebook": "فيسبوك", "google": "جوجل", "youtube": "يوتيوب", "telegram": "تليجرام",
+              "whatsapp": "واتساب", "instagram": "انستجرام", "tiktok": "تيك توك", "twitter": "تويتر",
+              "openai": "أوبن إيه آي", "chatgpt": "شات جي بي تي", "api": "إيه بي آي", "app": "تطبيق",
+              "video": "فيديو", "ok": "أوكي", "ai": "إيه آي", "gpt": "جي بي تي", "pdf": "بي دي إف",
+              "url": "لينك", "link": "لينك", "site": "موقع", "website": "موقع", "email": "إيميل"}
+_LETTERS = {"a": "ا", "b": "ب", "c": "ك", "d": "د", "e": "ي", "f": "ف", "g": "ج", "h": "ه",
+            "i": "ي", "j": "ج", "k": "ك", "l": "ل", "m": "م", "n": "ن", "o": "و", "p": "ب",
+            "q": "ق", "r": "ر", "s": "س", "t": "ت", "u": "و", "v": "ف", "w": "و", "x": "كس",
+            "y": "ي", "z": "ز"}
+_DIGRAPHS = (("sh", "ش"), ("ch", "تش"), ("th", "ث"), ("kh", "خ"), ("gh", "غ"), ("ph", "ف"),
+             ("oo", "و"), ("ee", "ي"), ("ou", "و"), ("ck", "ك"), ("qu", "كو"))
+
+
+def _ar_number(n: int) -> str:
+    """رقم بالمصري: ٢٠٢٦ → ألفين وستة وعشرين."""
+    n = int(n)
+    if n < 0:
+        return "سالب " + _ar_number(-n)
+    if n < 10:
+        return _AR_ONES[n]
+    if n < 20:
+        return _AR_TEENS[n - 10]
+    if n < 100:
+        t, u = divmod(n, 10)
+        return (_AR_ONES[u] + " و" + _AR_TENS[t]) if u else _AR_TENS[t]
+    if n < 1000:
+        h, r = divmod(n, 100)
+        head = _AR_HUND[h]
+        return head + ((" و" + _ar_number(r)) if r else "")
+    if n < 1000000:
+        th, r = divmod(n, 1000)
+        if th == 1:
+            head = "ألف"
+        elif th == 2:
+            head = "ألفين"
+        elif th <= 10:
+            head = _ar_number(th) + " آلاف"
+        else:
+            head = _ar_number(th) + " ألف"
+        return head + ((" و" + _ar_number(r)) if r else "")
+    m, r = divmod(n, 1000000)
+    head = "مليون" if m == 1 else ("مليونين" if m == 2 else _ar_number(m) + " مليون")
+    return head + ((" و" + _ar_number(r)) if r else "")
+
+
+def _translit(word: str) -> str:
+    """كلمة لاتينية → حروف عربية بنطق مصري تقريبي."""
+    low = word.lower()
+    if low in _LATIN_MAP:
+        return _LATIN_MAP[low]
+    out, i = "", 0
+    while i < len(low):
+        for src, dst in _DIGRAPHS:
+            if low.startswith(src, i):
+                out += dst
+                i += len(src)
+                break
+        else:
+            ch = low[i]
+            if ch.isdigit():
+                out += _ar_number(int(ch))
+            else:
+                out += _LETTERS.get(ch, "")
+            i += 1
+    return out or word
+
+
+def tts_normalize(text: str) -> str:
+    """ينضّف النص قبل TTS: ماركداون/إيموجي/تشكيل/تطويل، أرقام بالحروف، لاتيني بحروف عربية."""
+    t = text or ""
+    t = re.sub(r"```.*?```", " ", t, flags=re.S)
+    t = re.sub(r"[*_`#>~|]+", " ", t)
+    t = re.sub(r"\[[^\]]*\]\([^)]*\)", " ", t)          # لينكات ماركداون
+    t = re.sub(r"https?://\S+", " لينك ", t)
+    t = re.sub("[" + _TASHKEEL + "]", "", t)
+    t = t.replace("\u0640", "")
+    t = re.sub(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]", " ", t)
+    t = t.replace("%", " في المية ").replace("&", " و ").replace("+", " زائد ")
+    t = t.replace("$", " دولار ").replace("=", " يساوي ").replace("@", " ")
+    t = re.sub(r"(?<=\d)\s*[/:]\s*(?=\d)", " و ", t)
+    t = re.sub(r"(\d)\s*,\s*(\d)", r"\1\2", t)
+    t = re.sub(r"\d+", lambda m: _ar_number(int(m.group(0))) if len(m.group(0)) <= 9 else m.group(0), t)
+    t = re.sub(r"[A-Za-z]+", lambda m: _translit(m.group(0)), t)
+    t = re.sub(r"\s{2,}", " ", t)
+    return t.strip()
 
 
 def _spoken_short(text: str, limit: int = 120) -> str:
@@ -5733,7 +5858,7 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         saved = await ChatSetting.fetch(user.id, VOICE_KEY)
         gender = "female"
         await ChatSetting.put(user.id, GENDER_KEY, "female")
-        spoken = _spoken_short(answer)
+        spoken = tts_normalize(_spoken_short(answer))
         locale = detect_locale(message.from_user, text)
         # صوت بس: مفيش نص جنب الـvoice note
         audio = b""
