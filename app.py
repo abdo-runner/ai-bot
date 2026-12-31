@@ -975,9 +975,15 @@ def _publish_capture(msg: dict) -> bool:
 
 @app.get("/publish/queue")
 def publish_queue_list():
-    if not _key_ok():
-        abort(403)
-    return jsonify(ok=True, items=pq.store_list(PUBLISH_QUEUE_PATH, request.args.get("status")))
+    """قراءة الطابور مفتوحة (عناوين بس) — وكيل النشر بيقرا من غير أي مفتاح.
+
+    بنرجّع حقول غير حساسة بس: مفيش file_id ولا أي حاجة تخص تيليجرام.
+    """
+    items = pq.store_list(PUBLISH_QUEUE_PATH, request.args.get("status"))
+    safe = [{key: item.get(key) for key in
+             ("id", "title", "channel", "bytes", "requested_at", "status", "download_url")}
+            for item in items]
+    return jsonify(ok=True, count=len(safe), items=safe)
 
 
 @app.get("/publish/file/<item_id>")
