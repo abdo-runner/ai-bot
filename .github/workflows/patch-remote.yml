@@ -1,0 +1,29 @@
+name: patch-remote
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: replace _remote_enqueue with the light version
+        run: |
+          python3 - <<'PYEOF'
+          import base64
+          NEW = base64.b64decode("ZGVmIF9yZW1vdGVfZW5xdWV1ZShqb2JfaWQ6IHN0ciwgdG9waWM6IHN0ciwgY2hhdF9pZDogaW50IHwgTm9uZSwga2luZDogc3RyIHwgTm9uZSkgLT4gTm9uZToKICAgICIiItmF2YHZiti0INij2Yog2LTYutmEINiq2YLZitmEINmB2Yog2LnZhdmE2YrYqSDYp9mE2YjZitioOiDYqNmG2LPYrNmR2YQg2KfZhNi32YTYqCDZgdmKINin2YTYt9in2KjZiNixINmI2YbYsdis2ZHYuSDYudmE2Ykg2LfZiNmELgogICAg2KfZhNiz2YPYsdio2Kog2YjYp9mE2LXZiNiqINmI2KfZhNi12YjYsSDYqNiq2KrYudmF2YQg2LnZhNmJIEdpdEh1YiBBY3Rpb25zICjYsNin2YPYsdipIDcg2KzZitis2KcpIOKAlAogICAg2KfZhNiz2YrYsdmB2LEg2YfZhtinIDUxMiDZhdmK2KzYpyDYqNiz2Iwg2YjYo9mKINiq2YjZhNmK2K8g2LXZiNiqINis2YjZkdmHINin2YTYudmF2YTZitipINio2YrZgtiq2YTZh9inINio2YBPT00uIiIiCiAgICBqb2IgPSBWSURFT19KT0JTW2pvYl9pZF0KICAgIGpvYi51cGRhdGUoc3RhdHVzPSJyZW1vdGUiLCBzdGVwcz0icXVldWVkIikKICAgIHNwZWMgPSBfY29udGVudF9zcGVjKGtpbmQpCiAgICBvcHRzID0gam9iLmdldCgib3B0cyIpIG9yIHt9CiAgICBfcmVuZGVyX2VucXVldWUoeyJpZCI6IGpvYl9pZCwgInRvcGljIjogdG9waWMsICJjaGF0X2lkIjogY2hhdF9pZCwKICAgICAgICAgICAgICAgICAgICAgImtpbmQiOiBraW5kIG9yICIiLAogICAgICAgICAgICAgICAgICAgICAidm9pY2UiOiBzcGVjLmdldCgidm9pY2UiLCAiYXItRUctU2hha2lyTmV1cmFsIiksCiAgICAgICAgICAgICAgICAgICAgICJyYXRlIjogc3BlYy5nZXQoInJhdGUiLCAiLTEyJSIpLAogICAgICAgICAgICAgICAgICAgICAidGFyZ2V0Ijogb3B0cy5nZXQoInRhcmdldCIpIG9yIE5vbmUsCiAgICAgICAgICAgICAgICAgICAgICJmYXN0IjogYm9vbChvcHRzLmdldCgiZmFzdCIpKSwKICAgICAgICAgICAgICAgICAgICAgInN0YXR1cyI6ICJwZW5kaW5nIiwgImNyZWF0ZWQiOiBpbnQodGltZS50aW1lKCkpfSkKICAgIF9kaXNwYXRjaF9yZW5kZXJfd29ya2Zsb3coam9iX2lkKQogICAgX2xvZ19qb2IoInZpZGVvIiwgdG9waWMsICJydW5uaW5nIiwgInF1ZXVlZCIpCgo=").decode()
+          src = open("app.py", encoding="utf-8").read()
+          start = src.index("def _remote_enqueue(")
+          end = src.index("\ndef _video_worker(", start)
+          src = src[:start] + NEW + src[end+1:]
+          open("app.py", "w", encoding="utf-8").write(src)
+          import ast
+          ast.parse(open("app.py", encoding="utf-8").read())
+          print("patched, lines:", src.count(chr(10)))
+          PYEOF
+          git config user.email "abdo-runner@users.noreply.github.com"
+          git config user.name "abdo-runner"
+          git add app.py
+          git commit -m "video: web process only enqueues (no script, no voice) - 512MB OOM fix"
+          git push
