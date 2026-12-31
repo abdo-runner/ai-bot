@@ -2549,6 +2549,31 @@ _BUILD_WORDS = ("تطبيق", "أبلكيشن", "ابليكيشن", "موقع", 
                 "app", "website", "site", "code", "landing")
 
 
+_IMAGE_ASK_WORDS = ("اريد", "أريد", "عايز", "عاوز", "محتاج", "اعمل", "أعمل", "انشئ", "أنشئ",
+                    "انشي", "اصنع", "ولد", "ارسم", "ارسمي", "generate", "create", "make", "draw")
+_IMAGE_NOUNS = ("صورة", "صوره", "صور", "image", "picture", "photo", "لوحة", "رسمة")
+_IMAGE_STRIP = ("اريد", "أريد", "عايز", "عاوز", "محتاج", "اعمل", "أعمل", "انشئ", "أنشئ", "انشي",
+                "اصنع", "ارسم", "ارسمي", "لي", "لى", "من فضلك", "لو سمحت", "بس", "كامان", "كمان",
+                "generate", "create", "make", "draw", "an", "a", "image", "picture", "photo",
+                "صورة", "صوره", "لوحة", "رسمة", "انشاء", "إنشاء", "عايزة", "عاوزه")
+
+
+def _image_request(prompt: str) -> str | None:
+    """لو الرسالة طلب صورة: بيرجّع الموضوع (فاضي لو مفيش موضوع). مش طلب صورة: None."""
+    low = (prompt or "").lower()
+    if not any(n in low for n in _IMAGE_NOUNS):
+        return None
+    if not any(w in low for w in _IMAGE_ASK_WORDS):
+        return None
+    subject = low
+    for w in sorted(_IMAGE_STRIP, key=len, reverse=True):
+        subject = re.sub(r"(?<![\w])" + re.escape(w) + r"(?![\w])", " ", subject)
+    subject = " ".join(subject.split())
+    if subject in ("انشاء", "إنشاء", "انشا", "لي", "لى"):
+        subject = ""
+    return subject
+
+
 def _looks_build(text: str) -> bool:
     """طلب بناء/برمجة: ده اللي بياخد الموديل الأقوى، مش الدردشة العادية."""
     low = (text or "").lower()
@@ -3407,6 +3432,31 @@ def chat_command(bot: AsyncTeleBot) -> None:
                                    OVERRIDE_REFUSE if looks_arabic(prompt) else OVERRIDE_REFUSE_EN)
             return
         _tmark("guards", _t0, _cid)
+        _img_subject = _image_request(prompt)
+        if _img_subject is not None:
+            _subject = _img_subject.strip() or "منظر جميل لمصر القديمة والقاهرة التاريخية وقت الغروب"
+            try:
+                await bot.send_chat_action(message.chat.id, "upload_photo")
+                raw = await generate_image(_subject, width=1024, height=1024)
+            except Exception:  # noqa: BLE001
+                raw = None
+            if raw:
+                try:
+                    await bot.send_photo(message.chat.id, photo=raw, caption=_subject[:200])
+                except Exception:  # noqa: BLE001
+                    logger.exception("send photo failed")
+                _tmark("image_done", _t0, _cid)
+                try:
+                    await Usage.bump(message.from_user.id)
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+            await bot.send_message(
+                message.chat.id,
+                "مقدرتش أطلع الصورة دلوقتي — جرّب تاني بعد شوية." if looks_arabic(prompt)
+                else "I couldn't make the image right now — try again in a bit.")
+            _tmark("image_failed", _t0, _cid)
+            return
         user = await get_user(message.from_user)
         _tmark("get_user", _t0, _cid)
         if message.chat.type == "private" and not is_sudo(message.from_user.id):
@@ -6815,11 +6865,21 @@ async def _joined_all_fast(bot, uid: int, ttl: int = 600, timeout: float = 3.0):
         except Exception:  # noqa: BLE001
             return ch
 
-    try:
-        res = await asyncio.wait_for(asyncio.gather(*[_one(c) for c in chans]), timeout=timeout)
-        missing = [c for c in res if c]
-    except Exception:  # noqa: BLE001
+    tasks = [asyncio.create_task(_one(c)) for c in chans]
+    done, pending = await asyncio.wait(tasks, timeout=timeout)
+    for _t in pending:
+        _t.cancel()
+    if not done:
+        # الفحص بطيء: منمنعش المستخدم — النتيجة هتتكاش في المرة الجاية
         return True, []
+    missing = []
+    for _t in done:
+        try:
+            _ch = _t.result()
+        except Exception:  # noqa: BLE001
+            _ch = None
+        if _ch:
+            missing.append(_ch)
     if len(_JOIN_CACHE) > 500:
         _JOIN_CACHE.clear()
     _JOIN_CACHE[uid] = (now, not missing, missing)
