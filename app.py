@@ -122,6 +122,10 @@ def _import_bot_module():
 
 
 PROACTIVE_KEY = "proactive_state"
+# أنواع التحديثات اللي الويبهوك بيستقبلها — لازم my_chat_member عشان تعريف البوت في القناة
+ALLOWED_UPDATES = ["message", "edited_message", "callback_query",
+                   "inline_query", "chosen_inline_result",
+                   "my_chat_member", "chat_member"]
 QUIET_FROM, QUIET_TO = 1, 9            # مفيش رسايل من ١ بعد نص الليل لحد ٩ الصبح
 PROACTIVE_EVERY = 3 * 3600             # كل ٣ ساعات
 
@@ -246,6 +250,7 @@ async def _selfcheck_loop(bot) -> None:
                 "at": int(time.time()),
                 "missing_env": missing,
                 "webhook_url": getattr(info, "url", ""),
+                "allowed_updates": list(getattr(info, "allowed_updates", None) or []),
                 "pending": getattr(info, "pending_update_count", None),
                 "last_error": getattr(info, "last_error_message", None),
                 "last_error_at": getattr(info, "last_error_date", None),
@@ -254,11 +259,15 @@ async def _selfcheck_loop(bot) -> None:
             if missing:
                 problems.append("متغيرات ناقصة: " + ", ".join(missing))
             expected = f"{PUBLIC_URL}/telegram/{SECRET}" if (PUBLIC_URL and SECRET) else ""
-            if expected and getattr(info, "url", "") != expected:
-                problems.append("عنوان الويبهوك مش مطابق")
-                await bot.set_webhook(url=expected, allowed_updates=[
-                    "message", "edited_message", "callback_query",
-                    "inline_query", "chosen_inline_result"])
+            _au = list(getattr(info, "allowed_updates", None) or [])
+            _hook_bad = bool(expected and getattr(info, "url", "") != expected)
+            _upd_bad = bool(_au) and "my_chat_member" not in _au
+            if expected and (_hook_bad or _upd_bad):
+                if _hook_bad:
+                    problems.append("عنوان الويبهوك مش مطابق")
+                else:
+                    problems.append("allowed_updates ناقصة my_chat_member")
+                await bot.set_webhook(url=expected, allowed_updates=ALLOWED_UPDATES)
                 log("الفحص الذاتي: أعدت تسجيل الويبهوك")
             err_at = getattr(info, "last_error_date", None) or 0
             if err_at and time.time() - err_at < 1200:
@@ -375,8 +384,7 @@ def _boot() -> None:
                 try:
                     loop.run_until_complete(bot.set_webhook(
                         url=f"{PUBLIC_URL}/telegram/{SECRET}",
-                        allowed_updates=["message", "edited_message", "callback_query",
-                                         "inline_query", "chosen_inline_result"],
+                        allowed_updates=ALLOWED_UPDATES,
                     ))
                     ok_hook = True
                     break
@@ -3838,6 +3846,8 @@ def stats():
             ai.start_warmer()
         except Exception:  # noqa: BLE001
             pass
+        out["channel_intro"] = getattr(ai, "CHANNEL_INTRO_STATE", None)
+        out["voice_engine_counts"] = dict(getattr(ai, "VOICE_ENGINE_COUNTS", {}) or {})
     return jsonify(out)
 
 
