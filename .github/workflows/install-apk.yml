@@ -1,0 +1,24 @@
+name: install-apk
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack bundle
+        run: |
+          set -e
+          rm -rf /tmp/apk && mkdir -p /tmp/apk
+          unzip -q -o apk-pipeline.zip -d /tmp/apk
+          rm -rf /tmp/apk/.github
+          cp -r /tmp/apk/. .
+          rm -f apk-pipeline.zip
+      - name: Commit
+        run: |
+          git config user.name "apk-installer"
+          git config user.email "apk-installer@users.noreply.github.com"
+          git add -A
+          git commit -m "apk: install capacitor android project" || echo "nothing to commit"
+          git push
