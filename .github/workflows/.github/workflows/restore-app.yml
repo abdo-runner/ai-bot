@@ -1,0 +1,23 @@
+name: restore-app
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: restore app.py without the stale fallback thread
+        run: |
+          git show 4976708:app.py > app.py
+          sed -i '/threading.Thread(target=_remote_fallback, daemon=True).start()/d' app.py
+          python3 -c "import ast;ast.parse(open('app.py').read())"
+          grep -c _remote_fallback app.py || true
+          git config user.email "abdo-runner@users.noreply.github.com"
+          git config user.name "abdo-runner"
+          git add app.py
+          git commit -m "restore app.py: drop stale _remote_fallback thread (NameError blocked every video job)"
+          git push
