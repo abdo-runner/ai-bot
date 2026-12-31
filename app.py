@@ -4672,7 +4672,8 @@ def api_selftest_plan():
     started = time.time()
     try:
         res = asyncio.run_coroutine_threadsafe(
-            asyncio.to_thread(videobig.plan_urls, topic, sec, ""), loop).result(timeout=300)
+            asyncio.to_thread(videobig.plan_urls, topic, sec, "",
+                              None, (request.args.get("plain") or "") != "1"), loop).result(timeout=300)
     except Exception as exc:  # noqa: BLE001
         return jsonify(ok=False, step="plan", error="%s: %s" % (type(exc).__name__, str(exc)[:250]),
                        seconds=round(time.time() - started, 1), mem_before=mem_before), 500
