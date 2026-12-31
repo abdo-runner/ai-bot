@@ -6804,18 +6804,32 @@ CFG_LABELS = [("cost_image", "صورة"), ("cost_video", "فيديو"), ("cost_f
 JOIN_KV = "config:mustjoin"
 
 
+_JOIN_CHANS_CACHE: dict = {"ts": 0.0, "chans": []}
+
+
 def must_join_channels() -> list:
-    """قنوات الاشتراك الإجباري المحفوظة."""
+    """قنوات الاشتراك الإجباري — متكاشة ٥ دقايق.
+
+    قراءة القنوات من قاعدة البيانات كانت بتاخد ١٥ ثانية تحت التنازع، وده كان بيتحسب
+    قبل كل رد. الكاش بيخليها قراءة واحدة كل ٥ دقايق.
+    """
+    now = time.time()
+    if now - float(_JOIN_CHANS_CACHE.get("ts") or 0) < 300:
+        return list(_JOIN_CHANS_CACHE.get("chans") or [])
     try:
         import site_pages  # noqa: PLC0415
         data = site_pages._kv_get(JOIN_KV) or {}
         chans = data.get("channels") or []
-        return [c for c in chans if isinstance(c, dict) and c.get("id")]
+        chans = [c for c in chans if isinstance(c, dict) and c.get("id")]
     except Exception:  # noqa: BLE001
-        return []
+        chans = []
+    _JOIN_CHANS_CACHE["ts"] = now
+    _JOIN_CHANS_CACHE["chans"] = chans
+    return list(chans)
 
 
 def must_join_save(chans: list) -> bool:
+    _JOIN_CHANS_CACHE["ts"] = 0.0
     try:
         import site_pages  # noqa: PLC0415
         return bool(site_pages._kv_put(JOIN_KV, {"channels": chans}))
