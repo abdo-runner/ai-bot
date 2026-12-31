@@ -2427,13 +2427,16 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
                   daily: str | None = None) -> None:
     import time as _time
     job = VIDEO_JOBS[job_id]
+    log(f"video worker start {job_id} topic={topic[:40]!r} chat={chat_id}")
     # المسار الأول: لقطات حقيقية من BigModel CogVideoX في نفس العملية (لو المفتاح موجود).
     # لو فشل، بنرجع للرندر الخارجي بهدوء — من غير أي رسالة خطأ للمستخدم.
     try:
         import videobig  # noqa: PLC0415
         _big_ready = videobig.available()
-    except Exception:  # noqa: BLE001
+        log(f"videobig import ok available={_big_ready}")
+    except Exception as exc:  # noqa: BLE001
         _big_ready = False
+        log(f"videobig import failed: {type(exc).__name__}: {str(exc)[:200]}")
     if _big_ready:
         job.update(status="running", queue_pos=0)
 
@@ -4603,6 +4606,35 @@ def api_selftest_log():
     if pat:
         lines = [ln for ln in lines if pat in ln]
     return jsonify(ok=True, count=len(lines), lines=lines[-n:])
+
+
+@app.get("/api/selftest/bigmodel")
+@require_api_key
+def api_selftest_bigmodel():
+    """فحص مسار BigModel: الاستيراد + المفتاح + (اختياري) لقطة حقيقية واحدة."""
+    out = {"ok": True}
+    try:
+        import videobig  # noqa: PLC0415
+        out["import"] = "ok"
+        out["available"] = bool(videobig.available())
+        out["model"] = getattr(videobig, "MODEL", "")
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, step="import", error="%s: %s" % (type(exc).__name__, str(exc)[:300]))
+    if not out["available"]:
+        return jsonify(**out)
+    if (request.args.get("run") or "") == "1":
+        prompt = (request.args.get("prompt") or "a quiet Cairo street at sunset, people walking").strip()
+        work = os.path.join(tempfile.gettempdir(), "bmtest")
+        os.makedirs(work, exist_ok=True)
+        started = time.time()
+        try:
+            path = videobig.shot(prompt, os.path.join(work, "t0.mp4"), deadline_seconds=300)
+            out["shot"] = {"file": os.path.basename(path), "bytes": os.path.getsize(path),
+                           "seconds": round(time.time() - started, 1)}
+        except Exception as exc:  # noqa: BLE001
+            out["shot_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:300])
+            out["shot_seconds"] = round(time.time() - started, 1)
+    return jsonify(**out)
 
 
 @app.get("/api/selftest/provider")
