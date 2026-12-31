@@ -6,6 +6,7 @@
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -60,6 +61,7 @@ def manual_job():
         "chat_id": None,
         "target": target or None,
         "fast": os.environ.get("MANUAL_FAST", "") == "1",
+        "force_kb": os.environ.get("MANUAL_KB", "") == "1",
     }
 
 
@@ -227,6 +229,83 @@ def make_caption(topic):
     return (txt or topic).strip()[:300]
 
 
+def _first_image(job, work):
+    """صورة للـKen Burns: صورة من الجوب، أو أي صورة في مجلد العمل، أو بوستر مولّد."""
+    src = (job.get("image_url") or job.get("image") or "").strip()
+    if src.startswith("http"):
+        try:
+            path = os.path.join(work, "kb_in.jpg")
+            _download(src, path)
+            if os.path.getsize(path) > 2000:
+                log("kenburns image: من الجوب")
+                return path
+        except Exception as exc:  # noqa: BLE001
+            log("kb image download failed:", type(exc).__name__, str(exc)[:120])
+    try:
+        for name in sorted(os.listdir(work)):
+            if name.lower().endswith((".jpg", ".jpeg", ".png")):
+                path = os.path.join(work, name)
+                if os.path.getsize(path) > 2000:
+                    log("kenburns image:", name)
+                    return path
+    except OSError:
+        pass
+    poster = os.path.join(work, "kb_poster.jpg")
+    for src_filter in ("gradients=s=1280x720:c0=0x0f1220:c1=0x2b3a67:d=1",
+                       "color=c=0x101820:s=1280x720:d=1"):
+        run = cine._run([cine.ffmpeg_exe(), "-v", "error", "-y", "-f", "lavfi",
+                         "-i", src_filter, "-frames:v", "1", poster])
+        if run.returncode == 0 and os.path.exists(poster) and os.path.getsize(poster) > 1000:
+            log("kenburns image: بوستر مولّد")
+            return poster
+    return None
+
+
+def _kenburns_mp4(job, work, audio=None):
+    """MP4 من صورة (Ken Burns) — من غير شبكة ولا مفاتيح. بيرجّع المسار أو None."""
+    img = _first_image(job, work)
+    if not img:
+        return None
+    try:
+        seconds = float(job.get("target") or 5)
+    except (TypeError, ValueError):
+        seconds = 5.0
+    seconds = max(3.0, min(seconds, 30.0))
+    out = os.path.join(work, "kenburns.mp4")
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kenburns.py")
+    args = [sys.executable, script, "--image", img, "--out", out,
+            "--seconds", "%.2f" % seconds]
+    if audio and os.path.exists(audio):
+        args += ["--audio", audio]
+    started = time.time()
+    try:
+        run = subprocess.run(args, capture_output=True, text=True, timeout=180)
+    except Exception as exc:  # noqa: BLE001
+        log("kenburns crashed:", type(exc).__name__, str(exc)[:150])
+        return None
+    log("kenburns:", round(time.time() - started, 2), "s rc", run.returncode,
+        (run.stdout or "")[-160:].replace("\n", " "))
+    if run.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 20000:
+        return out
+    log("kenburns stderr:", (run.stderr or "")[-200:])
+    return None
+
+
+def _fail_or_kenburns(job, job_id, work, caption, error, audio=None):
+    """لو الرندر الذكي فشل: نطلّع MP4 مضمون بدل رسالة فشل."""
+    mp4 = _kenburns_mp4(job, work, audio)
+    if mp4:
+        post_result(job_id, "done",
+                    report={"ok": True, "engine": "kenburns",
+                            "seconds": round(time.time() - STARTED, 1),
+                            "mb": round(os.path.getsize(mp4) / 1048576, 2),
+                            "note": error[:200]},
+                    mp4=mp4, caption=caption)
+        return 0
+    post_result(job_id, "failed", error=error)
+    return 1
+
+
 def run_job(job):
     job_id = job["id"]
     topic = job.get("topic") or "فكرة سريعة"
@@ -240,6 +319,9 @@ def run_job(job):
         caption = make_caption(topic)
     os.makedirs(WORK, exist_ok=True)
     log("job", job_id, "topic:", topic)
+    if job.get("force_kb"):
+        log("force kenburns")
+        return _fail_or_kenburns(job, job_id, WORK, caption, "forced kenburns")
 
     times = job.get("voice_times") or []
     if times:
@@ -248,8 +330,8 @@ def run_job(job):
         lines = cine.split_script(script, cine.scene_plan(job.get("target"), bool(job.get("fast"))))
     log("lines:", len(lines))
     if len(lines) < 3:
-        post_result(job_id, "failed", error="السكربت قصير أوي (%d سطر)" % len(lines))
-        return 1
+        return _fail_or_kenburns(job, job_id, WORK, caption,
+                                 "السكربت قصير أوي (%d سطر)" % len(lines))
 
     durations = []
     engines = set()
@@ -299,9 +381,8 @@ def run_job(job):
         if len(durations) != len(lines):
             # قاعدة صارمة: مفيش فيديو بصوت مختلط. لو كل نداءات الصوت الواحد فشلت،
             # الجوب يفشل ويتعاد بدل ما يتبعت صوت بيغيّر بين السطور.
-            post_result(job_id, "failed",
-                        error="الصوت: نداء واحد فشل — الجوب هيتعاد ومش هتبعت نسخة بصوت مختلط")
-            return 1
+            return _fail_or_kenburns(job, job_id, WORK, caption,
+                                     "الصوت: نداء واحد فشل")
     voice_seconds = round(time.time() - STARTED, 1)
     log("voice done:", voice_seconds, "s via", ",".join(sorted(engines)))
 
@@ -313,8 +394,8 @@ def run_job(job):
                                    fast=bool(job.get("fast")))
     except Exception as exc:  # noqa: BLE001
         log("render failed:", type(exc).__name__, str(exc)[:300])
-        post_result(job_id, "failed", error="الرندر فشل: %s" % str(exc)[:200])
-        return 1
+        return _fail_or_kenburns(job, job_id, WORK, caption,
+                                 "الرندر فشل: %s" % str(exc)[:200])
     log("render done:", round(time.time() - STARTED, 1), "s")
 
     parts = []
