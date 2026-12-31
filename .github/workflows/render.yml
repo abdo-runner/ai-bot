@@ -29,6 +29,10 @@ on:
         description: "الكابشن (اختياري)"
         required: false
         default: ""
+      kb:
+        description: "1 = جرّب مسار Ken Burns على طول"
+        required: false
+        default: "0"
 
 concurrency:
   group: zakai-render
@@ -62,4 +66,5 @@ jobs:
           MANUAL_FAST: ${{ inputs.fast }}
           MANUAL_JOB_ID: ${{ inputs.job_id }}
           MANUAL_CAPTION: ${{ inputs.caption }}
+          MANUAL_KB: ${{ inputs.kb }}
         run: python actions_job.py
