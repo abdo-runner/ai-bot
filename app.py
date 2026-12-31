@@ -345,6 +345,14 @@ def _boot() -> None:
 
         loop.run_until_complete(ai.setup(ai.global_config["database"]))
 
+        # تسخين كاش القنوات قبل أول مستخدم — قراءة قاعدة البيانات كانت بتاخد ١٥ ثانية
+        try:
+            threading.Thread(target=lambda: getattr(ai, "must_join_channels", lambda: None)(),
+                             daemon=True).start()
+            log("join channels cache primed")
+        except Exception as exc:  # noqa: BLE001
+            log(f"join prime failed: {type(exc).__name__}: {exc}")
+
         # لوحة الأدمن: جداول/أعمدة جديدة + نسخة احتياطية قبل أي تغيير في المخطط.
         try:
             import admin_panel  # noqa: PLC0415

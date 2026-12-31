@@ -306,6 +306,23 @@ def _fail_or_kenburns(job, job_id, work, caption, error, audio=None):
     return 1
 
 
+def _fallback_lines(topic, want):
+    """سكربت احتياطي من الموضوع نفسه — عشان الفيديو ما يتحولش لصورة واحدة فاضية."""
+    topic = (topic or "فكرة").strip()
+    base = [
+        topic,
+        "خلينا نتكلم عن %s بشكل بسيط" % topic,
+        "أهم حاجة في %s إنك تشوفها بنفسك" % topic,
+        "وفي الآخر %s تستاهل تجربة" % topic,
+        "خليك معايا وأنا أوريك أكتر عن %s" % topic,
+    ]
+    want = max(3, min(8, int(want or 3)))
+    out = []
+    while len(out) < want:
+        out.append(base[len(out) % len(base)])
+    return out
+
+
 def run_job(job):
     job_id = job["id"]
     topic = job.get("topic") or "فكرة سريعة"
@@ -329,6 +346,12 @@ def run_job(job):
     else:
         lines = cine.split_script(script, cine.scene_plan(job.get("target"), bool(job.get("fast"))))
     log("lines:", len(lines))
+    if len(lines) < 3:
+        want = cine.scene_plan(job.get("target"), bool(job.get("fast")))
+        script = "\n".join(_fallback_lines(topic, want))
+        lines = cine.split_script(script, want)
+        job["script"] = script
+        log("script fallback:", len(lines), "lines for", topic)
     if len(lines) < 3:
         return _fail_or_kenburns(job, job_id, WORK, caption,
                                  "السكربت قصير أوي (%d سطر)" % len(lines))
