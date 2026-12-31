@@ -4290,6 +4290,43 @@ def admin_keyboard():
     return keyboard
 
 
+async def _notify_new_user(bot, message, user) -> None:
+    """إشعار الأدمن بمستخدم جديد — رسالة واحدة مرتبة، وتوصل تليجرام فعلًا."""
+    try:
+        admin = int((os.environ.get("ADMIN_ID") or "0").strip() or 0)
+    except ValueError:
+        return
+    if not admin:
+        return
+    try:
+        total = await User.filter().count()
+    except Exception:  # noqa: BLE001
+        total = 0
+    fu = getattr(message, "from_user", None)
+    name = (getattr(fu, "first_name", "") or "").strip()
+    last = (getattr(fu, "last_name", "") or "").strip()
+    full = (name + " " + last).strip() or getattr(user, "display_name", "") or "بدون اسم"
+    uname = getattr(fu, "username", "") or ""
+    uid = getattr(fu, "id", 0)
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime())
+    text = ("🆕 <b>مستخدم جديد</b>\n"
+            "━━━━━━━━━━━━━━\n"
+            f"👤 <b>{_adm_escape(full)}</b>\n"
+            f"🔗 المعرف: " + (f"@{_adm_escape(uname)}" if uname else "—") + "\n"
+            f"🆔 الآي دي: <code>{uid}</code>\n"
+            f"🕐 الوقت: {when}\n"
+            f"👥 إجمالي المستخدمين: <b>{total}</b>")
+    try:
+        await bot.send_message(admin, text, parse_mode="HTML")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("new-user notify failed: %s", type(exc).__name__)
+
+
+def _adm_escape(value) -> str:
+    return (str("" if value is None else value).replace("&", "&amp;")
+            .replace("<", "&lt;").replace(">", "&gt;"))
+
+
 def start_command(bot: AsyncTeleBot) -> None:
     @bot.message_handler(commands=["start"], func=filter_private)
     async def _(message: Message) -> None:
@@ -4312,6 +4349,8 @@ def start_command(bot: AsyncTeleBot) -> None:
             welcome_text(t, name, existing is not None),
             reply_markup=admin_keyboard() if is_sudo(user.id) else main_menu(t),
         )
+        if existing is None:
+            await _notify_new_user(bot, message, user)
     @bot.callback_query_handler(func=lambda call: call.data.startswith("menu:"))
     async def _(call: CallbackQuery) -> None:
         if call.message is None:
