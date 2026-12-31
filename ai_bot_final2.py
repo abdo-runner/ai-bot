@@ -6687,7 +6687,63 @@ def proactive_loop(bot: AsyncTeleBot) -> None:
         logger.warning("proactive loop failed: %s", type(exc).__name__)
 
 
+async def _boot_broadcast(bot) -> None:
+    """بث لمرة واحدة عند الإقلاع لو BROADCAST_ON_BOOT=1 — آمن لو الخدمة أعادت التشغيل."""
+    import hashlib  # noqa: PLC0415
+    flag = (os.getenv("BROADCAST_ON_BOOT") or "").strip()
+    text = (os.getenv("BROADCAST_TEXT") or "").strip()
+    if flag != "1" or not text:
+        return
+    try:
+        import site_pages  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return
+    marker = "broadcast:done:" + hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
+
+    def _publish(payload: dict) -> None:
+        try:
+            import app  # noqa: PLC0415
+            app.STATE["broadcast"] = payload
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        prev = site_pages._kv_get("broadcast:last")
+        if prev:
+            _publish(prev)
+        if site_pages._kv_get(marker):
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    await asyncio.sleep(12)
+    try:
+        users = await User.filter()
+    except Exception:  # noqa: BLE001
+        users = []
+    ok = fail = 0
+    for u in users:
+        try:
+            await bot.send_message(int(u.id), text)
+            ok += 1
+        except Exception:  # noqa: BLE001
+            fail += 1
+        await asyncio.sleep(0.05)
+    payload = {"delivered": ok, "failed": fail, "total": len(users),
+               "at": int(time.time())}
+    try:
+        site_pages._kv_put("broadcast:last", payload)
+        site_pages._kv_put(marker, {"done": 1})
+    except Exception:  # noqa: BLE001
+        pass
+    _publish(payload)
+    logger.warning("boot broadcast: delivered=%s failed=%s total=%s", ok, fail, len(users))
+
+
 def register(bot: AsyncTeleBot) -> None:
+    try:
+        asyncio.create_task(_boot_broadcast(bot))
+    except Exception:  # noqa: BLE001
+        pass
     payment_handlers(bot)
     join_gate_handler(bot)
     admin_panel_bot(bot)
