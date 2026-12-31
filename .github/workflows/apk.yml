@@ -103,9 +103,17 @@ jobs:
         if: always()
         run: |
           {
-            echo "### Gradle tail"
+            echo "### Gradle head"
             echo '```'
-            tail -60 android/build.log 2>/dev/null || echo "no log"
+            head -40 android/build.log 2>/dev/null || echo "no log"
+            echo '```'
+            echo "### What went wrong"
+            echo '```'
+            grep -A 12 -m 2 "What went wrong\|FAILURE:" android/build.log 2>/dev/null || echo "no match"
+            echo '```'
+            echo "### Errors"
+            echo '```'
+            grep -m 8 -B 2 -A 4 "error:" android/build.log 2>/dev/null || echo "no errors"
             echo '```'
           } >> $GITHUB_STEP_SUMMARY
       - name: Fail if build failed
