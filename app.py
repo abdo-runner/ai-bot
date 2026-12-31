@@ -965,7 +965,11 @@ def _publish_capture(msg: dict) -> bool:
         rec["download_url"] = url
         _queue_update(str(rec.get("id") or ""), download_url=url)
     log(f"publish queued {rec.get('id')} bytes={rec.get('bytes')}")
-    _tg_send(token, chat_id, "اتحفظ في طابور النشر ✅ — هيترفع على القناة في أقرب وقت.")
+    # السطر اللي بيوصل لعبدو فيه كل حاجة وكيل النشر محتاجها — من غير أي مفتاح
+    line = (f"QUEUE|id={rec.get('id')}|url={url or '(no public url)'}"
+            f"|title={rec.get('title')}|channel={rec.get('channel') or '-'}")
+    _tg_send(token, chat_id,
+             "اتحفظ في طابور النشر ✅ — هيترفع على القناة في أقرب وقت.\n\n" + line)
     return True
 
 
