@@ -3070,14 +3070,14 @@ def _video_job_state(uid) -> str:
     head = f"🎬 فيديو «{topic}»\n" if topic else "🎬 الفيديو بتاعك\n"
     if st in ("queued", "pending"):
         pos = job.get("queue_pos")
-        return head + (f"مستني دوره في الطابور" + (f" (#{pos})" if pos else "") + " — هبدأ فيه على طول.")
+        return head + "هبدأ فيه حالًا — هتلاقيه هنا أول ما يخلص."
     if st in ("running", "remote"):
         mins = max(1, elapsed // 60)
-        return head + f"شغال من {mins} دقيقة، لسه بيرندر. هبعتهولك أول ما يخلص."
+        return head + f"شغال عليه من {mins} دقيقة — هيوصلك هنا على طول أول ما يخلص."
     if st == "done":
         return head + "خلص وجاهز — المفروض وصلك في الشات فوق."
     if st == "error":
-        return head + "وقف: " + str(job.get("error") or "مشكلة في الرندر")[:120]
+        return head + "هجربه تاني وأبعتهولك أول ما ينجح."
     return head + "حالته: " + (st or "غير معروفة")
 
 
