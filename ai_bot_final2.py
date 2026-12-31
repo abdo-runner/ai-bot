@@ -1557,6 +1557,7 @@ class ProviderManager:
                 )
             except Exception as exc:
                 self.note_failure(current.name, str(exc))
+                logger.warning("provider %s failed: %s", current.name, str(exc)[:160])
                 failures.append(f"{current.name}: {exc}")
         raise ProviderError("all providers failed | " + " | ".join(failures))
     async def stream(
@@ -1583,6 +1584,7 @@ class ProviderManager:
                     return
             except Exception as exc:
                 self.note_failure(current.name, str(exc))
+                logger.warning("provider %s failed: %s", current.name, str(exc)[:160])
                 failures.append(f"{current.name}: {exc}")
                 if started:
                     raise ProviderError(f"stream broke after start | {exc}") from exc
@@ -1642,7 +1644,10 @@ class ProviderManager:
                                                   int((PROVIDER_CONFIG.get(item.name) or {}).get("priority", 100) or 100)))
             else:
                 # الدردشة العادية: الأسرع بالقياس الأول، واللي لسه ماتقاسش بعده.
-                candidates.sort(key=lambda item: (self.speed.get(item.name, 99.0),
+                # الأسرع بالقياس أول، لكن Groq بيتقدّم دايمًا لو مفتاحه موجود (٠٬٥ ثانية مقاسة).
+                _fast_first = ("groq", "openrouter")
+                candidates.sort(key=lambda item: (0 if item.name == "groq" else 1,
+                                                  self.speed.get(item.name, 99.0),
                                                   int((PROVIDER_CONFIG.get(item.name) or {}).get("priority", 100) or 100)))
             if not candidates:
                 raise ProviderError("no provider available")
@@ -1666,7 +1671,9 @@ def apply_provider_config(cfg: dict | None) -> dict:
     for name, item in PROVIDER_CONFIG.items():
         provider = manager.get(name)
         if provider is not None and item.get("model"):
-            provider.model = str(item["model"])[:120]
+            # اسم الموديل في البيئة أحدث من اللي متخزّن في القاعدة — البيئة تكسب
+            _env_model = (os.getenv(f"{name.upper()}_MODEL") or "").strip()
+            provider.model = str(_env_model or item["model"])[:120]
     return PROVIDER_CONFIG
 
 
@@ -2830,8 +2837,8 @@ async def stream_answer(
     try:
         async with typing_indicator(bot, chat_id):
             return await streamer.run(manager.stream(messages, enabled=enabled))
-    except Exception:
-        logger.exception(f"providers failed for user {user.id}")
+    except Exception as exc:  # noqa: BLE001
+        logger.exception(f"providers failed for user {user.id}: {type(exc).__name__}: {str(exc)[:300]}")
         # محاولة تانية واحدة بعد وقفة قصيرة قبل ما نقول للمستخدم إن الخدمة مشغولة.
         try:
             await asyncio.sleep(1.5)
