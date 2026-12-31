@@ -42,6 +42,7 @@ except Exception:  # noqa: BLE001
 
 import onboard_boot  # noqa: E402  (يسجّل صفحات الأونبوردنج)
 import appbuild  # noqa: E402  — صفحات التطبيقات المولّدة /a/<slug>
+import videomake  # noqa: E402  — ملفات الفيديو /v/<name>
 
 from flask import (Flask, abort, jsonify, request, send_file, redirect, session,
                    render_template_string, Response)
