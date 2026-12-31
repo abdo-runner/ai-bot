@@ -317,3 +317,44 @@ def _plan(topic: str, count: int, style: str, say) -> tuple[list[str], list[str]
     while len(captions) < count:
         captions.append(topic)
     return prompts, captions, title
+
+def plan_urls(topic: str, seconds: int = 10, style: str = "", say=None) -> dict:
+    """بيسجّل اللقطات على المزوّد ويستنى جاهزيتها، ويرجّع **روابط** بس.
+
+    مفيد للسيرفر الصغير: مفيش تنزيل ولا ffmpeg جوّه العملية — التركيب بره.
+    """
+    say = say or (lambda *a, **k: None)
+    if not available():
+        return {"ok": False, "error": "no-key"}
+    seconds = max(5, min(60, int(seconds or 10)))
+    count = max(1, min(4, int(round(seconds / SHOT_SECONDS))))
+    prompts, captions, title = _plan(topic, count, style, say)
+    tasks = []
+    for i, prompt in enumerate(prompts):
+        try:
+            tasks.append(_submit(prompt))
+            logger.info("big submit ok task=%s (%d/%d)", tasks[-1], i + 1, len(prompts))
+        except Exception as exc:  # noqa: BLE001
+            logger.info("big submit failed: %s", str(exc)[:160])
+            try:  # فلتر المحتوى: وصف محايد
+                neutral = ("cinematic wide establishing shot, golden hour light, calm atmosphere, "
+                           "slow smooth camera move, high detail, no text")
+                tasks.append(_submit(neutral))
+            except Exception as exc2:  # noqa: BLE001
+                logger.info("big neutral submit failed: %s", str(exc2)[:160])
+        if i + 1 < len(prompts):
+            time.sleep(6)
+    if not tasks:
+        return {"ok": False, "error": "no-tasks"}
+    deadline = time.time() + 420
+    urls: list[str] = []
+    for task_id in tasks:
+        try:
+            urls.append(_wait(task_id, deadline))
+            logger.info("big task ready url ok (%d)", len(urls))
+        except Exception as exc:  # noqa: BLE001
+            logger.info("big task failed: %s", str(exc)[:160])
+    if not urls:
+        return {"ok": False, "error": "no-clips"}
+    return {"ok": True, "clips": urls, "captions": captions[:len(urls)],
+            "title": title, "seconds": seconds, "shots": len(urls)}

@@ -2439,57 +2439,48 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
         log(f"videobig import failed: {type(exc).__name__}: {str(exc)[:200]}")
     if _big_ready:
         job.update(status="running", queue_pos=0)
-
-        def _big_worker() -> None:
-            import asyncio as _aio  # noqa: PLC0415
-            work = os.path.join(tempfile.gettempdir(), "vidbig_" + job_id)
-            try:
-                _seconds = int((opts or {}).get("target") or (opts or {}).get("duration") or 10)
-            except Exception:  # noqa: BLE001
-                _seconds = 10
-            _seconds = max(5, min(60, _seconds))
-
-            def _say(*args, **kwargs) -> None:
+        try:
+            _seconds = int((opts or {}).get("target") or (opts or {}).get("duration") or 10)
+        except Exception:  # noqa: BLE001
+            _seconds = 10
+        _seconds = max(5, min(60, _seconds))
+        plan = {"ok": False, "error": "skipped"}
+        try:
+            plan = videobig.plan_urls(topic, _seconds, "")
+        except Exception as exc:  # noqa: BLE001
+            plan = {"ok": False, "error": "%s: %s" % (type(exc).__name__, str(exc)[:140])}
+        if plan.get("ok"):
+            # السيرفر 512 ميجا: مفيش تنزيل ولا ffmpeg هنا — اللقطات بتتركّب على Actions
+            log("video big clips ready: %d" % len(plan.get("clips") or []))
+            spec = _content_spec(kind)
+            _render_enqueue({"id": job_id, "topic": topic, "chat_id": chat_id,
+                             "kind": kind or "",
+                             "voice": spec.get("voice", "ar-EG-ShakirNeural"),
+                             "rate": spec.get("rate", "-12%"),
+                             "target": plan.get("seconds") or _seconds,
+                             "fast": False,
+                             "caption": plan.get("title") or topic,
+                             "clips": plan.get("clips") or [],
+                             "clip_captions": plan.get("captions") or [],
+                             "clip_title": plan.get("title") or "",
+                             "clip_seconds": plan.get("seconds") or _seconds})
+            job.update(status="remote", steps="clips-ready")
+            _log_job("video", topic, "running", "big clips")
+            if jobs_db is not None:
                 try:
-                    log("vidbig: " + " ".join(str(a) for a in args))
+                    jobs_db.start(job_id)
                 except Exception:  # noqa: BLE001
                     pass
-
             try:
-                import videomake  # noqa: PLC0415
-                res = _aio.run(videomake.build_video(topic, work, _say, seconds=_seconds))
+                _dispatch_render_workflow(job_id)
             except Exception as exc:  # noqa: BLE001
-                res = {"ok": False, "error": "%s: %s" % (type(exc).__name__, str(exc)[:140])}
-            path = res.get("file") if res.get("ok") else ""
-            target = job.get("chat_id")
-            bot = _holder.get("bot")
-            if path and os.path.exists(path) and target and bot:
-                try:
-                    with open(path, "rb") as fh:
-                        _bot_call(bot.send_video, target, fh,
-                                  caption=(res.get("caption") or topic)[:200],
-                                  supports_streaming=True)
-                    job.update(status="done", file=path, seconds=res.get("seconds"),
-                               engine=res.get("engine") or "bigmodel")
-                    _log_job("video", topic, "done", "bigmodel")
-                    if jobs_db is not None:
-                        try:
-                            jobs_db.finish(job_id, "done", "")
-                        except Exception:  # noqa: BLE001
-                            pass
-                    return
-                except Exception as exc:  # noqa: BLE001
-                    log(f"vidbig send failed: {type(exc).__name__}: {str(exc)[:120]}")
-            log("vidbig failed (%s) -> remote render" % str(res.get("error"))[:120])
-            try:
-                _remote_enqueue(job_id, topic, chat_id, kind)
-            except Exception as exc:  # noqa: BLE001
-                job.update(status="error", error=str(exc)[:160])
-                _log_job("video", topic, "failed", "big+remote failed")
-
-        # مهم: بنستنى لحد ما الفيديو يخلص بدل ما نرجّع فورًا —
-        # الرجوع الفوري كان بيخلي الـdispatcher يسحب كل الجوبات مع بعض فنقع بالذاكرة.
-        _big_worker()
+                log(f"workflow dispatch failed: {type(exc).__name__}: {str(exc)[:120]}")
+            return
+        log("videobig plan failed (%s) -> remote render" % str(plan.get("error"))[:120])
+        try:
+            _remote_enqueue(job_id, topic, chat_id, kind)
+        except Exception as exc:  # noqa: BLE001
+            job.update(status="error", error=str(exc)[:160])
         return
     # افتراضي: رندر خارجي على GitHub Actions. "local" للتجربة المحلية بس —
     # أي رندر جوّه عملية الويب بيقتل الخدمة على الخطة المجانية.

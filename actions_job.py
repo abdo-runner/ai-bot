@@ -323,8 +323,145 @@ def _fallback_lines(topic, want):
     return out
 
 
+# ---------------------------------------------------------------------------
+# مسار اللقطات الحقيقية (BigModel): تنزيل + قص العلامة + crossfade + نص عربي
+# ---------------------------------------------------------------------------
+CLIP_W, CLIP_H, CLIP_FPS = 1280, 720, 30
+CLIP_CROP = "1140:641:0:0"          # علامة "AI生成" في الركن
+
+
+def _caption_png(text, out, title=False):
+    """صورة شفافة فوق الفيديو بالنص العربي — Pillow مش drawtext (تشكيل عربي مضمون)."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception as exc:  # noqa: BLE001
+        log("PIL missing:", type(exc).__name__)
+        return False
+    font_file = os.environ.get("CLIP_FONT", "")
+    if not font_file or not os.path.exists(font_file):
+        try:
+            import videomake  # noqa: PLC0415
+            font_file = videomake.font_path()
+        except Exception:  # noqa: BLE001
+            font_file = ""
+    if not font_file or not os.path.exists(font_file):
+        return False
+    text = (text or "").strip()
+    if not text:
+        return False
+    try:
+        import videomake  # noqa: PLC0415
+        text = videomake._shaped(text)
+    except Exception:  # noqa: BLE001
+        pass
+    img = Image.new("RGBA", (CLIP_W, CLIP_H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    size = 34 if title else 46
+    font = ImageFont.truetype(font_file, size)
+    width = draw.textlength(text, font=font)
+    if width > CLIP_W * 0.9:
+        while size > 24 and width > CLIP_W * 0.9:
+            size -= 4
+            font = ImageFont.truetype(font_file, size)
+            width = draw.textlength(text, font=font)
+    if title:
+        x, y = 46, 40
+        draw.rectangle([x - 16, y - 8, x + width + 16, y + size + 12], fill=(0, 0, 0, 130))
+    else:
+        x, y = (CLIP_W - width) / 2, CLIP_H - size - 64
+        draw.rectangle([x - 18, y - 8, x + width + 18, y + size + 12], fill=(0, 0, 0, 140))
+    draw.text((x, y), text, font=font, fill=(255, 255, 255, 245))
+    img.save(out)
+    return True
+
+
+def compose_clips(clips, captions, out_path, duration, title=""):
+    """قص العلامة + crossfade + النص العربي + fade — بترجّع True لو الملف اتكتب."""
+    n = len(clips)
+    if not n:
+        return False
+    fade = 0.25
+    seg = (duration + fade * (n - 1)) / n
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    for path in clips:
+        cmd += ["-i", path]
+    overlays = []
+    if title:
+        tp = os.path.join(WORK, "cap_title.png")
+        if _caption_png(title, tp, title=True):
+            overlays.append((tp, 0.2, max(0.6, duration - 0.4)))
+    for i, cap in enumerate(captions[:n]):
+        cp = os.path.join(WORK, "cap_%d.png" % i)
+        if not _caption_png(cap, cp):
+            continue
+        start = max(0.0, i * (seg - fade) + 0.15)
+        end = duration - 0.3 if i == n - 1 else min(duration, (i + 1) * (seg - fade) + fade - 0.1)
+        overlays.append((cp, start, end))
+    for png, _s, _e in overlays:
+        cmd += ["-loop", "1", "-i", png]
+    graph = []
+    for i in range(n):
+        graph.append("[%d:v]trim=0:%.3f,setpts=PTS-STARTPTS,crop=%s,scale=%d:%d:flags=lanczos,"
+                     "setsar=1,fps=%d,format=yuv420p[v%d]" % (i, seg, CLIP_CROP, CLIP_W, CLIP_H, CLIP_FPS, i))
+    cur = "v0"
+    for i in range(1, n):
+        nxt = "x%d" % i
+        graph.append("[%s][v%d]xfade=transition=fade:duration=%.3f:offset=%.3f[%s]"
+                     % (cur, i, fade, i * (seg - fade), nxt))
+        cur = nxt
+    for j, (_png, start, end) in enumerate(overlays):
+        nxt = "o%d" % j
+        graph.append("[%s][%d:v]overlay=0:0:enable='between(t,%.2f,%.2f)'[%s]"
+                     % (cur, n + j, start, end, nxt))
+        cur = nxt
+    graph.append("[%s]fade=t=in:st=0:d=0.3,fade=t=out:st=%.2f:d=0.4[vout]"
+                 % (cur, max(0.0, duration - 0.5)))
+    cmd += ["-filter_complex", ";\n".join(graph), "-map", "[vout]",
+            "-t", "%.3f" % duration, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", out_path]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    if proc.returncode != 0:
+        log("compose failed:", (proc.stderr or "")[-600:])
+        return False
+    return os.path.exists(out_path) and os.path.getsize(out_path) > 20000
+
+
+def _run_clips_job(job, job_id, clips, caption):
+    """جوب لقطات حقيقية: تنزيل اللقطات → تركيب → إرجاع MP4 للبوت."""
+    os.makedirs(WORK, exist_ok=True)
+    seconds = int(job.get("clip_seconds") or job.get("target") or 10)
+    seconds = max(5, min(60, seconds))
+    title = (job.get("clip_title") or job.get("topic") or "")[:70]
+    caps = job.get("clip_captions") or []
+    paths = []
+    for i, url in enumerate(clips):
+        dest = os.path.join(WORK, "clip%d.mp4" % i)
+        try:
+            _download(url, dest)
+            log("clip", i, os.path.getsize(dest), "bytes")
+            paths.append(dest)
+        except Exception as exc:  # noqa: BLE001
+            log("clip download failed", i, type(exc).__name__, str(exc)[:120])
+    if not paths:
+        post_result(job_id, "failed", error="مفيش لقطات اتنزلت")
+        return 1
+    out = os.path.join(WORK, "final.mp4")
+    if not compose_clips(paths, caps, out, seconds, title=title):
+        post_result(job_id, "failed", error="التركيب فشل")
+        return 1
+    report = {"engine": "bigmodel", "clips": len(paths), "seconds": round(time.time() - STARTED, 1),
+              "mb": round(os.path.getsize(out) / 1048576, 2), "target": seconds}
+    log("clips job done:", json.dumps(report, ensure_ascii=False))
+    post_result(job_id, "done", report=report, mp4=out, caption=caption or title)
+    return 0
+
+
 def run_job(job):
     job_id = job["id"]
+    clips = job.get("clips") or []
+    if clips:
+        log("clips job:", job_id, len(clips), "clips")
+        return _run_clips_job(job, job_id, clips, job.get("caption") or "")
     topic = job.get("topic") or "فكرة سريعة"
     script = (job.get("script") or "").strip()
     if not script:
