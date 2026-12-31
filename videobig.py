@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""فيديو حقيقي من BigModel CogVideoX-Flash: لقطات متولّدة → تركيب → MP4.
+
+المفتاح من متغير البيئة BIGMODEL_API_KEY (مش ملف).
+كل لقطة ~٥ ثواني، واللقطات بتتبعت بالتوازي، وبعدها ffmpeg بيقص علامة الركن،
+بيعمل crossfade، ويكتب النص العربي على صورة شفافة فوق الفيديو (Pillow — مفيش drawtext).
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+import videomake
+
+BASE = os.environ.get("BM_BASE", "https://open.bigmodel.cn/api/paas/v4")
+MODEL = os.environ.get("BM_MODEL", "cogvideox-flash")
+SIZE = os.environ.get("BM_SIZE", "1280x720")
+W, H, FPS = 1280, 720, 30
+CROP = "1140:641:0:0"          # علامة "AI生成" في الركن → تتقص
+SHOT_SECONDS = 5.0             # طول اللقطة من المزوّد
+
+
+def key() -> str:
+    return (os.environ.get("BIGMODEL_API_KEY") or os.environ.get("ZHIPU_API_KEY") or "").strip()
+
+
+def available() -> bool:
+    return bool(key())
+
+
+def _req(method: str, path: str, body: dict | None = None, timeout: int = 90) -> tuple[int, dict]:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        BASE + path, data=data, method=method,
+        headers={"Authorization": "Bearer " + key(), "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read().decode() or "{}")
+        except Exception:  # noqa: BLE001
+            return exc.code, {}
+    except Exception as exc:  # noqa: BLE001
+        return 0, {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def _submit(prompt: str) -> str:
+    body = {"model": MODEL, "prompt": prompt, "quality": "speed",
+            "with_audio": False, "size": SIZE, "fps": FPS}
+    status, res = _req("POST", "/videos/generations", body)
+    if status != 200:
+        raise RuntimeError("submit %s: %s" % (status, json.dumps(res, ensure_ascii=False)[:200]))
+    task_id = res.get("id") or res.get("request_id")
+    if not task_id:
+        raise RuntimeError("no task id: %s" % json.dumps(res, ensure_ascii=False)[:200])
+    return str(task_id)
+
+
+def _wait(task_id: str, deadline: float) -> str:
+    while time.time() < deadline:
+        status, res = _req("GET", "/async-result/" + task_id)
+        state = (res.get("task_status") or "").upper()
+        if state == "SUCCESS":
+            vr = res.get("video_result")
+            url = vr[0].get("url") if isinstance(vr, list) and vr else res.get("url")
+            if not url:
+                raise RuntimeError("no url: %s" % json.dumps(res, ensure_ascii=False)[:200])
+            return url
+        if state in ("FAIL", "FAILED"):
+            raise RuntimeError("task failed: %s" % json.dumps(res, ensure_ascii=False)[:200])
+        time.sleep(4)
+    raise RuntimeError("timeout waiting for %s" % task_id)
+
+
+def _download(url: str, out: str) -> str:
+    with urllib.request.urlopen(url, timeout=300) as resp, open(out, "wb") as fh:
+        fh.write(resp.read())
+    if os.path.getsize(out) < 10000:
+        raise RuntimeError("tiny clip: %d bytes" % os.path.getsize(out))
+    return out
+
+
+def shot(prompt: str, out: str, deadline_seconds: float = 420) -> str:
+    """لقطة واحدة: إرسال → انتظار → تنزيل. بيرفع استثناء لو فشلت."""
+    task_id = _submit(prompt)
+    url = _wait(task_id, time.time() + deadline_seconds)
+    return _download(url, out)
+
+
+# ------------------------------------------------------------------ captions
+def _caption_png(text: str, out: str) -> bool:
+    """صورة شفافة ١٢٨٠×٧٢٠ فيها النص العربي في نص تحت، مع خلفية داكنة خفيفة."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return False
+    font_file = videomake.font_path()
+    if not font_file:
+        return False
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    text = videomake._shaped(text or "")
+    if not text.strip():
+        return False
+    size = 46
+    while size > 26:
+        try:
+            font = ImageFont.truetype(font_file, size)
+        except Exception:  # noqa: BLE001
+            return False
+        lines = videomake._wrap(draw, text, font, int(W * 0.86))
+        widths = [draw.textlength(line, font=font) for line in lines]
+        if widths and max(widths) <= W * 0.88:
+            break
+        size -= 4
+    line_h = size + 10
+    total_h = line_h * len(lines)
+    y = H - total_h - 56
+    for line in lines:
+        width = draw.textlength(line, font=font)
+        x = (W - width) / 2
+        box = [x - 18, y - 8, x + width + 18, y + line_h + 2]
+        draw.rectangle(box, fill=(0, 0, 0, 140))
+        draw.text((x, y), line, font=font, fill=(255, 255, 255, 245))
+        y += line_h
+    img.save(out)
+    return True
+
+
+def _title_png(text: str, out: str) -> bool:
+    try:
+        from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return False
+    font_file = videomake.font_path()
+    if not font_file:
+        return False
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    text = videomake._shaped(text or "")
+    if not text.strip():
+        return False
+    font = ImageFont.truetype(font_file, 34)
+    width = draw.textlength(text, font=font)
+    x, y = 46, 40
+    draw.rectangle([x - 16, y - 8, x + width + 16, y + 46], fill=(0, 0, 0, 130))
+    draw.text((x, y), text, font=font, fill=(255, 255, 255, 240))
+    img.save(out)
+    return True
+
+
+# ------------------------------------------------------------------ compose
+def compose(shots: list[str], captions: list[str], out: str, duration: float,
+            title: str = "", work: str = "", say=None) -> bool:
+    say = say or (lambda *a, **k: None)
+    n = len(shots)
+    if n == 0:
+        return False
+    fade = 0.25
+    seg = (duration + fade * (n - 1)) / n
+    cmd = [videomake.ffmpeg(), "-y", "-loglevel", "error"]
+    for path in shots:
+        cmd += ["-i", path]
+    overlays = []           # (png_path, start, end)
+    if work:
+        if title:
+            tpath = os.path.join(work, "cap_title.png")
+            if _title_png(title, tpath):
+                overlays.append((tpath, 0.2, max(0.6, duration - 0.4)))
+        for i, cap in enumerate(captions[:n]):
+            cpath = os.path.join(work, "cap_%d.png" % i)
+            if not _caption_png(cap, cpath):
+                continue
+            start = max(0.0, i * (seg - fade) + 0.15)
+            end = duration - 0.3 if i == n - 1 else min(duration, (i + 1) * (seg - fade) + fade - 0.1)
+            overlays.append((cpath, start, end))
+    for png, _s, _e in overlays:
+        cmd += ["-loop", "1", "-i", png]
+    graph = []
+    for i in range(n):
+        graph.append(
+            "[%d:v]trim=0:%.3f,setpts=PTS-STARTPTS,crop=%s,scale=%d:%d:flags=lanczos,"
+            "setsar=1,fps=%d,format=yuv420p[v%d]" % (i, seg, CROP, W, H, FPS, i))
+    cur = "v0"
+    for i in range(1, n):
+        nxt = "x%d" % i
+        offset = i * (seg - fade)
+        graph.append("[%s][v%d]xfade=transition=fade:duration=%.3f:offset=%.3f[%s]"
+                     % (cur, i, fade, offset, nxt))
+        cur = nxt
+    for j, (_png, start, end) in enumerate(overlays):
+        nxt = "o%d" % j
+        graph.append("[%s][%d:v]overlay=0:0:enable='between(t,%.2f,%.2f)'[%s]"
+                     % (cur, n + j, start, end, nxt))
+        cur = nxt
+    graph.append("[%s]fade=t=in:st=0:d=0.3,fade=t=out:st=%.2f:d=0.4[vout]"
+                 % (cur, max(0.0, duration - 0.5)))
+    script = os.path.join(work or "/tmp", "graph.txt")
+    with open(script, "w", encoding="utf-8") as fh:
+        fh.write(";\n".join(graph))
+    cmd += ["-filter_complex_script", script, "-map", "[vout]",
+            "-t", "%.3f" % duration, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", out]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    except Exception as exc:  # noqa: BLE001
+        say("compose exception: %s" % type(exc).__name__)
+        return False
+    if proc.returncode != 0 or not os.path.exists(out):
+        say("compose failed: %s" % (proc.stderr or "")[-600:])
+        return False
+    return os.path.getsize(out) > 20000
+
+
+def probe(path: str) -> dict:
+    try:
+        proc = subprocess.run(
+            [videomake.ffmpeg().replace("ffmpeg", "ffprobe") if "ffprobe" in videomake.ffmpeg() else "ffprobe",
+             "-v", "error", "-show_entries",
+             "stream=codec_type,codec_name,width,height,duration:format=duration,size",
+             "-of", "json", path],
+            capture_output=True, text=True, timeout=60)
+        return json.loads(proc.stdout or "{}")
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+# ------------------------------------------------------------------ build
+def build(topic: str, work: str, seconds: int = 10, style: str = "", say=None) -> dict:
+    """فيديو حقيقي: سكريبت → لقطات متولّدة بالتوازي → تركيب. بيرجّع نفس شكل build_video."""
+    say = say or (lambda *a, **k: None)
+    if not available():
+        return {"ok": False, "error": "no-key"}
+    os.makedirs(work, exist_ok=True)
+    seconds = max(5, min(60, int(seconds or 10)))
+    started = time.time()
+    shots_needed = max(1, min(4, int(round(seconds / SHOT_SECONDS))))
+    prompts, captions, title = _plan(topic, shots_needed, style, say)
+    say("big: %d shots, %ds, prompts=%s" % (len(prompts), seconds, prompts))
+
+    def _one(i: int) -> str:
+        out = os.path.join(work, "big%d.mp4" % i)
+        try:
+            return shot(prompts[i], out)
+        except Exception as exc:  # noqa: BLE001
+            say("big shot %d failed: %s" % (i, str(exc)[:160]))
+            return ""
+
+    with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
+        results = list(pool.map(_one, range(len(prompts))))
+    clips = [r for r in results if r]
+    if not clips:
+        return {"ok": False, "error": "all-shots-failed"}
+    caps = captions[:len(clips)]
+    final = os.path.join(work, "final_big.mp4")
+    if not compose(clips, caps, final, seconds, title=title, work=work, say=say):
+        return {"ok": False, "error": "compose"}
+    timings = {"shots": round(time.time() - started, 1), "total": round(time.time() - started, 1)}
+    say("big done: %s bytes=%d timings=%s" % (final, os.path.getsize(final), timings))
+    return {"ok": True, "file": final, "scenes": len(clips), "caption": title or topic,
+            "timings": timings, "tags": [], "lines": caps, "seconds": seconds,
+            "target_seconds": seconds, "missing_images": 0, "designed_frames": 0,
+            "sync": "bigmodel cogvideox-flash + ffmpeg", "engine": "bigmodel",
+            "bytes": os.path.getsize(final)}
+
+
+def _plan(topic: str, count: int, style: str, say) -> tuple[list[str], list[str], str]:
+    """خطة اللقطات: نحاول نجيبها من مولّد السكريبت، ولو فشل نبنيها من الموضوع."""
+    prompts: list[str] = []
+    captions: list[str] = []
+    title = (topic or "").strip()[:70]
+    try:
+        import asyncio  # noqa: PLC0415
+        script = asyncio.run(videomake.make_script(topic, max(10, count * 5)))
+        prompts = [p for p in (script.get("prompts") or []) if p][:count]
+        captions = [l for l in (script.get("lines") or []) if l][:count]
+        title = (script.get("hook") or title)[:70]
+    except Exception as exc:  # noqa: BLE001
+        say("big plan fallback: %s" % type(exc).__name__)
+    look = style.strip() or "cinematic realistic, natural light, smooth camera"
+    while len(prompts) < count:
+        prompts.append(("%s, %s" % (topic, look)).strip()[:400])
+    while len(captions) < count:
+        captions.append(topic)
+    return prompts, captions, title

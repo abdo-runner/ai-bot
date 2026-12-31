@@ -662,6 +662,17 @@ async def build_video(topic: str, work: str, log=None, seconds: int = 30,
     os.makedirs(work, exist_ok=True)
     seconds = int(seconds or 30)
     _t0 = time.time()
+    # المسار الأساسي: لقطات حقيقية من BigModel CogVideoX-Flash (لو المفتاح موجود)
+    try:
+        import videobig  # noqa: PLC0415
+        if videobig.available():
+            res = await asyncio.to_thread(videobig.build, topic, work, seconds, "", say)
+            if res.get("ok"):
+                say("engine: bigmodel")
+                return res
+            say("bigmodel failed (%s) — slideshow fallback" % res.get("error"))
+    except Exception as exc:  # noqa: BLE001
+        say("bigmodel exception: %s: %s" % (type(exc).__name__, str(exc)[:120]))
     script = await make_script(topic, seconds)
     _t_script = time.time() - _t0
     lines = list(script["lines"])
