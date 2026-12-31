@@ -971,13 +971,13 @@ class Gemini(OpenAIProvider):
     name = "gemini"
     label = "Gemini"
     endpoint = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-    model = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+    model = os.getenv("GEMINI_MODEL") or "gemini-3.8-flash"
     supports_vision = True
     requires_key = True
     timeout = 120.0
     def __init__(self, api_key: str | None = None) -> None:
         super().__init__(api_key or os.getenv("GOOGLE_API_KEY"))
-        self.vision_model = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+        self.vision_model = os.getenv("GEMINI_MODEL") or "gemini-3.8-flash"
 
     def keys(self) -> list[str]:
         """كل مفاتيح جوجل من البيئة بترتيب الأولوية، من غير تكرار."""
@@ -1011,7 +1011,7 @@ class Gemini(OpenAIProvider):
         tried: set[str] = set()
         for tag, key in self._ordered_keys():
             self.api_key = key
-            for chosen in (model, "gemini-3.5-flash-lite", "gemini-flash-lite-latest",
+            for chosen in (model, "gemini-3.8-flash", "gemini-flash-lite-latest",
                            "gemini-3-flash-preview"):
                 if chosen in tried:
                     continue
@@ -5718,7 +5718,7 @@ def _to_flac(data: bytes, mime: str = "audio/ogg") -> bytes | None:
 def _gemini_stt(data: bytes, mime: str, key: str) -> str:
     """محاولة تحويل واحدة بمفتاح واحد — بترجّع نص أو فاضي."""
     # موديلات خفيفة وسريعة للتحويل — مش موديل الدردشة (pro بياكل ثواني زيادة)
-    models = ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+    models = ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.8-flash"]
     payload = {
         "contents": [{"parts": [
             {"text": "حوّل الصوت ده لنص مكتوب بنفس لغته بالظبط، من غير أي تعليق أو إضافة. "
