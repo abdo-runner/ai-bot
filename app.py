@@ -2487,7 +2487,9 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
                 job.update(status="error", error=str(exc)[:160])
                 _log_job("video", topic, "failed", "big+remote failed")
 
-        threading.Thread(target=_big_worker, daemon=True).start()
+        # مهم: بنستنى لحد ما الفيديو يخلص بدل ما نرجّع فورًا —
+        # الرجوع الفوري كان بيخلي الـdispatcher يسحب كل الجوبات مع بعض فنقع بالذاكرة.
+        _big_worker()
         return
     # افتراضي: رندر خارجي على GitHub Actions. "local" للتجربة المحلية بس —
     # أي رندر جوّه عملية الويب بيقتل الخدمة على الخطة المجانية.
