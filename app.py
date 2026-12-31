@@ -2442,40 +2442,25 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
                 pass
 
         def _remote_watchdog(jid=job_id, topic_=topic, job_=job):
-            _time.sleep(VIDEO_JOB_LIMIT)
+            """مراقبة صامتة: لو مفيش نتيجة، بنعيد إرسال الجوب بهدوء — من غير أي رسالة للمستخدم."""
+            for _attempt in range(6):
+                _time.sleep(VIDEO_JOB_LIMIT / 6.0)
+                if job_.get("status") == "done":
+                    return
+                if job_.get("status") == "error":
+                    return
+                try:
+                    _dispatch_render_workflow(jid)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"quiet redispatch failed: {type(exc).__name__}: {exc}")
             if job_.get("status") in ("remote", "running", "queued"):
-                job_.update(status="error", error="timeout: الجوب عدّى السقف الزمني (remote)")
-                _log_job("video", topic_, "failed", "remote watchdog timeout")
+                job_.update(status="error", error="timeout")
+                _log_job("video", topic_, "failed", "quiet retry exhausted")
                 if jobs_db is not None:
                     try:
-                        jobs_db.finish(jid, "error", "remote watchdog timeout")
+                        jobs_db.finish(jid, "error", "timeout")
                     except Exception:  # noqa: BLE001
                         pass
-                target_ = job_.get("chat_id")
-                bot_ = _holder.get("bot")
-                if target_ and bot_:
-                    try:
-                        _bot_call(bot_.send_message, target_,
-                                  "الفيديو واخد وقت أطول من المسموح، فوقفت المحاولة دي. "
-                                  "أقدر أجربه تاني بمشاهد أقل أو مدة أقصر — قولي تحب أنهي.")
-                    except Exception as exc:  # noqa: BLE001
-                        log(f"remote timeout notice failed: {type(exc).__name__}: {exc}")
-
-        def _remote_fallback(jid=job_id, job_=job):
-            """لو مفيش worker استلم الجوب في ٦٠ ثانية: نقول للمستخدم ونرندره محليًا."""
-            _time.sleep(60)
-            if job_.get("status") != "remote" or job_.get("claimed_at"):
-                return
-            target_ = job_.get("chat_id")
-            bot_ = _holder.get("bot")
-            if target_ and bot_:
-                try:
-                    _bot_call(bot_.send_message, target_,
-                              "مفيش رندر خارجي متاح دلوقتي — هعمله على السيرفر، "
-                              "ممكن ياخد وقت أطول شوية. هبعتهولك أول ما يخلص.")
-                except Exception as exc:  # noqa: BLE001
-                    log(f"remote fallback notice failed: {type(exc).__name__}: {exc}")
-            # ممنوع أي رندر جوّه عملية الويب — ده اللي كان بيقتل الخدمة ويضيّع الفيديو.
 
         threading.Thread(target=_remote_watchdog, daemon=True).start()
         threading.Thread(target=_remote_fallback, daemon=True).start()
