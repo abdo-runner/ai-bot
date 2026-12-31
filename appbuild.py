@@ -65,7 +65,7 @@ display:flex;align-items:center;justify-content:center;height:100vh;margin:0;tex
 
 
 def register(app) -> None:
-    from flask import Response, request  # noqa: PLC0415
+    from flask import Response, jsonify, request  # noqa: PLC0415
 
     if getattr(app, "_appbuild_done", False):
         return
@@ -81,6 +81,24 @@ def register(app) -> None:
         resp.headers["X-Robots-Tag"] = "noindex"
         return resp
 
+    @app.route("/builder", methods=["GET"])
+    def _studio_page():
+        return Response(studio_page(), mimetype="text/html")
+
+    @app.route("/builder/build", methods=["POST"])
+    def _studio_build():
+        data = request.get_json(force=True, silent=True) or {}
+        topic = str(data.get("topic") or "").strip()[:400]
+        intent = "website" if data.get("intent") == "website" else "app"
+        values = data.get("values") or {}
+        if not topic:
+            return jsonify(ok=False, error="اكتب الطلب الأول")
+        spec = make_spec(intent, values, topic, "ar")
+        html_text, meta = build(spec)
+        stored = _store_sync(spec["slug"], html_text, meta)
+        return jsonify(ok=bool(stored), url="/a/" + spec["slug"], slug=spec["slug"],
+                       title=spec["title"])
+
     @app.route("/a/<slug>/download", methods=["GET"])
     def _appbuild_download(slug):
         rec = fetch(slug)
@@ -90,6 +108,112 @@ def register(app) -> None:
         resp = Response(rec["html"], mimetype="text/html")
         resp.headers["Content-Disposition"] = 'attachment; filename="%s"' % name
         return resp
+
+
+
+# --------------------------------------------------------------- /studio
+STUDIO_CSS = """
+*{box-sizing:border-box}body{margin:0;background:#0b1020;color:#eef2ff;
+font-family:system-ui,-apple-system,"Segoe UI",Tahoma,Arial,sans-serif;line-height:1.6}
+.wrap{max-width:900px;margin:0 auto;padding:22px}
+h1{font-size:24px;margin:0 0 4px}p.lead{color:#9aa6c4;margin:0 0 18px;font-size:14px}
+.card{background:#141b2e;border:1px solid #222d47;border-radius:16px;padding:16px;margin-bottom:14px}
+.seg{display:flex;gap:8px;margin-bottom:14px}
+.seg button{flex:1;background:#141b2e;border:1px solid #2a3550;color:#cfd8ee;padding:12px;
+border-radius:12px;font:inherit;font-weight:700;cursor:pointer}
+.seg button.on{background:#5b5bd6;border-color:#5b5bd6;color:#fff}
+label{display:block;font-size:13px;font-weight:700;margin:12px 0 6px;color:#cfd8ee}
+textarea,input,select{width:100%;padding:12px;border-radius:12px;background:#0e1526;color:#eef2ff;
+border:1px solid #2a3550;font:inherit}
+textarea{min-height:96px;resize:vertical}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.go{width:100%;margin-top:16px;padding:14px;border:0;border-radius:14px;background:#5b5bd6;color:#fff;
+font:inherit;font-weight:800;font-size:16px;cursor:pointer}
+.go[disabled]{opacity:.6}
+.out{display:none;margin-top:14px}
+.out.on{display:block}
+iframe{width:100%;height:520px;border:1px solid #2a3550;border-radius:14px;background:#fff}
+.links{display:flex;gap:10px;margin-top:10px;flex-wrap:wrap}
+.links a{flex:1;text-align:center;padding:12px;border-radius:12px;background:#1c2740;color:#dbe4ff;
+text-decoration:none;font-weight:700;font-size:14px;border:1px solid #2a3550}
+.note{font-size:12px;color:#8b97b5;margin-top:10px}
+"""
+
+STUDIO_JS = r"""
+var intent='app';
+function pick(v){intent=v;document.querySelectorAll('.seg button').forEach(function(b){b.classList.toggle('on',b.dataset.v===v)});
+ var ap=document.getElementById('appOpts'),wp=document.getElementById('siteOpts');
+ ap.style.display=(v==='app')?'block':'none';wp.style.display=(v==='website')?'block':'none'}
+function val(id){var e=document.getElementById(id);return e?e.value:''}
+function build(){var t=val('topic').trim();
+ if(!t){document.getElementById('topic').focus();return}
+ var btn=document.getElementById('go');btn.disabled=true;btn.textContent='بيبني…';
+ var body={intent:intent,topic:t,values:{lang:val('lang'),colors:val('colors'),
+   screens:val('screens'),pages:val('pages'),login:val('login'),pay:val('pay'),
+   audience:val('audience'),kind:val('kind')}};
+ fetch('/builder/build',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+ .then(function(r){return r.json()}).then(function(d){
+   btn.disabled=false;btn.textContent='ابنِ';
+   if(!d.ok){document.getElementById('err').textContent='حصلت مشكلة — جرّب تاني.';return}
+   var out=document.getElementById('out');out.classList.add('on');
+   document.getElementById('frame').src=d.url+'?v='+Date.now();
+   document.getElementById('open').href=d.url;
+   document.getElementById('dl').href=d.url+'/download';
+   document.getElementById('title').textContent=d.title;
+   out.scrollIntoView({behavior:'smooth'})}).catch(function(){
+   btn.disabled=false;btn.textContent='ابنِ';
+   document.getElementById('err').textContent='حصلت مشكلة — جرّب تاني.'})}
+"""
+
+STUDIO_HTML = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>استوديو ذكية</title><style>__CSS__</style></head><body><div class="wrap">
+<h1>استوديو ذكية</h1><p class="lead">اكتب الطلب، اختار الشكل، واضغط ابنِ — بيطلع تطبيق أو موقع شغّال على رابط.</p>
+<div class="card">
+<div class="seg"><button class="on" data-v="app" onclick="pick('app')">تطبيق</button>
+<button data-v="website" onclick="pick('website')">موقع</button></div>
+<label>عايز إيه بالظبط؟</label>
+<textarea id="topic" placeholder="مثال: تطبيق مهام لمتابعة شغلي اليومي — شاشات، أولويات، ومواعيد"></textarea>
+<div id="appOpts">
+<div class="grid">
+<div><label>الشاشات</label><select id="screens"><option value="3">3 شاشات</option><option value="5" selected>5 شاشات</option><option value="7">7 أو أكتر</option></select></div>
+<div><label>مين هيستخدمه</label><select id="audience"><option value="public">الجمهور العام</option><option value="team">أنا وفريقي</option><option value="customers">عملاء</option></select></div>
+<div><label>تسجيل دخول</label><select id="login"><option value="no">لأ</option><option value="yes">أيوه</option></select></div>
+<div><label>دفع</label><select id="pay"><option value="no">لأ</option><option value="yes">أيوه</option></select></div>
+</div></div>
+<div id="siteOpts" style="display:none">
+<div class="grid">
+<div><label>نوع الموقع</label><select id="kind"><option value="landing">تعريفي</option><option value="shop">متجر</option><option value="blog">مدونة</option></select></div>
+<div><label>الصفحات</label><select id="pages"><option value="1">صفحة واحدة</option><option value="3" selected>3 صفحات</option><option value="5">5 صفحات</option></select></div>
+<div><label>دفع</label><select id="pay2" onchange="document.getElementById('pay').value=this.value"><option value="no">لأ</option><option value="yes">أيوه</option></select></div>
+<div><label>مين هيستخدمه</label><select id="audience2" onchange="document.getElementById('audience').value=this.value"><option value="customers">عملاء</option><option value="public">الجمهور العام</option></select></div>
+</div></div>
+<div class="grid">
+<div><label>اللغة</label><select id="lang"><option value="ar">عربي</option><option value="en">إنجليزي</option><option value="both">الاتنين</option></select></div>
+<div><label>الألوان</label><select id="colors"><option value="light">فاتح</option><option value="dark">غامق</option><option value="brand">ألوان البراند</option></select></div>
+</div>
+<button class="go" id="go" onclick="build()">ابنِ</button>
+<p class="note" id="err"></p>
+</div>
+<div class="out" id="out"><h2 id="title" style="font-size:17px;margin:0 0 10px"></h2>
+<iframe id="frame" sandbox="allow-scripts allow-forms allow-same-origin"></iframe>
+<div class="links"><a id="open" target="_blank" rel="noopener">افتح في تاب جديد</a><a id="dl">نزّل الملف</a></div>
+<p class="note">الرابط شغّال على نفس السيرفر. الملف بينزل لوحده على أي متصفح.</p></div>
+</div><script>__JS__</script></body></html>"""
+
+
+def studio_page() -> str:
+    return STUDIO_HTML.replace("__CSS__", STUDIO_CSS).replace("__JS__", STUDIO_JS)
+
+
+def _store_sync(slug: str, html_text: str, meta: dict) -> bool:
+    try:
+        import site_pages  # noqa: PLC0415
+        return bool(site_pages._kv_put(KV_PREFIX + slug,
+                                       {"html": html_text, "meta": meta,
+                                        "at": int(time.time())}))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 try:  # نفس أسلوب onboard_boot: مفيش تعديل في app.py غير سطر الاستيراد
