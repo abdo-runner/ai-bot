@@ -661,7 +661,9 @@ async def build_video(topic: str, work: str, log=None, seconds: int = 30,
     say = log or (lambda *a, **k: None)
     os.makedirs(work, exist_ok=True)
     seconds = int(seconds or 30)
+    _t0 = time.time()
     script = await make_script(topic, seconds)
+    _t_script = time.time() - _t0
     lines = list(script["lines"])
     prompts = list(script["prompts"])
     say("script: %d lines for %ds" % (len(lines), seconds))
@@ -671,13 +673,19 @@ async def build_video(topic: str, work: str, log=None, seconds: int = 30,
         ok = await tts(text, path, voice)
         return (path if ok else ""), (audio_dur(path) + 0.12 if ok else 4.2)
 
+    _t_voice = time.time()
+    _res = await asyncio.gather(*[gen_audio(line, i) for i, line in enumerate(lines)],
+                                return_exceptions=True)
     audio, durs = [], []
-    for i, line in enumerate(lines):
-        a, d = await gen_audio(line, i)
-        audio.append(a)
-        durs.append(d)
+    for r in _res:
+        if isinstance(r, Exception) or not isinstance(r, tuple):
+            audio.append("")
+            durs.append(4.2)
+            continue
+        audio.append(r[0])
+        durs.append(r[1])
     total = sum(durs)
-    say("voice: %.1fs" % total)
+    say("voice: %.1fs (%.1fs wall, parallel)" % (total, time.time() - _t_voice))
 
     tries = 0
     while total < seconds * 0.88 and tries < 4:
@@ -765,6 +773,7 @@ async def build_video(topic: str, work: str, log=None, seconds: int = 30,
         scenes.append({"img": frame, "dur": round(seg, 3), "frames": frames, "text": line})
         say("scene %d: %.2fs" % (i, seg))
 
+    say("scenes: %d" % len(scenes))
     voice_all = os.path.join(work, "voice.wav")
     voice_final = os.path.join(work, "voice.m4a")
     if not join_audio(audio_parts, voice_all):
@@ -789,7 +798,11 @@ async def build_video(topic: str, work: str, log=None, seconds: int = 30,
     if not mux_audio(silent, voice_final, final):
         return {"ok": False, "error": "mux", "scenes": len(scenes)}
     total = round(sum(s["dur"] for s in scenes), 2)
+    _timings = {"script": round(_t_script, 1), "voice": round(_t_voice, 1),
+                "total": round(time.time() - _t0, 1)}
+    say("timings: %s" % _timings)
     return {"ok": True, "file": final, "scenes": len(scenes), "caption": script["caption"],
+            "timings": _timings,
             "tags": script["tags"], "lines": lines, "seconds": total,
             "target_seconds": seconds, "missing_images": missing, "designed_frames": designed,
             "sync": "cuts on voice, one image per sentence"}
@@ -823,6 +836,104 @@ def register(app) -> None:
         return resp
 
 
+
+# ------------------------------------------------------------------ تقدّم مباشر
+_PROGRESS_STAGES = (
+    ("script", 8, "بكتب السكريبت"),
+    ("voice", 30, "بسجّل الصوت"),
+    ("extended", 38, "بطوّل السكريبت للطول المطلوب"),
+    ("image", 45, "بجيب صور المشاهد"),
+    ("scene", 60, "بجهّز المشاهد"),
+    ("designed", 62, "برسم كادر بديل"),
+    ("audio", 70, "بظبط الصوت"),
+    ("music", 78, "بحط الموسيقى"),
+    ("render", 88, "برندر الفيديو"),
+    ("mux", 96, "بدمج الصوت مع الصورة"),
+)
+
+
+class Progress:
+    """رسالة تقدّم واحدة: بتتحدث بالنسبة والوقت المتبقي وعدد المشاهد، وبتتشال في الآخر."""
+
+    def __init__(self, bot, chat_id: int, lang: str = "ar"):
+        self.bot = bot
+        self.chat_id = chat_id
+        self.lang = lang
+        self.message_id = None
+        self.t0 = time.time()
+        self.pct = 0
+        self.scenes_done = 0
+        self.total_scenes = 0
+        self.last_edit = 0.0
+        self.enabled = True
+
+    async def start(self, seconds: int) -> None:
+        txt = ("🎬 بدأت الفيديو (%ds) — بكتب السكريبت وبجهّز المشاهد." % seconds
+               if self.lang != "en" else "🎬 Starting a %ds video — writing the script." % seconds)
+        try:
+            msg = await self.bot.send_message(self.chat_id, txt)
+            self.message_id = getattr(msg, "message_id", None)
+        except Exception:  # noqa: BLE001
+            self.enabled = False
+
+    def note(self, line: str) -> None:
+        """بيتنده من build_video مع كل مرحلة — بيراقب النسبة ويجدول تحديث الرسالة."""
+        low = (line or "").lower()
+        for key, pct, label in _PROGRESS_STAGES:
+            if low.startswith(key):
+                if pct > self.pct:
+                    self.pct = pct
+                    self.label = label
+                break
+        if low.startswith("scenes:"):
+            try:
+                self.total_scenes = int(low.split(":", 1)[1].strip().split()[0])
+            except Exception:  # noqa: BLE001
+                pass
+        if low.startswith("scene") and ":" in low:
+            self.scenes_done += 1
+            if self.total_scenes:
+                pct = 60 + int(20 * min(1.0, self.scenes_done / float(self.total_scenes)))
+                self.pct = max(self.pct, pct)
+        now = time.time()
+        if now - self.last_edit < 2.5:
+            return
+        self.last_edit = now
+        try:
+            asyncio.get_event_loop().create_task(self._edit())
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _edit(self) -> None:
+        if not self.enabled or not self.message_id:
+            return
+        el = max(0.1, time.time() - self.t0)
+        pct = max(3, min(97, self.pct))
+        left = int(el * (100 - pct) / pct)
+        if self.lang == "en":
+            txt = "🎬 %d%% — %s · %d shots done · ~%ds left" % (pct, getattr(self, "label", "working"),
+                                                              self.scenes_done, left)
+        else:
+            txt = "🎬 %d٪ — %s · خلص %d مشهد · فاضل حوالي %d ث" % (pct, getattr(self, "label", "شغال"),
+                                                                self.scenes_done, left)
+        try:
+            await self.bot.edit_message_text(txt, self.chat_id, self.message_id)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def finish(self) -> None:
+        """بعد ما النتيجة تتبعت: بنشيل رسالة التقدّم عشان الشات ما يتملاش."""
+        if not self.enabled or not self.message_id:
+            return
+        try:
+            await self.bot.delete_message(self.chat_id, self.message_id)
+        except Exception:  # noqa: BLE001
+            try:
+                await self.bot.edit_message_text("✅", self.chat_id, self.message_id)
+            except Exception:  # noqa: BLE001
+                pass
+
+
 async def flow_go(bot, chat_id: int, uid: int, values: dict, gate=None) -> bool:
     """فيديو شورت كامل من الطلب لحد MP4 في الشات. مفيش رسالة خطأ للمستخدم."""
     values = dict(values or {})
@@ -839,17 +950,15 @@ async def flow_go(bot, chat_id: int, uid: int, values: dict, gate=None) -> bool:
                 return True
         except Exception:  # noqa: BLE001
             pass
-    try:
-        await bot.send_message(chat_id, V_START_EN if lang == "en" else V_START_AR)
-    except Exception:  # noqa: BLE001
-        pass
+    prog = Progress(bot, chat_id, lang)
     work = os.path.join(VID_DIR, secrets.token_hex(6))
     voice = {"egyptian": "ar-EG-ShakirNeural", "arabic": "ar-SA-HamedNeural",
              "foreign": "en-US-GuyNeural"}.get(str(values.get("voice") or ""), "ar-EG-ShakirNeural")
     seconds = duration_of(values.get("duration"))
+    await prog.start(seconds)
     result = {"ok": False}
     try:
-        result = await build_video(topic, work, seconds=seconds, voice=voice)
+        result = await build_video(topic, work, log=prog.note, seconds=seconds, voice=voice)
     except Exception:  # noqa: BLE001
         result = {"ok": False}
     if not result.get("ok"):
@@ -892,6 +1001,7 @@ async def flow_go(bot, chat_id: int, uid: int, values: dict, gate=None) -> bool:
     caption += "\n\n" + ("افتحه من هنا: %s/v/%s" % (os.environ.get("PUBLIC_URL", "").rstrip("/"),
                                                    os.path.basename(public))
                           if os.environ.get("PUBLIC_URL") else "")
+    await prog.finish()
     try:
         with open(final, "rb") as fh:
             await bot.send_video(chat_id, fh, caption=(V_DONE_EN if lang == "en" else V_DONE_AR)
