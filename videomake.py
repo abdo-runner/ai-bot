@@ -952,6 +952,14 @@ async def flow_go(bot, chat_id: int, uid: int, values: dict, gate=None) -> bool:
             pass
     prog = Progress(bot, chat_id, lang)
     work = os.path.join(VID_DIR, secrets.token_hex(6))
+    # نفس طابور الجوبات اللي صفحة /builder بتستخدمه — نوع جوب واحد ومسار ناتج واحد
+    _job_id = secrets.token_hex(5)
+    try:
+        import appbuild as _ab  # noqa: PLC0415
+        _ab._VIDEO_JOBS[_job_id] = {"state": "running", "at": int(time.time()),
+                                    "title": topic[:70], "source": "bot"}
+    except Exception:  # noqa: BLE001
+        _ab = None
     voice = {"egyptian": "ar-EG-ShakirNeural", "arabic": "ar-SA-HamedNeural",
              "foreign": "en-US-GuyNeural"}.get(str(values.get("voice") or ""), "ar-EG-ShakirNeural")
     seconds = duration_of(values.get("duration"))
@@ -977,6 +985,11 @@ async def flow_go(bot, chat_id: int, uid: int, values: dict, gate=None) -> bool:
         except Exception:  # noqa: BLE001
             result = {"ok": False}
     if not result.get("ok"):
+        if _ab is not None:
+            try:
+                _ab._VIDEO_JOBS[_job_id].update(state="error", note="render")
+            except Exception:  # noqa: BLE001
+                pass
         try:
             await bot.send_message(chat_id, V_START_EN if lang == "en" else V_START_AR)
             await bot.send_message(chat_id, "هكمّل الفيديو وأبعتهولك على طول." if lang != "en"
@@ -994,6 +1007,13 @@ async def flow_go(bot, chat_id: int, uid: int, values: dict, gate=None) -> bool:
             shutil.copyfile(final, public)
     except Exception:  # noqa: BLE001
         public = final
+    if _ab is not None:
+        try:
+            _ab._VIDEO_JOBS[_job_id].update(state="done", url="/v/" + os.path.basename(public),
+                                            seconds=result.get("seconds"),
+                                            title=(result.get("caption") or topic)[:70])
+        except Exception:  # noqa: BLE001
+            pass
     caption = (result.get("caption") or topic)[:900]
     tags = " ".join(result.get("tags") or [])
     if tags:
