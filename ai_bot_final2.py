@@ -861,7 +861,7 @@ class OpenAIProvider(BaseProvider):
         data = {"model": chosen, "messages": messages, "stream": stream, "temperature": 0.4}
         # ردود قصيرة = توليد أسرع. السقف من البيئة عشان يسهل تعديله
         try:
-            cap = int(os.environ.get("CHAT_MAX_TOKENS", "360"))
+            cap = int(TOKEN_CAP_OVERRIDE.get("value") or os.environ.get("CHAT_MAX_TOKENS", "360"))
         except Exception:  # noqa: BLE001
             cap = 360
         if cap > 0:
@@ -1366,6 +1366,17 @@ class ProviderManager:
     ) -> ChatResult:
         _t_all = time.monotonic()
         messages = _with_persona(messages)
+        # طلب كلام طويل/حكاية: سقف أعلى + توجيه خاص، في كل المسارات
+        _last_user = ""
+        for _item in reversed(messages):
+            if isinstance(_item, dict) and str(_item.get("role") or "") == "user":
+                _last_user = flatten(_item.get("content"))
+                break
+        if _wants_story(_last_user):
+            TOKEN_CAP_OVERRIDE["value"] = 1800
+            messages = list(messages) + [{"role": "system", "content": STORY_DIRECTIVE}]
+        else:
+            TOKEN_CAP_OVERRIDE["value"] = 0
         messages = await _with_live_info(messages)
         _live_ms = int((time.monotonic() - _t_all) * 1000)
         candidates = self._candidates(provider, enabled, vision=has_images(messages))
@@ -2415,6 +2426,24 @@ def _with_persona(messages: Messages) -> Messages:
     return [{"role": "system", "content": head}] + list(messages)
 
 
+STORY_WORDS = ("احكي", "احكيل", "احكيلي", "حكاية", "حكايه", "قصة", "قصه", "اتكلم معايا",
+               "اتكلم معي", "كمل", "كمّل", "كمل الحكاية", "قوللي حكايه", "قول لي حكايه",
+               "خليك معايا", "اتكلم شوية", "سهرني", "حكايات")
+
+
+def _wants_story(text: str) -> bool:
+    """هل المستخدم طالب كلام طويل/حكاية مش رد قصير؟"""
+    low = (text or "").strip().lower()
+    return any(word in low for word in STORY_WORDS)
+
+
+STORY_DIRECTIVE = (
+    "المستخدم طالب كلام طويل/حكاية. رد بفقرات متصلة (٤-٦ فقرات)، كل فقرة ٣-٥ جمل، "
+    "مصري طبيعي وحيوي، وفيه تفاصيل وأحداث وحوار بسيط — مش فقرة قصيرة ومش قوائم. "
+    "لو قال «كمّل» كمّل من نفس الحكاية بالظبط من غير ما تعيد اللي قلته.")
+
+TOKEN_CAP_OVERRIDE = {"value": 0}
+
 VOICE_DIRECTIVE = ("المستخدم طالب رد صوتي. رد على آخر موضوع اتكلمتوا فيه بالتفصيل، "
                    "متسألش عن حاله ومتبدأش بمجاملة، وخلي الرد ٢-٤ جمل مصرية طبيعية.")
 
@@ -3211,6 +3240,34 @@ def chat_command(bot: AsyncTeleBot) -> None:
             role="user",
             content=prompt,
         )
+        if _wants_story(prompt):
+            # كلام طويل: سقف توكنز أعلى + توجيه حكاية، والتقسيم على رسايل تيليجرام
+            TOKEN_CAP_OVERRIDE["value"] = 1800
+            try:
+                msgs = list(await history_for(user, session)) + [
+                    {"role": "system", "content": STORY_DIRECTIVE}]
+                result = await manager.chat(msgs, enabled=list(enabled))
+                answer = (result.text or "").strip()
+            except Exception:  # noqa: BLE001
+                logger.exception("story reply failed")
+                answer = ""
+            finally:
+                TOKEN_CAP_OVERRIDE["value"] = 0
+            if answer:
+                await ChatMessage.create(
+                    user_id=user.id,
+                    chat_id=message.chat.id,
+                    session_id=session.id,
+                    role="assistant",
+                    content=answer,
+                )
+                for chunk in _split_for_telegram(answer):
+                    await bot.send_message(message.chat.id, chunk)
+                    await asyncio.sleep(0.4)
+            else:
+                await bot.send_message(message.chat.id, FALLBACK_LINE)
+            await Usage.bump(user.id)
+            return
         if _wants_voice(prompt):
             # طلب صوت صريح: نرد فويس على آخر موضوع، مش رد مكتوب ومش مجاملة
             msgs = list(await history_for(user, session)) + [
@@ -4964,6 +5021,36 @@ def voice_for(user: Any, text: str = "", female: bool = False) -> str:
     locale = detect_locale(user, text)
     pair = VOICE_MAP.get(locale) or VOICE_MAP["ar"]
     return pair[idx]
+
+
+def _split_for_telegram(text: str, limit: int = 3800) -> list[str]:
+    """تقسيم نص طويل على رسايل تيليجرام عند نهاية الفقرات — من غير قطع وسط جملة."""
+    body = (text or "").strip()
+    if not body:
+        return []
+    if len(body) <= limit:
+        return [body]
+    parts: list[str] = []
+    buf = ""
+    for para in re.split(r"\n\s*\n", body):
+        para = para.strip()
+        if not para:
+            continue
+        if len(buf) + len(para) + 2 <= limit:
+            buf = (buf + "\n\n" + para).strip()
+            continue
+        if buf:
+            parts.append(buf)
+            buf = ""
+        while len(para) > limit:
+            cut = para.rfind(" ", 0, limit)
+            cut = cut if cut > limit // 2 else limit
+            parts.append(para[:cut].strip())
+            para = para[cut:].strip()
+        buf = para
+    if buf:
+        parts.append(buf)
+    return parts or [body[:limit]]
 
 
 def _spoken_short(text: str, limit: int = 120) -> str:
