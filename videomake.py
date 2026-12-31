@@ -957,6 +957,12 @@ async def flow_go(bot, chat_id: int, uid: int, values: dict, gate=None) -> bool:
     except Exception:  # noqa: BLE001
         pass
     topic = (values.get("topic") or "").strip() or "فيديو قصير"
+    try:
+        import logging as _lg  # noqa: PLC0415
+        _lg.getLogger("videomake").info("flow_go start topic=%r secs=%r", topic[:40],
+                                        values.get("duration"))
+    except Exception:  # noqa: BLE001
+        pass
     if gate is not None:
         try:
             if not await gate(bot, chat_id, uid, "video", lang):
@@ -976,6 +982,11 @@ async def flow_go(bot, chat_id: int, uid: int, values: dict, gate=None) -> bool:
                                        "voice": voice, "fast": False})
     except Exception:  # noqa: BLE001
         app_id = ""
+    try:
+        import logging as _lg  # noqa: PLC0415
+        _lg.getLogger("videomake").info("flow_go job_id=%r", app_id)
+    except Exception:  # noqa: BLE001
+        pass
     if not app_id:
         await prog.finish()
         try:

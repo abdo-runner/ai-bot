@@ -71,7 +71,13 @@ _boot_lock = threading.Lock()
 
 
 def log(msg: str) -> None:
-    print(f"[launcher pid={os.getpid()}] {msg}", flush=True)
+    text = f"[launcher pid={os.getpid()}] {msg}"
+    print(text, flush=True)
+    try:  # كمان في السجل الداخلي اللي بيتقرا من /api/selftest/log
+        import logging as _lg  # noqa: PLC0415
+        _lg.getLogger("app").info(text)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _missing() -> list[str]:
@@ -3205,6 +3211,7 @@ def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = N
                     log(f"quota notice failed: {type(exc).__name__}: {exc}")
             return _qid
     job_id = secrets.token_hex(6)
+    log(f"video job {job_id} created topic={topic[:40]!r} chat={chat_id} opts={opts}")
     VIDEO_JOBS[job_id] = {"status": "queued", "topic": topic, "started": time.time(),
                           "chat_id": chat_id, "kind": kind or "", "daily": daily or "",
                           "opts": opts or {}}
