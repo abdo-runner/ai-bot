@@ -1581,6 +1581,9 @@ class ProviderManager:
                     yield chunk
                 if started:
                     self.note_success(current.name)
+                    logger.info("provider ok: %s model=%s elapsed=%.2fs",
+                                current.name, getattr(current, "model", ""),
+                                time.monotonic() - started)
                     return
             except Exception as exc:
                 self.note_failure(current.name, str(exc))
@@ -2837,6 +2840,9 @@ async def stream_answer(
     try:
         async with typing_indicator(bot, chat_id):
             return await streamer.run(manager.stream(messages, enabled=enabled))
+    except TELEGRAM_ERRORS as exc:  # فشل إرسال تليجرام — مش فشل مزوّد
+        logger.warning("telegram send failed (not a provider error): %s", str(exc)[:160])
+        return streamer.buffer or None
     except Exception as exc:  # noqa: BLE001
         logger.exception(f"providers failed for user {user.id}: {type(exc).__name__}: {str(exc)[:300]}")
         # محاولة تانية واحدة بعد وقفة قصيرة قبل ما نقول للمستخدم إن الخدمة مشغولة.
