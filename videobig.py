@@ -367,30 +367,32 @@ def plan_urls(topic: str, seconds: int = 10, style: str = "", say=None,
             "title": title, "seconds": seconds, "shots": len(urls)}
 
 def _english_scene(topic: str) -> str:
-    """وصف إنجليزي قصير للمشهد — المزوّد بيرفض العربي الخام بفلتر المحتوى."""
-    try:
-        import asyncio  # noqa: PLC0415
-        import ai_bot  # noqa: PLC0415
-        msg = [{"role": "system",
-                "content": ("Turn the user's idea into ONE short English description of a video "
-                            "scene (max 16 words). Describe only place, scenery, lighting and "
-                            "camera movement. No people, no names, no brands, no text on screen. "
-                            "Reply with the description only.")},
-               {"role": "user", "content": topic}]
-        # لازم على الـloop الرئيسي: عملاء المزوّدين مربوطين بيه، وasyncio.run في thread
-        # جديد بيكسرهم (ده كان بيوقّع العملية).
-        out = None
+    """وصف إنجليزي قصير للمشهد — نداء HTTP مباشر لـGroq من نفس الـthread (بدون loop)."""
+    key = (os.environ.get("GROQ_API_KEY") or "").strip()
+    if key:
         try:
-            import app as _app  # noqa: PLC0415
-            loop = (_app._holder or {}).get("loop")
-        except Exception:  # noqa: BLE001
-            loop = None
-        if loop is not None:
-            out = asyncio.run_coroutine_threadsafe(ai_bot.manager.chat(msg), loop).result(timeout=45)
-        else:
-            out = asyncio.run(ai_bot.manager.chat(msg))
-        text = (getattr(out, "text", "") or "").strip().split("\n")[0].strip()
-        return text[:180]
-    except Exception as exc:  # noqa: BLE001
-        logger.info("big english scene failed: %s", type(exc).__name__)
-        return ""
+            body = json.dumps({
+                "model": (os.environ.get("GROQ_MODEL") or "openai/gpt-oss-120b"),
+                "messages": [
+                    {"role": "system",
+                     "content": ("Turn the user's idea into ONE short English description of a video "
+                                 "scene (max 16 words). Describe only place, scenery, lighting and "
+                                 "camera movement. No people, no names, no brands, no text on screen. "
+                                 "Reply with the description only.")},
+                    {"role": "user", "content": topic}],
+                "max_tokens": 60, "temperature": 0.3}).encode()
+            req = urllib.request.Request(
+                "https://api.groq.com/openai/v1/chat/completions", data=body,
+                headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode())
+            text = (data["choices"][0]["message"]["content"] or "").strip().split("\n")[0].strip()
+            text = "".join(ch for ch in text if ord(ch) < 0x600)  # إنجليزي بس
+            if text:
+                logger.info("big english scene (groq): %s", text[:120])
+                return text[:180]
+        except Exception as exc:  # noqa: BLE001
+            logger.info("big english scene groq failed: %s", type(exc).__name__)
+    # بديل ثابت لو الترجمة فشلت — وصف إنجليزي محايد بدل العربي اللي الفلتر بيرفضه
+    logger.info("big english scene: static fallback")
+    return "cinematic wide establishing shot, golden hour light, calm atmosphere, slow camera pan"
