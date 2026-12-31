@@ -306,14 +306,18 @@ def _plan(topic: str, count: int, style: str, say) -> tuple[list[str], list[str]
     prompts: list[str] = []
     captions: list[str] = []
     title = (topic or "").strip()[:70]
-    # أوصاف بصرية محايدة — فلتر المزوّد بيرفض أوصاف فيها ناس أو تفاصيل حساسة
+    # فلتر المزوّد بيرفض النص العربي الخام — بنحوّل الموضوع لوصف إنجليزي بصري الأول
     look = (style.strip() or
             "cinematic wide shot, golden hour light, slow smooth camera, high detail, no text")
     shots_en = ("establishing wide view", "close detail shot",
                 "slow pan across the scene", "final wide shot")
+    english = _english_scene(topic)
+    if english:
+        logger.info("big english scene: %s", english[:120])
     while len(prompts) < count:
         idx = len(prompts)
-        prompts.append(("%s — %s, %s" % (topic, shots_en[idx % len(shots_en)], look)).strip()[:400])
+        base = english or topic
+        prompts.append(("%s — %s, %s" % (base, shots_en[idx % len(shots_en)], look)).strip()[:400])
     while len(captions) < count:
         captions.append(topic)
     return prompts, captions, title
@@ -358,3 +362,21 @@ def plan_urls(topic: str, seconds: int = 10, style: str = "", say=None) -> dict:
         return {"ok": False, "error": "no-clips"}
     return {"ok": True, "clips": urls, "captions": captions[:len(urls)],
             "title": title, "seconds": seconds, "shots": len(urls)}
+
+def _english_scene(topic: str) -> str:
+    """وصف إنجليزي قصير للمشهد — المزوّد بيرفض العربي الخام بفلتر المحتوى."""
+    try:
+        import asyncio  # noqa: PLC0415
+        import ai_bot  # noqa: PLC0415
+        msg = [{"role": "system",
+                "content": ("Turn the user's idea into ONE short English description of a video "
+                            "scene (max 16 words). Describe only place, scenery, lighting and "
+                            "camera movement. No people, no names, no brands, no text on screen. "
+                            "Reply with the description only.")},
+               {"role": "user", "content": topic}]
+        out = asyncio.run(ai_bot.manager.chat(msg))
+        text = (getattr(out, "text", "") or "").strip().split("\n")[0].strip()
+        return text[:180]
+    except Exception as exc:  # noqa: BLE001
+        logger.info("big english scene failed: %s", type(exc).__name__)
+        return ""
