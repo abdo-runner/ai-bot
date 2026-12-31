@@ -258,8 +258,18 @@ def register(app) -> None:
             except Exception as exc:  # noqa: BLE001
                 _note("studio enrich failed: %s: %s" % (type(exc).__name__, str(exc)[:140]))
         html_text, meta = build(spec)
-        stored = _store_sync(spec["slug"], html_text, meta)
-        return jsonify(ok=bool(stored), url="/a/" + spec["slug"], slug=spec["slug"],
+        # الحفظ لازم ينجح ويتأكد قبل أي وعد بلينك: مفيش url لو الصفحة مش متخزنة
+        stored = False
+        for _try in range(3):
+            stored = _store_sync(spec["slug"], html_text, meta)
+            if stored and fetch(spec["slug"]):
+                break
+            time.sleep(0.4 * (_try + 1))
+        if not stored or not fetch(spec["slug"]):
+            _note("build: store failed for %s" % spec["slug"])
+            return jsonify(ok=False, slug=spec["slug"],
+                           error="مش قادر أحفظ الصفحة دلوقتي"), 503
+        return jsonify(ok=True, url="/a/" + spec["slug"], slug=spec["slug"],
                        title=spec["title"])
 
     @app.route("/a/<slug>/zip", methods=["GET"])
