@@ -5918,7 +5918,7 @@ def _adm_home_kb():
     kb.row(IKB("💾 نسخة احتياطية", callback_data="adm:backup"))
     public = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
     if public:
-        kb.row(IKB("🌐 فتح الموقع (احتياطي)", url=public + "/admin"))
+        kb.row(IKB("🌐 فتح الموقع (احتياطي)", url=admin_panel_url() or (public + "/")))
     return kb
 
 
