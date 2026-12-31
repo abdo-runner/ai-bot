@@ -4166,6 +4166,50 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+SIM_FILE = os.path.join(tempfile.gettempdir(), "zakai_sim_events.jsonl")
+
+
+def _sim_add(rec: dict) -> None:
+    """يسجّل الحدث في الذاكرة وفي ملف مشترك — عشان كل الـworkers يشوفوا نفس التسجيل."""
+    rec.setdefault("at", _now_ms())
+    rec.setdefault("pid", os.getpid())
+    SIM["events"].append(rec)
+    if len(SIM["events"]) > 300:
+        del SIM["events"][:150]
+    try:
+        with open(SIM_FILE, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _sim_clear() -> None:
+    SIM["events"] = []
+    try:
+        open(SIM_FILE, "w", encoding="utf-8").close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _sim_read(since: int = 0) -> list:
+    out = []
+    try:
+        with open(SIM_FILE, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                if int(rec.get("at") or 0) > since:
+                    out.append(rec)
+    except Exception:  # noqa: BLE001
+        pass
+    return out[-300:]
+
+
 class _SimMsg:
     """رسالة وهمية بترجع من طبقة الإرسال وقت الاختبار — من غير أي اتصال بتليجرام."""
 
@@ -4175,7 +4219,7 @@ class _SimMsg:
         self.text = ""
 
     async def edit_text(self, text, **kw):
-        SIM["events"].append({"at": _now_ms(), "kind": "edit_text", "text": str(text)[:1500]})
+        _sim_add({"kind": "edit_text", "text": str(text)[:1500]})
         self.text = str(text)
         return self
 
@@ -4183,7 +4227,7 @@ class _SimMsg:
         return self
 
     async def delete(self):
-        SIM["events"].append({"at": _now_ms(), "kind": "delete"})
+        _sim_add({"kind": "delete"})
         return True
 
 
@@ -4245,9 +4289,7 @@ def _make_sim_wrapper(name: str, orig):
             rec["caption"] = str(kwargs.get("caption") or "")[:300]
             rec["duration"] = kwargs.get("duration")
             rec["file"] = f if isinstance(f, str) else type(f).__name__
-        SIM["events"].append(rec)
-        if len(SIM["events"]) > 300:
-            del SIM["events"][:150]
+        _sim_add(rec)
         return _SimMsg(chat, message_id=1)
 
     return wrapper
@@ -4294,7 +4336,7 @@ def api_selftest_say():
         uid = int(request.args.get("uid") or SIM_CHAT_ID)
     except Exception:  # noqa: BLE001
         uid = SIM_CHAT_ID
-    SIM["events"] = []
+    _sim_clear()
     SIM["running"] = True
     payload = {"update_id": int(time.time()) % 2147483000,
                "message": {"message_id": 1, "date": int(time.time()),
@@ -4314,17 +4356,15 @@ def api_selftest_say():
     finally:
         SIM["running"] = False
     return jsonify(ok=not err, ms=int((time.time() - t0) * 1000), error=err,
-                   chat_id=uid, installed=SIM["installed"], events=list(SIM["events"]))
+                   chat_id=uid, installed=SIM["installed"], events=_sim_read(0))
 
 
 @app.get("/api/selftest/say/events")
 @require_api_key
 def api_selftest_say_events():
     """الأحداث اللي اتسجلت بعد رد /api/selftest/say (للفيديو اللي بيخلص في الخلفية)."""
-    events = list(SIM["events"])
     since = (request.args.get("since") or "").strip()
-    if since.isdigit():
-        events = [e for e in events if e.get("at", 0) > int(since)]
+    events = _sim_read(int(since) if since.isdigit() else 0)
     return jsonify(ok=True, count=len(events), running=SIM["running"],
                    installed=SIM["installed"], events=events)
 
@@ -4343,7 +4383,7 @@ def api_selftest_video():
     if bot is None or loop is None:
         return jsonify(ok=False, error="البوت لسه بيقوم"), 503
     _install_sim_capture(bot)
-    SIM["events"] = []
+    _sim_clear()
     try:
         import videomake  # noqa: PLC0415
 
@@ -4353,8 +4393,8 @@ def api_selftest_video():
                                         {"topic": topic, "duration": str(sec),
                                          "style": "realistic", "size": "1024:1024"}, None)
             except Exception as exc:  # noqa: BLE001
-                SIM["events"].append({"at": _now_ms(), "kind": "error",
-                                      "text": "%s: %s" % (type(exc).__name__, str(exc)[:200])})
+                _sim_add({"kind": "error",
+                          "text": "%s: %s" % (type(exc).__name__, str(exc)[:200])})
 
         asyncio.run_coroutine_threadsafe(_run(), loop)
     except Exception as exc:  # noqa: BLE001
