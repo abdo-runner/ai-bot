@@ -2385,45 +2385,22 @@ def _dispatch_render_workflow(job_id: str) -> bool:
 
 
 def _remote_enqueue(job_id: str, topic: str, chat_id: int | None, kind: str | None) -> None:
-    """مفيش رندر على السيرفر ده: بنجهّز السكربت والكابشن ونسيبه في الطابور لـGitHub Actions."""
+    """مفيش أي شغل تقيل في عملية الويب: بنسجّل الطلب في الطابور ونرجّع على طول.
+    السكربت والصوت والصور بتتعمل على GitHub Actions (ذاكرة 7 جيجا) —
+    السيرفر هنا 512 ميجا بس، وأي توليد صوت جوّه العملية بيقتلها بـOOM."""
     job = VIDEO_JOBS[job_id]
-    job.update(status="remote", steps="script")
+    job.update(status="remote", steps="queued")
     spec = _content_spec(kind)
     opts = job.get("opts") or {}
-    target = opts.get("target") or None
-    fast = bool(opts.get("fast"))
-    script = _gemini_script(topic, spec.get("hint", ""), target)
-    meta = _gemini_meta(topic, script, spec.get("hint", ""))
-    caption = (f"{meta.get('caption', '')}\n\n{meta.get('hashtags', '')}").strip()[:1000]
-    job["script"] = script
-    job["meta"] = meta
-    job["caption"] = caption
-    voice_info = None
-    try:
-        import voice as _voice_mod  # noqa: PLC0415
-        voice_dir = str(WORKSPACE / ("voice-" + job_id))
-        voice_info = _voice_mod.synthesize(script, workdir=voice_dir)
-        _voice_mod.REGISTRY[job_id] = voice_info
-        job["voice_secs"] = voice_info["dur"]
-        log("voice ok: %ss, %d sentences" % (voice_info["dur"], len(voice_info["sentences"])))
-    except Exception as exc:  # noqa: BLE001
-        log("voice synth failed: %s: %s" % (type(exc).__name__, str(exc)[:200]))
-        voice_info = None
-    _render_enqueue({"id": job_id, "topic": topic, "script": script, "chat_id": chat_id,
-                     "kind": kind or "", "caption": caption,
+    _render_enqueue({"id": job_id, "topic": topic, "chat_id": chat_id,
+                     "kind": kind or "",
                      "voice": spec.get("voice", "ar-EG-ShakirNeural"),
                      "rate": spec.get("rate", "-12%"),
-                     "target": target, "fast": fast,
-                     "voice_url": ("%s/api/render/voice?id=%s&key=%s" % (PUBLIC_URL, job_id, SETUP_KEY)
-                                   if voice_info else ""),
-                     "voice_times": (voice_info.get("sentences") if voice_info else []),
-                     "voice_secs": (voice_info.get("dur") if voice_info else 0),
+                     "target": opts.get("target") or None,
+                     "fast": bool(opts.get("fast")),
                      "status": "pending", "created": int(time.time())})
     _dispatch_render_workflow(job_id)
-    job["steps"] = "remote"
-    _log_job("video", topic, "running", "مستني رندر على GitHub Actions",
-             user_id=chat_id or 0)
-
+    _log_job("video", topic, "running", "queued")
 
 def _video_worker(job_id: str, topic: str, do_send: bool = False,
                   chat_id: int | None = None, kind: str | None = None,
