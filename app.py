@@ -1822,7 +1822,12 @@ def _gemini_meta(topic: str, script: str, hint: str = "") -> dict:
     return fallback
 
 
-VIDEO_JOB_LIMIT = 900  # ١٥ دقيقة سقف لأي جوب فيديو
+try:
+    VIDEO_JOB_LIMIT = max(360, int(os.environ.get("VIDEO_JOB_LIMIT", "900") or 900))
+except Exception:  # noqa: BLE001
+    VIDEO_JOB_LIMIT = 900
+# أقل قيمة مسموحة ٦ دقايق — فيديو الدقيقة مايتقتلش في نص الرندر
+STATE["video_job_limit"] = VIDEO_JOB_LIMIT
 
 
 def _voice_gemini(text: str, path: str) -> bool:
