@@ -374,7 +374,18 @@ def _english_scene(topic: str) -> str:
                             "camera movement. No people, no names, no brands, no text on screen. "
                             "Reply with the description only.")},
                {"role": "user", "content": topic}]
-        out = asyncio.run(ai_bot.manager.chat(msg))
+        # لازم على الـloop الرئيسي: عملاء المزوّدين مربوطين بيه، وasyncio.run في thread
+        # جديد بيكسرهم (ده كان بيوقّع العملية).
+        out = None
+        try:
+            import app as _app  # noqa: PLC0415
+            loop = (_app._holder or {}).get("loop")
+        except Exception:  # noqa: BLE001
+            loop = None
+        if loop is not None:
+            out = asyncio.run_coroutine_threadsafe(ai_bot.manager.chat(msg), loop).result(timeout=45)
+        else:
+            out = asyncio.run(ai_bot.manager.chat(msg))
         text = (getattr(out, "text", "") or "").strip().split("\n")[0].strip()
         return text[:180]
     except Exception as exc:  # noqa: BLE001
