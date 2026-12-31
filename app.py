@@ -1077,9 +1077,13 @@ def _channel_fast_path(bot, ai, msg: dict) -> bool:
         shim = _Shim()
         shim.chat = _Shim()
         shim.chat.id = chat.get("id")
-        asyncio.run_coroutine_threadsafe(
-            ai.channel_setup_reply(bot, shim, uid), loop).result(timeout=60)
-        app.logger.info("channel fast path: telegram setup asked uid=%s", uid)
+        try:
+            asyncio.run_coroutine_threadsafe(
+                ai.channel_setup_reply(bot, shim, uid), loop).result(timeout=60)
+            app.logger.info("channel fast path: telegram setup asked uid=%s", uid)
+        except Exception as _exc:  # noqa: BLE001 — التسليم نفسه مش هو المسار
+            app.logger.error("channel fast path: telegram send failed: %s: %s",
+                             type(_exc).__name__, str(_exc)[:160])
         return True
     label = (getattr(ai, "PLATFORM_LABEL", {}) or {}).get(plat, "القناة")
     txt = ("أيوه، بمسك قناتك على " + label + " وأنا اللي أرفع وأنشر لوحدي، "
@@ -1092,8 +1096,13 @@ def _channel_fast_path(bot, ai, msg: dict) -> bool:
         txt += "\nاربط من هنا (صالح ٧ أيام):\n" + link
     txt += ("\n\nوعلى تليجرام مش محتاج أي ربط: ضيفني أدمن في قناتك "
             "وابعتلي @اسم_القناة وأنا أبدأ أنشر على طول.")
-    asyncio.run_coroutine_threadsafe(bot.send_message(chat.get("id"), txt), loop).result(timeout=60)
-    app.logger.info("channel fast path: %s asked uid=%s", plat, uid)
+    app.logger.info("channel fast path text (%s): %s", plat, txt.replace("\n", " | ")[:400])
+    try:
+        asyncio.run_coroutine_threadsafe(bot.send_message(chat.get("id"), txt), loop).result(timeout=60)
+        app.logger.info("channel fast path: %s asked uid=%s", plat, uid)
+    except Exception as _exc:  # noqa: BLE001
+        app.logger.error("channel fast path: %s send failed: %s: %s",
+                         plat, type(_exc).__name__, str(_exc)[:160])
     return True
 
 
