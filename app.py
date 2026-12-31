@@ -719,7 +719,8 @@ def is_public_media_url(url: str) -> bool:
     return address.is_global
 
 
-def publish_to_targets(text: str, media_url: str = "", targets: list[str] | None = None) -> dict:
+def publish_to_targets(text: str, media_url: str = "", targets: list[str] | None = None,
+                       chat_id: str = "") -> dict:
     results = {}
     targets = targets or ["telegram"]
 
@@ -728,7 +729,7 @@ def publish_to_targets(text: str, media_url: str = "", targets: list[str] | None
         try:
             if target == "telegram":
                 token = os.environ.get("BOT_TOKEN", "").strip()
-                chat_id = os.environ.get("TELEGRAM_CHANNEL_ID", "").strip()
+                chat_id = (chat_id or "").strip() or os.environ.get("TELEGRAM_CHANNEL_ID", "").strip()
                 if not token or not chat_id:
                     raise RuntimeError("BOT_TOKEN أو TELEGRAM_CHANNEL_ID غير مضبوط")
                 base = f"https://api.telegram.org/bot{token}"
