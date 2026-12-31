@@ -43,9 +43,13 @@ except Exception:  # noqa: BLE001
 import onboard_boot  # noqa: E402  (يسجّل صفحات الأونبوردنج)
 
 from flask import (Flask, abort, jsonify, request, send_file, redirect, session,
-                   render_template_string)
+                   render_template_string, Response)
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+
+import publish_queue as pq  # noqa: E402  — طابور النشر (stdlib بس)
+
+PUBLISH_QUEUE_PATH = os.environ.get("PUBLISH_QUEUE_PATH", "/tmp/publish_queue.json")
 SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 
@@ -875,6 +879,89 @@ def api_auth_logout():
     return jsonify(ok=True)
 
 
+def _tg_send(token: str, chat_id, text: str) -> None:
+    """رسالة تأكيد بسيطة لعبدو — من غير أي مكتبة."""
+    try:
+        body = urllib.parse.urlencode({"chat_id": str(chat_id), "text": text[:900]}).encode()
+        urllib.request.urlopen(
+            f"https://api.telegram.org/bot{token}/sendMessage", data=body, timeout=20).read()
+    except Exception:  # noqa: BLE001
+        app.logger.warning("publish confirm failed")
+
+
+def _publish_capture(msg: dict) -> bool:
+    """فيديو من عبدو على تليجرام → طابور النشر. بيرجّع True لو اتعامل معاه."""
+    if not msg:
+        return False
+    admin = str(os.environ.get("ADMIN_ID", "")).strip()
+    sender = str((msg.get("from") or {}).get("id") or "")
+    if not admin or sender != admin:
+        return False
+    media = msg.get("video") or msg.get("video_note")
+    doc = msg.get("document") or {}
+    if not media and str(doc.get("mime_type") or "").startswith("video/"):
+        media = doc
+    if not media:
+        return False
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    file_id = str(media.get("file_id") or "")
+    if not token or not file_id:
+        return False
+    chat_id = (msg.get("chat") or {}).get("id") or sender
+    caption = str(msg.get("caption") or "").strip()
+    lines = [ln.strip() for ln in caption.splitlines() if ln.strip()]
+    title = lines[0] if lines else "فيديو جديد"
+    desc = "\n".join(lines[1:]) if len(lines) > 1 else ""
+    local = os.path.join("/tmp", "publish_" + re.sub(r"[^A-Za-z0-9]", "", file_id)[-16:] + ".mp4")
+    with open(local, "wb") as fh:
+        for chunk in pq.tg_stream(token, file_id):
+            fh.write(chunk)
+    entry = pq.build_entry(
+        file_path=local, title=title, desc=desc,
+        channel=os.environ.get("PUBLISH_CHANNEL", ""), source="telegram")
+    entry["file_id"] = file_id
+    rec = pq.store_add(entry, PUBLISH_QUEUE_PATH)
+    log(f"publish queued {rec.get('id')} bytes={rec.get('bytes')}")
+    _tg_send(token, chat_id, "اتحفظ في طابور النشر ✅ — هيترفع على القناة في أقرب وقت.")
+    return True
+
+
+@app.get("/publish/queue")
+def publish_queue_list():
+    if not _key_ok():
+        abort(403)
+    return jsonify(ok=True, items=pq.store_list(PUBLISH_QUEUE_PATH, request.args.get("status")))
+
+
+@app.get("/publish/file/<item_id>")
+def publish_file(item_id):
+    if not _key_ok():
+        abort(403)
+    rec = next((i for i in pq.store_list(PUBLISH_QUEUE_PATH) if i.get("id") == item_id), None)
+    if not rec:
+        return jsonify(ok=False, error="not found"), 404
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    if not token:
+        return jsonify(ok=False, error="BOT_TOKEN غير مضبوط"), 503
+    return Response(pq.tg_stream(token, rec.get("file_id", "")), mimetype="video/mp4")
+
+
+@app.post("/publish/mark")
+def publish_mark():
+    if not _key_ok():
+        abort(403)
+    body = request.get_json(force=True, silent=True) or {}
+    item_id = str(body.get("id") or "").strip()
+    if not item_id:
+        return jsonify(ok=False, error="id مطلوب"), 400
+    try:
+        rec = pq.store_mark(PUBLISH_QUEUE_PATH, item_id,
+                            str(body.get("status") or "done"), str(body.get("url") or ""))
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 400
+    return jsonify(ok=True, item=rec)
+
+
 @app.post("/telegram/<secret>")
 def hook(secret: str):
     ensure_booted()
@@ -886,6 +973,13 @@ def hook(secret: str):
     payload = request.get_json(force=True, silent=True) or {}
     msg = payload.get("message") or {}
     ai = _holder["ai"]
+    # فيديو من عبدو → طابور النشر، من غير ما البوت يرد عليه
+    try:
+        if _publish_capture(msg):
+            STATE["updates"] += 1
+            return "", 200
+    except Exception:  # noqa: BLE001
+        app.logger.exception("publish capture failed")
     STATE["updates"] += 1
     STATE["last_update_id"] = payload.get("update_id")
     STATE["last_update_at"] = int(time.time())
