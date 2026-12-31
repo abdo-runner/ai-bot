@@ -632,8 +632,15 @@ class ProviderSetting(Model):
                 await cls.create(user_id=user_id, provider=name, enabled=1)
     @classmethod
     async def enabled_for(cls, user_id: int) -> list[str]:
-        """سلسلة مزوّدين واحدة للكل — مفيش تخصيص لكل مستخدم (طلب صاحب البوت)."""
-        return list(ALL_PROVIDERS)
+        """سلسلة مزوّدين واحدة للكل — كل مزوّد مسجّل في الـmanager، مش قايمة قديمة ثابتة."""
+        names = list(ALL_PROVIDERS)
+        try:
+            for item in manager.providers.values():
+                if item.name not in names:
+                    names.append(item.name)
+        except Exception:  # noqa: BLE001
+            pass
+        return names
     @classmethod
     async def toggle(cls, user_id: int, provider: str) -> bool:
         row = await cls.get(user_id=user_id, provider=provider)
