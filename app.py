@@ -1078,6 +1078,14 @@ def hook(secret: str):
             future.result(timeout=600)
             STATE["last_duration"] = round(time.time() - started, 1)
             STATE["last_done_at"] = int(time.time())
+            try:  # آخر ١٠ أزمنة رد فعلية: نوع الرسالة والزمن بالثواني
+                _kind = "voice" if (msg.get("voice") or msg.get("audio") or msg.get("video_note")) else "text"
+                _ring = list(STATE.get("recent") or [])
+                _ring.append({"kind": _kind, "sec": STATE["last_duration"],
+                              "at": STATE["last_done_at"]})
+                STATE["recent"] = _ring[-10:]
+            except Exception:  # noqa: BLE001
+                pass
         except Exception as exc:  # noqa: BLE001
             STATE["last_error"] = f"{type(exc).__name__}: {exc}"
             STATE["last_duration"] = round(time.time() - started, 1)
