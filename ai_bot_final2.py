@@ -2581,6 +2581,16 @@ def _img_pending_set(uid: int, extra: str = "") -> None:
     _IMG_PENDING[int(uid)] = (time.time(), extra)
 
 
+def _img_pending_peek(uid: int, ttl: int = 900) -> bool:
+    hit = _IMG_PENDING.get(int(uid))
+    if not hit:
+        return False
+    if time.time() - hit[0] > ttl:
+        _IMG_PENDING.pop(int(uid), None)
+        return False
+    return True
+
+
 def _img_pending_take(uid: int, ttl: int = 900) -> str | None:
     hit = _IMG_PENDING.get(int(uid))
     if not hit:
@@ -3858,6 +3868,9 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 await brief_clear(message.from_user.id)
                 await bot.send_message(message.chat.id, "تمام، لغيت الطلب.")
                 return
+        if _img_pending_peek(message.from_user.id) and text.strip():
+            await respond(message, text)
+            return
         if VIDEO_HOOK and wants_video(text):
             if not await points_gate(bot, message, "video"):
                 return
@@ -3901,7 +3914,13 @@ def chat_command(bot: AsyncTeleBot) -> None:
             await bot.send_message(message.chat.id, "تمام، مش هنشر حاجة.")
             return
         kind_only = detect_content_kind(text)
+        _bf_active = None
         if kind_only and len(text) <= 20:
+            try:
+                _bf_active = await brief_get(message.from_user.id)
+            except Exception:  # noqa: BLE001
+                _bf_active = None
+        if kind_only and len(text) <= 20 and _bf_active:
             await ChatSetting.put(message.from_user.id, TYPE_KEY, kind_only)
             await bot.send_message(
                 message.chat.id,
