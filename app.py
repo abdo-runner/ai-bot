@@ -1053,6 +1053,48 @@ def publish_mark():
     return jsonify(ok=True, item=rec)
 
 
+def _channel_fast_path(bot, ai, msg: dict) -> bool:
+    """طلب إدارة قناة: بيرد على طول من غير موديل. True يعني اتعالج هنا."""
+    text = (msg.get("text") or "").strip()
+    chat = msg.get("chat") or {}
+    frm = msg.get("from") or {}
+    if not text or chat.get("type") != "private" or not frm.get("id"):
+        return False
+    fn = getattr(ai, "channel_request_platform", None)
+    if fn is None:
+        return False
+    plat = fn(text)
+    if plat is None:
+        return False
+    loop = _holder["loop"]
+    uid = int(frm["id"])
+    if plat == "telegram":
+        try:
+            m_obj = ai.Message.de_json(msg)
+        except Exception:  # noqa: BLE001
+            m_obj = None
+        if m_obj is not None:
+            asyncio.run_coroutine_threadsafe(
+                ai.channel_setup_reply(bot, m_obj, uid), loop).result(timeout=60)
+            app.logger.info("channel fast path: telegram setup asked uid=%s", uid)
+            return True
+        return False
+    label = (getattr(ai, "PLATFORM_LABEL", {}) or {}).get(plat, "القناة")
+    txt = ("أيوه، بمسك قناتك على " + label + " وأنا اللي أرفع وأنشر لوحدي، "
+           "مش هتلمس حاجة بعد كده.\nمحتاج ربط حسابك مرة واحدة بس.")
+    try:
+        link = ai.channel_link(uid)
+    except Exception:  # noqa: BLE001
+        link = ""
+    if link:
+        txt += "\nاربط من هنا (صالح ٧ أيام):\n" + link
+    txt += ("\n\nوعلى تليجرام مش محتاج أي ربط: ضيفني أدمن في قناتك "
+            "وابعتلي @اسم_القناة وأنا أبدأ أنشر على طول.")
+    asyncio.run_coroutine_threadsafe(bot.send_message(chat.get("id"), txt), loop).result(timeout=60)
+    app.logger.info("channel fast path: %s asked uid=%s", plat, uid)
+    return True
+
+
 @app.post("/telegram/<secret>")
 def hook(secret: str):
     ensure_booted()
@@ -1071,6 +1113,13 @@ def hook(secret: str):
             return "", 200
     except Exception:  # noqa: BLE001
         app.logger.exception("publish capture failed")
+    # «امسك لي قناة» — رد ثابت قبل أي هاندلر تاني: مفيش «مقدرش» ومفيش موديل
+    try:
+        if _channel_fast_path(bot, ai, msg):
+            STATE["updates"] += 1
+            return "", 200
+    except Exception:  # noqa: BLE001
+        app.logger.exception("channel fast path failed")
     STATE["updates"] += 1
     STATE["last_update_id"] = payload.get("update_id")
     STATE["last_update_at"] = int(time.time())
@@ -4510,6 +4559,14 @@ def api_selftest_say():
         uid = SIM_CHAT_ID
     _sim_clear()
     SIM["running"] = True
+    payload_pre = {"message": {"chat": {"id": uid, "type": "private"},
+                               "from": {"id": uid}, "text": text}}
+    try:  # نفس المسار السريع اللي في الويبهوك — الاختبار يمشي على الكود الحقيقي
+        if _channel_fast_path(bot, _holder["ai"], payload_pre.get("message") or {}):
+            return jsonify(ok=True, ms=0, error="", chat_id=payload_pre.get("message", {}).get("chat", {}).get("id"),
+                           installed=SIM["installed"], events=_sim_read(0))
+    except Exception:  # noqa: BLE001
+        app.logger.exception("sim channel fast path failed")
     payload = {"update_id": int(time.time()) % 2147483000,
                "message": {"message_id": 1, "date": int(time.time()),
                            "chat": {"id": uid, "type": "private", "first_name": "Test"},

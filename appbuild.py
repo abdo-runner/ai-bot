@@ -45,16 +45,32 @@ async def publish(slug: str, html_text: str, meta: dict) -> bool:
         return False
 
 
+KV_DOWN = {"kv_down": True}
+
+
 def fetch(slug: str) -> dict | None:
-    """من جوه Flask (thread تاني) — عبر نفس جسر site_pages."""
+    """من جوه Flask (thread تاني) — عبر نفس جسر site_pages.
+
+    لو الستور مش جاهز (أول ثواني بعد أي ريستارت) بيعيد المحاولة، ولو لسه
+    فاشل بيرجع KV_DOWN عشان الصفحة ترد 503 «جرّب بعد ثانية» بدل 404 كذب.
+    """
     if not SLUG_RE.match(slug or ""):
         return None
-    try:
-        import site_pages  # noqa: PLC0415
-        data = site_pages._kv_get(KV_PREFIX + slug)
-        return data if isinstance(data, dict) and data.get("html") else None
-    except Exception:  # noqa: BLE001
-        return None
+    last_err = None
+    for attempt in range(3):
+        try:
+            import site_pages  # noqa: PLC0415
+            data = site_pages._kv_get(KV_PREFIX + slug)
+            if isinstance(data, dict) and data.get("html"):
+                return data
+            if data is not None:
+                return None  # الستور رد فعلًا: مفيش صفحة بالـslug ده
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+        time.sleep(0.4 * (attempt + 1))
+    if last_err is not None:
+        return KV_DOWN
+    return None
 
 
 # ------------------------------------------------------------------- routes
@@ -65,6 +81,16 @@ MISSING_PAGE = """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"
 display:flex;align-items:center;justify-content:center;height:100vh;margin:0;text-align:center">
 <div><h2 style="margin:0 0 8px">الرابط ده مش متاح</h2>
 <p style="opacity:.7;margin:0">لو التطبيق بتاعك، ابعت للبوت «افتح تطبيقي» وهو هيبعتلك رابط جديد.</p></div>
+</body></html>"""
+
+WARMING_PAGE = """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="3">
+<title>ثانية واحدة</title>
+<body style="font-family:system-ui,Segoe UI,Tahoma,sans-serif;background:#0b1020;color:#eef;
+display:flex;align-items:center;justify-content:center;height:100vh;margin:0;text-align:center">
+<div><h2 style="margin:0 0 8px">بجهزه، ثانية واحدة</h2>
+<p style="opacity:.7;margin:0">الصفحة موجودة — بفتحها حالًا.</p></div>
 </body></html>"""
 
 
@@ -146,6 +172,9 @@ def register(app) -> None:
     @app.route("/a/<slug>", methods=["GET"])
     def _appbuild_view(slug):
         rec = fetch(slug)
+        if rec is KV_DOWN:
+            return Response(WARMING_PAGE, status=503, mimetype="text/html",
+                            headers={"Retry-After": "3"})
         if not rec:
             return Response(MISSING_PAGE, status=404, mimetype="text/html")
         resp = Response(rec["html"], mimetype="text/html")
