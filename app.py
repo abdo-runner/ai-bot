@@ -4307,7 +4307,8 @@ def _make_sim_wrapper(name: str, orig):
     async def wrapper(*args, **kwargs):
         chat = kwargs.get("chat_id")
         if chat is None and args:
-            chat = args[0]
+            # edit_message_text(text, chat_id, message_id) — الشات هو الوسيط التاني مش الأول
+            chat = args[1] if (name == "edit_message_text" and len(args) > 1) else args[0]
         if not _is_sim_chat(chat):
             return await orig(*args, **kwargs)
         rec = {"at": _now_ms(), "kind": name}
@@ -4535,6 +4536,48 @@ def api_selftest_log():
     if pat:
         lines = [ln for ln in lines if pat in ln]
     return jsonify(ok=True, count=len(lines), lines=lines[-n:])
+
+
+@app.get("/api/selftest/provider")
+@require_api_key
+def api_selftest_provider():
+    """نداء مزوّد واحد مباشرة بالاسم — الزمن والرد والخطأ، من غير البوت ولا تليجرام."""
+    name = (request.args.get("name") or "").strip()
+    text = (request.args.get("t") or "قول جملة قصيرة بالعربي").strip()
+    ai = _holder.get("ai")
+    loop = _holder.get("loop")
+    if ai is None or loop is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    mgr = getattr(ai, "manager", None)
+    if mgr is None:
+        return jsonify(ok=False, error="مفيش manager"), 503
+    names = [name] if name else [p.name for p in mgr.ready(None)]
+    out = []
+
+    async def _one(nm):
+        prov = mgr.get(nm)
+        if prov is None:
+            return {"name": nm, "error": "unknown"}
+        started = time.time()
+        try:
+            text_out = await asyncio.wait_for(
+                prov.chat([{"role": "user", "content": text}]), timeout=40)
+            return {"name": nm, "model": getattr(prov, "model", ""),
+                    "ms": int((time.time() - started) * 1000),
+                    "chars": len(text_out or ""), "text": (text_out or "")[:160]}
+        except Exception as exc:  # noqa: BLE001
+            return {"name": nm, "model": getattr(prov, "model", ""),
+                    "ms": int((time.time() - started) * 1000),
+                    "error": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
+
+    async def _all():
+        return [await _one(nm) for nm in names]
+
+    try:
+        rows = asyncio.run_coroutine_threadsafe(_all(), loop).result(timeout=180)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 500
+    return jsonify(ok=True, text=text, results=rows)
 
 
 @app.get("/api/selftest/dispatch")

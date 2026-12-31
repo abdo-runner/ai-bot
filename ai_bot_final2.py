@@ -3470,7 +3470,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
         _tmark("typing", _t0, _cid)
         # خط أحمر: في الشات الخاص، المحادثة لازم تكون بين صاحبها والبوت بس.
         if message.chat.type == "private" and int(message.chat.id) != int(message.from_user.id):
-            logger.warning("chat %s != user %s — refused", message.chat.id, message.from_user.id)
+            logger.warning("chat %s (type=%s) != user %s — refused", message.chat.id, message.chat.type, message.from_user.id)
             return
         # رد ثابت على سؤال «بتعرف تعمل ايه» — من غير ما الموديل يلمسه
         if is_capability_question(prompt):
