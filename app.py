@@ -2430,7 +2430,10 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
                   daily: str | None = None) -> None:
     import time as _time
     job = VIDEO_JOBS[job_id]
-    if os.environ.get("VIDEO_RENDER_ENABLED", "1").strip() == "0":
+    # افتراضي: رندر خارجي على GitHub Actions. "local" للتجربة المحلية بس —
+    # أي رندر جوّه عملية الويب بيقتل الخدمة على الخطة المجانية.
+    _render_mode = (os.environ.get("VIDEO_RENDER_ENABLED") or "").strip().lower()
+    if _render_mode != "local":
         job.update(status="remote", steps="script")
         if jobs_db is not None:
             try:
@@ -2472,14 +2475,7 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
                               "ممكن ياخد وقت أطول شوية. هبعتهولك أول ما يخلص.")
                 except Exception as exc:  # noqa: BLE001
                     log(f"remote fallback notice failed: {type(exc).__name__}: {exc}")
-            prev_ = os.environ.get("VIDEO_RENDER_ENABLED", "1")
-            os.environ["VIDEO_RENDER_ENABLED"] = "1"
-            try:
-                _video_worker(jid, topic, False, chat_id, kind, daily)
-            except Exception as exc:  # noqa: BLE001
-                log(f"remote fallback render failed: {type(exc).__name__}: {exc}")
-            finally:
-                os.environ["VIDEO_RENDER_ENABLED"] = prev_
+            # ممنوع أي رندر جوّه عملية الويب — ده اللي كان بيقتل الخدمة ويضيّع الفيديو.
 
         threading.Thread(target=_remote_watchdog, daemon=True).start()
         threading.Thread(target=_remote_fallback, daemon=True).start()
@@ -3729,6 +3725,14 @@ def api_render_result():
     upload.save(mp4)
     job.update(file=mp4, mb=round(os.path.getsize(mp4) / 1048576, 2), gate=report,
                render_seconds=report.get("seconds"), status="done", steps="done")
+    try:  # نفس مسار الناتج للصفحة والبوت: /v/<job_id>.mp4
+        import shutil  # noqa: PLC0415
+        import videomake  # noqa: PLC0415
+        os.makedirs(videomake.VID_DIR, exist_ok=True)
+        shutil.copyfile(mp4, os.path.join(videomake.VID_DIR, job_id + ".mp4"))
+        job["url"] = "/v/" + job_id + ".mp4"
+    except Exception as exc:  # noqa: BLE001
+        log(f"public copy failed: {type(exc).__name__}: {exc}")
     sent = False
     target = job.get("chat_id") or record.get("chat_id") or None
     caption = caption or record.get("caption") or job.get("caption") or ""
