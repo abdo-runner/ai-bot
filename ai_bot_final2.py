@@ -1851,7 +1851,7 @@ class Streamer:
     async def _preview(self) -> None:
         if self.message_id is None and not self.draft_id:
             return
-        text = self.buffer
+        text = _clean_out(self.buffer)
         limit = self.limit if self.draft_id else PREVIEW_LIMIT
         if len(text) > limit:
             text = text[: limit - len(self.cursor)]
@@ -1870,7 +1870,9 @@ class Streamer:
         if self.message_id is not None:
             await safe_delete(self.bot, self.chat_id, self.message_id)
             self.message_id = None
-        text = self.buffer.strip() or self.placeholder or "…"
+        text = _clean_out(self.buffer.strip())
+        if not text:
+            return
         attachment = file_reply(text)
         if attachment is not None:
             await self._send_file(*attachment)
@@ -7273,3 +7275,21 @@ if __name__ == "__main__":
             sys.exit(3)
         raise
 
+
+
+# ---- حاجز أخير: أي أثر tool-call أو JSON خام ميوصلش للمستخدم ----
+_TOOLCALL_RE = re.compile(r"(action_input|\baction\s*:|\"action\"|```|\{\s*\")", re.I)
+
+
+def _clean_out(text: str) -> str:
+    """بيرجّع النص النظيف بس. لو النص كله tool-call بيرجّع سلسلة فاضية."""
+    if not text:
+        return text
+    if not _TOOLCALL_RE.search(text):
+        return text
+    kept = []
+    for line in text.splitlines():
+        if _TOOLCALL_RE.search(line):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
