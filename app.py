@@ -2467,27 +2467,9 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
             _seconds = 10
         _seconds = max(5, min(60, _seconds))
         plan = {"ok": False, "error": "skipped"}
-        # الترجمة لوصف إنجليزي على الـloop الرئيسي (نداء الموديل من thread كان بيوقّع العملية)
-        _scene_en = ""
+        # الترجمة بقت جوّه plan_urls بنداء HTTP مباشر لـGroq (مفيش loop، مفيش وقوع)
         try:
-            _loop = _holder.get("loop")
-            _ai = _holder.get("ai")
-            if _loop is not None and _ai is not None:
-                async def _en() -> str:
-                    msg = [{"role": "system",
-                            "content": ("Turn the user's idea into ONE short English description of a "
-                                        "video scene (max 16 words). Describe only place, scenery, "
-                                        "lighting and camera movement. No people, no names, no brands, "
-                                        "no text on screen. Reply with the description only.")},
-                           {"role": "user", "content": topic}]
-                    out = await _ai.manager.chat(msg)
-                    return (getattr(out, "text", "") or "").strip().split("\n")[0].strip()[:180]
-                _scene_en = asyncio.run_coroutine_threadsafe(_en(), _loop).result(timeout=40)
-                log(f"video scene_en: {_scene_en[:100]!r}")
-        except Exception as exc:  # noqa: BLE001
-            log(f"video scene_en failed: {type(exc).__name__}: {str(exc)[:120]}")
-        try:
-            plan = videobig.plan_urls(topic, _seconds, "", None, False, _scene_en)
+            plan = videobig.plan_urls(topic, _seconds, "", None, True, "")
         except Exception as exc:  # noqa: BLE001
             plan = {"ok": False, "error": "%s: %s" % (type(exc).__name__, str(exc)[:140])}
         if plan.get("ok"):
