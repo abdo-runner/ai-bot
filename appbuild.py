@@ -1675,8 +1675,6 @@ def preview_png(slug: str) -> str:
     subs = [_plain(x) for x in re.findall(r"<h3[^>]*>(.*?)</h3>", page, re.S)][:3]
     try:
         from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415
-        import arabic_reshaper  # noqa: PLC0415
-        from bidi.algorithm import get_display  # noqa: PLC0415
     except Exception:  # noqa: BLE001
         return ""
     font_path = ""
@@ -1696,10 +1694,9 @@ def preview_png(slug: str) -> str:
         except Exception:  # noqa: BLE001
             font_path = ""
     def shape(t: str) -> str:
-        try:
-            return get_display(arabic_reshaper.reshape(t))
-        except Exception:  # noqa: BLE001
-            return t
+        # PIL + خط Noto بيرسم العربي صح من غير reshape/bidi (اتأكدت بصورة تجربة:
+        # reshape+get_display بيقلب الحروف).
+        return t
     def col(hexv: str):
         h = hexv.lstrip("#")
         if len(h) == 3:
