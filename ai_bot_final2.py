@@ -2580,15 +2580,30 @@ def _wants_voice(text: str) -> bool:
     low = (text or "").lower()
     return any(w in low for w in VOICE_ASK)
 REGEN = "regen"
+_TIMING_FILE = "/tmp/zakai_timing.jsonl"
+
+
+def _tmark(label: str, t0: float, chat_id=None) -> None:
+    """علامة زمن لمحادثات الاختبار بس (999000xxx) — عشان نقيس كل مرحلة قبل الرد."""
+    if not str(chat_id or "").startswith("999000"):
+        return
+    try:
+        with open(_TIMING_FILE, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"label": label, "ms": int((time.time() - t0) * 1000),
+                                 "pid": os.getpid()}, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def history_for(user: User, session: ChatSession) -> list[dict[str, str]]:
     # خط أحمر: تاريخ المحادثة بيخص صاحبها بس. لو الجلسة مش بتاعته، مفيش تاريخ.
     if int(getattr(session, "user_id", 0) or 0) != int(user.id):
         logger.warning("session %s does not belong to user %s — refusing history", session.id, user.id)
         return []
     _hist_cap = int(global_config["history_limit"] or 12)
-    messages = await ChatMessage.history(session.id, max(4, min(12, _hist_cap)))
+    messages = await ChatMessage.history(session.id, max(4, min(6, _hist_cap)))
     try:
-        LAST_HISTORY[int(user.id)] = messages[-12:]
+        LAST_HISTORY[int(user.id)] = messages[-6:]
         for _old in list(LAST_HISTORY)[:-20]:
             LAST_HISTORY.pop(_old, None)
     except Exception:  # noqa: BLE001
@@ -3345,11 +3360,14 @@ def is_balance_question(text: str) -> bool:
 
 def chat_command(bot: AsyncTeleBot) -> None:
     async def respond(message: Message, prompt: str) -> None:
+        _t0 = time.time()
+        _cid = message.chat.id
         # «بيكتب…» فورًا أول ما الرسالة توصل — البوت مايبانش ميت وهو بيفكر.
         try:
             await bot.send_chat_action(message.chat.id, "typing")
         except Exception:  # noqa: BLE001
             pass
+        _tmark("typing", _t0, _cid)
         # خط أحمر: في الشات الخاص، المحادثة لازم تكون بين صاحبها والبوت بس.
         if message.chat.type == "private" and int(message.chat.id) != int(message.from_user.id):
             logger.warning("chat %s != user %s — refused", message.chat.id, message.from_user.id)
@@ -3386,7 +3404,9 @@ def chat_command(bot: AsyncTeleBot) -> None:
             await bot.send_message(message.chat.id,
                                    OVERRIDE_REFUSE if looks_arabic(prompt) else OVERRIDE_REFUSE_EN)
             return
+        _tmark("guards", _t0, _cid)
         user = await get_user(message.from_user)
+        _tmark("get_user", _t0, _cid)
         if message.chat.type == "private" and not is_sudo(message.from_user.id):
             try:
                 _ok_join, _missing = await _joined_all(bot, message.from_user.id)
@@ -3399,6 +3419,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
                     return
             except Exception:  # noqa: BLE001
                 pass
+        _tmark("join_check", _t0, _cid)
         try:
             await _pro_state_set(user.id, "pro:streak", "0")
             await _pro_state_set(user.id, "pro:active_day", time.strftime("%Y-%m-%d"))
@@ -3410,7 +3431,9 @@ def chat_command(bot: AsyncTeleBot) -> None:
         if not enabled:
             await bot.send_message(message.chat.id, FALLBACK_LINE)
             return
+        _tmark("pro_state", _t0, _cid)
         session = await prepare_session(bot, user, message, prompt, t)
+        _tmark("session", _t0, _cid)
         await ChatMessage.create(
             user_id=user.id,
             chat_id=message.chat.id,
@@ -3479,15 +3502,18 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 await bot.send_message(message.chat.id, answer)
             await Usage.bump(user.id)
             return
+        _hist = await history_for(user, session)
+        _tmark("history", _t0, _cid)
         answer = await stream_answer(
             bot,
             user,
             t,
             message.chat.id,
             message.chat.type,
-            await history_for(user, session),
+            _hist,
             enabled,
         )
+        _tmark("answer_done", _t0, _cid)
         if answer is None:
             return
         if answer.strip():

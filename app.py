@@ -4413,6 +4413,33 @@ def api_selftest_say_media(name: str):
     return send_file(path, as_attachment=True, download_name=safe)
 
 
+@app.get("/api/selftest/timing")
+@require_api_key
+def api_selftest_timing():
+    """علامات الزمن من آخر رسالة اختبار: كل مرحلة بالمللي ثانية. ?clear=1 يمسح."""
+    path = "/tmp/zakai_timing.jsonl"
+    rows = []
+    try:
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rows.append(json.loads(line))
+                    except Exception:  # noqa: BLE001
+                        continue
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 500
+    if (request.args.get("clear") or "") in ("1", "true"):
+        try:
+            open(path, "w", encoding="utf-8").close()
+        except Exception:  # noqa: BLE001
+            pass
+    return jsonify(ok=True, count=len(rows), marks=rows[-60:])
+
+
 @app.get("/api/selftest/video")
 @require_api_key
 def api_selftest_video():
