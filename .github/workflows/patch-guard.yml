@@ -1,0 +1,34 @@
+name: patch-guard
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: block raw tool-call text from reaching the user
+        run: |
+          python3 - <<'PYEOF'
+          import base64, ast
+          p = "ai_bot_final2.py"
+          src = open(p, encoding="utf-8").read()
+          if "_clean_out" in src:
+              print("already patched"); raise SystemExit(0)
+          src += base64.b64decode("CgojIC0tLS0g2K3Yp9is2LIg2KPYrtmK2LE6INij2Yog2KPYq9ixIHRvb2wtY2FsbCDYo9mIIEpTT04g2K7Yp9mFINmF2YrZiNi12YTYtCDZhNmE2YXYs9iq2K7Yr9mFIC0tLS0KX1RPT0xDQUxMX1JFID0gcmUuY29tcGlsZShyIihhY3Rpb25faW5wdXR8XGJhY3Rpb25ccyo6fFwiYWN0aW9uXCJ8YGBgfFx7XHMqXCIpIiwgcmUuSSkKCgpkZWYgX2NsZWFuX291dCh0ZXh0OiBzdHIpIC0+IHN0cjoKICAgICIiItio2YrYsdis2ZHYuSDYp9mE2YbYtSDYp9mE2YbYuNmK2YEg2KjYsy4g2YTZiCDYp9mE2YbYtSDZg9mE2YcgdG9vbC1jYWxsINio2YrYsdis2ZHYuSDYs9mE2LPZhNipINmB2KfYttmK2KkuIiIiCiAgICBpZiBub3QgdGV4dDoKICAgICAgICByZXR1cm4gdGV4dAogICAgaWYgbm90IF9UT09MQ0FMTF9SRS5zZWFyY2godGV4dCk6CiAgICAgICAgcmV0dXJuIHRleHQKICAgIGtlcHQgPSBbXQogICAgZm9yIGxpbmUgaW4gdGV4dC5zcGxpdGxpbmVzKCk6CiAgICAgICAgaWYgX1RPT0xDQUxMX1JFLnNlYXJjaChsaW5lKToKICAgICAgICAgICAgY29udGludWUKICAgICAgICBrZXB0LmFwcGVuZChsaW5lKQogICAgcmV0dXJuICJcbiIuam9pbihrZXB0KS5zdHJpcCgpCg==").decode()
+          old_prev = "        text = self.buffer\n"
+          assert src.count(old_prev) == 1, "preview anchor"
+          src = src.replace(old_prev, "        text = _clean_out(self.buffer)\n", 1)
+          old_fin = '        text = self.buffer.strip() or self.placeholder or "\u2026"\n'
+          assert src.count(old_fin) == 1, "finish anchor"
+          src = src.replace(old_fin, "        text = _clean_out(self.buffer.strip())\n        if not text:\n            return\n", 1)
+          open(p, "w", encoding="utf-8").write(src)
+          ast.parse(open(p, encoding="utf-8").read())
+          print("patched")
+          PYEOF
+          git config user.email "abdo-runner@users.noreply.github.com"
+          git config user.name "abdo-runner"
+          git add ai_bot_final2.py
+          git commit -m "guard: strip tool-call and raw JSON text before it reaches the user"
+          git push
