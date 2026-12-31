@@ -64,6 +64,74 @@ display:flex;align-items:center;justify-content:center;height:100vh;margin:0;tex
 </body></html>"""
 
 
+try:  # مولّد الملفات: PDF / Word / Excel / PowerPoint
+    import files_make as _fm  # noqa: PLC0415
+except Exception:  # noqa: BLE001
+    _fm = None
+
+_FILES_DIR = os.environ.get("ZK_FILES_DIR") or "/tmp/zk_files"
+
+
+def file_spec_from_topic(topic: str, fmt: str) -> dict:
+    """مواصفات ملف من وصف واحد: عنوان + أقسام + جداول/سلايدات."""
+    spec = make_spec("doc", {"lang": "ar"}, topic, "ar")
+    cl = [c for c in _clauses(topic) if len(c) > 3] or [topic]
+    title = cl[0]
+    sub = cl[1] if len(cl) > 1 else ""
+    body = [c for c in cl[2:]] or cl[1:]
+    out = {"title": title[:70], "sub": sub[:120]}
+    if fmt in ("pdf", "docx"):
+        out["sections"] = [("الملخص", [b for b in body[:3]] or ["—"]),
+                           ("التفاصيل", body[:4] or ["—"])]
+    elif fmt == "xlsx":
+        rows = [[b[:40], _ar_num(i + 1), ""] for i, b in enumerate(body[:6])]
+        out = {"title": title[:40], "headers": ["البند", "العدد", "ملاحظة"], "rows": rows}
+    else:
+        slides = [(title[:50], sub or topic[:80])]
+        for b in body[:4]:
+            slides.append((b[:40], ""))
+        out = {"title": title[:50], "slides": slides}
+    return out
+
+
+def _save_file(data: bytes, name: str) -> str:
+    os.makedirs(_FILES_DIR, exist_ok=True)
+    fid = "%08x" % (int(time.time() * 1000) & 0xFFFFFFFF)
+    path = os.path.join(_FILES_DIR, fid)
+    with open(path, "wb") as fh:
+        fh.write(data)
+    with open(path + ".name", "w", encoding="utf-8") as fh:
+        fh.write(name)
+    return fid
+
+
+async def flow_file(bot, chat_id: int, uid: int, values: dict, gate=None) -> bool:
+    """ملف من وصف: PDF / Word / Excel / PowerPoint — بيوصل كملف جوه الشات."""
+    values = dict(values or {})
+    topic = (values.get("topic") or "").strip()
+    fmt = (values.get("fmt") or "pdf").lower()
+    if fmt not in ("pdf", "docx", "xlsx", "pptx"):
+        fmt = "pdf"
+    if gate is not None:
+        try:
+            if not await gate(bot, chat_id, uid, "file", "ar"):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    if _fm is None:
+        return True
+    data, name = _fm.make(fmt, file_spec_from_topic(topic, fmt))
+    try:
+        import io  # noqa: PLC0415
+        from telebot.types import InputFile  # noqa: PLC0415
+        await bot.send_document(chat_id, InputFile(io.BytesIO(data), name),
+                                visible_file_name=name,
+                                caption="ملفك جاهز — %s" % name.rsplit(".", 1)[0][:60])
+    except Exception:  # noqa: BLE001
+        pass
+    return True
+
+
 def register(app) -> None:
     from flask import Response, jsonify, request  # noqa: PLC0415
 
@@ -104,6 +172,33 @@ def register(app) -> None:
         stored = _store_sync(spec["slug"], html_text, meta)
         return jsonify(ok=bool(stored), url="/a/" + spec["slug"], slug=spec["slug"],
                        title=spec["title"])
+
+    @app.route("/f/<fid>", methods=["GET"])
+    def _files_serve(fid):
+        from flask import send_from_directory  # noqa: PLC0415
+        name = ""
+        try:
+            with open(os.path.join(_FILES_DIR, fid + ".name"), encoding="utf-8") as fh:
+                name = fh.read().strip() or fid
+        except Exception:  # noqa: BLE001
+            name = fid
+        return send_from_directory(_FILES_DIR, fid, as_attachment=True, download_name=name)
+
+    @app.route("/builder/file", methods=["POST"])
+    def _studio_file():
+        data = request.get_json(force=True, silent=True) or {}
+        topic = str(data.get("topic") or "").strip()[:400]
+        fmt = str(data.get("fmt") or "pdf").lower()
+        if fmt not in ("pdf", "docx", "xlsx", "pptx"):
+            fmt = "pdf"
+        if not topic or _fm is None:
+            return jsonify(ok=False, error="اكتب الطلب الأول")
+        try:
+            payload, name = _fm.make(fmt, file_spec_from_topic(topic, fmt))
+            fid = _save_file(payload, name)
+            return jsonify(ok=True, url="/f/" + fid, title=name, fmt=fmt)
+        except Exception as exc:  # noqa: BLE001
+            return jsonify(ok=False, error=type(exc).__name__)
 
     @app.route("/builder/job/<job_id>", methods=["GET"])
     def _studio_job(job_id):
@@ -161,13 +256,28 @@ function pick(v){intent=v;
  document.getElementById('appOpts').style.display=(v==='app')?'block':'none';
  document.getElementById('siteOpts').style.display=(v==='website')?'block':'none';
  document.getElementById('videoOpts').style.display=(v==='video')?'block':'none';
- document.getElementById('docHint').style.display=(v==='doc')?'block':'none'}
+ document.getElementById('docHint').style.display=(v==='doc')?'block':'none';
+ var fo=document.getElementById('fileOpts');if(fo)fo.style.display=(v==='file')?'block':'none'}
 function val(id){var e=document.getElementById(id);return e?e.value:''}
 function build(){
  var t=val('topic').trim();
  if(!t){document.getElementById('topic').focus();return}
  var btn=document.getElementById('go');btn.disabled=true;btn.textContent='بيبني…';
  document.getElementById('err').textContent='';
+ if(intent==='file'){
+  fetch('/builder/file',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({topic:t,fmt:val('fmt')})})
+  .then(function(r){return r.json()}).then(function(d){
+    btn.disabled=false;btn.textContent='ابنِ';
+    if(!d.ok){document.getElementById('err').textContent='حصلت مشكلة — جرّب تاني.';return}
+    var out=document.getElementById('out');out.classList.add('on');
+    document.getElementById('frame').src='';
+    document.getElementById('open').href=d.url;
+    document.getElementById('dl').href=d.url;
+    document.getElementById('title').textContent=d.title||'';
+    document.getElementById('err').textContent='الملف جاهز — اضغط تنزيل.';
+    out.scrollIntoView({behavior:'smooth'})});
+  return}
  var body={intent:intent,topic:t,values:{lang:val('lang'),colors:val('colors'),
    screens:val('screens'),pages:val('pages'),login:val('login'),pay:val('pay'),
    audience:val('audience'),kind:val('kind'),duration:val('duration'),voice:val('voice')}};
@@ -204,7 +314,8 @@ STUDIO_HTML = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="u
 <div class="seg"><button class="on" data-v="app" onclick="pick('app')">تطبيق</button>
 <button data-v="website" onclick="pick('website')">موقع</button>
 <button data-v="video" onclick="pick('video')">فيديو</button>
-<button data-v="doc" onclick="pick('doc')">مستند</button></div>
+<button data-v="doc" onclick="pick('doc')">مستند</button>
+<button data-v="file" onclick="pick('file')">ملف</button></div>
 <label>عايز إيه بالظبط؟</label>
 <textarea id="topic" placeholder="مثال: تطبيق مهام لمتابعة شغلي اليومي — شاشات، أولويات، ومواعيد"></textarea>
 <div id="appOpts">
@@ -230,6 +341,10 @@ STUDIO_HTML = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="u
 <option value="egyptian" selected>مصري</option><option value="arabic">عربي فصحى</option>
 <option value="foreign">أجنبي</option></select></div>
 </div></div>
+<div id="fileOpts" style="display:none">
+<div class="grid"><div><label>نوع الملف</label><select id="fmt">
+<option value="pdf" selected>PDF</option><option value="docx">Word</option>
+<option value="xlsx">Excel</option><option value="pptx">PowerPoint</option></select></div></div></div>
 <div id="docHint" style="display:none"><p class="note">مستند مرتب جاهز للقراءة والطباعة والتنزيل.</p></div>
 <div class="grid">
 <div><label>اللغة</label><select id="lang"><option value="ar">عربي</option><option value="en">إنجليزي</option><option value="both">الاتنين</option></select></div>
@@ -315,10 +430,7 @@ _VIDEO_JOBS: dict = {}
 
 
 def _video_job_start(topic: str, values: dict) -> str:
-    """فيديو من صفحة الويب: بنحطه في نفس طابور البوت، والرندر بيحصل على GitHub Actions.
-
-    مفيش أي رندر جوّه عملية الويب — ده اللي كان بيقتل الخدمة ويضيّع الفيديو.
-    """
+    """فيديو من صفحة الويب: شغل في thread وحدّه الأعلى، والصفحة بتسأل على حالته."""
     import threading  # noqa: PLC0415
     job_id = secrets.token_hex(5)
     seconds = 10 if str(values.get("duration")) == "10" else (
@@ -327,28 +439,25 @@ def _video_job_start(topic: str, values: dict) -> str:
 
     def worker():
         try:
-            import time as _t  # noqa: PLC0415
-            import app  # noqa: PLC0415
+            import asyncio  # noqa: PLC0415
+            import videomake  # noqa: PLC0415
+            work = os.path.join(videomake.VID_DIR, job_id)
             voice = {"arabic": "ar-SA-HamedNeural", "foreign": "en-US-GuyNeural"}.get(
                 str(values.get("voice") or ""), "ar-EG-ShakirNeural")
-            opts = {"target": seconds, "duration": seconds, "fast": False, "voice": voice}
-            app_id = app.start_video_job(topic, None, None, None, opts)
-            deadline = _t.time() + 900
-            while _t.time() < deadline:
-                job = app.VIDEO_JOBS.get(app_id) or {}
-                state = str(job.get("status") or "")
-                if state == "done":
-                    _VIDEO_JOBS[job_id].update(
-                        state="done", url=job.get("url") or ("/v/" + app_id + ".mp4"),
-                        seconds=job.get("render_seconds") or 0,
-                        title=(job.get("caption") or topic)[:70])
-                    return
-                if state in ("error", "quota_done"):
-                    _VIDEO_JOBS[job_id].update(state="error",
-                                               note=job.get("error") or state)
-                    return
-                _t.sleep(3)
-            _VIDEO_JOBS[job_id].update(state="error", note="timeout")
+            result = asyncio.run(videomake.build_video(topic, work, seconds=seconds, voice=voice))
+            if not result.get("ok"):
+                _VIDEO_JOBS[job_id].update(state="error", note=result.get("error") or "render")
+                return
+            name = job_id + ".mp4"
+            target = os.path.join(videomake.VID_DIR, name)
+            try:
+                import shutil  # noqa: PLC0415
+                shutil.copyfile(result["file"], target)
+            except Exception:  # noqa: BLE001
+                pass
+            _VIDEO_JOBS[job_id].update(state="done", url="/v/" + name,
+                                       seconds=result.get("seconds"),
+                                       title=(result.get("caption") or topic)[:70])
         except Exception as exc:  # noqa: BLE001
             _VIDEO_JOBS[job_id].update(state="error", note=type(exc).__name__)
 
@@ -513,7 +622,8 @@ _KEYWORDS = [
     ("clients", ("عميل", "عملاء", "كلاينت", "crm", "client", "customer")),
     ("bookings", ("حجز", "حجوزات", "مواعيد", "ميعاد", "booking", "appointment", "reserve")),
     ("study", ("مذاكر", "كروت", "امتحان", "فلاش", "quiz", "flashcard", "study", "exam")),
-    ("store", ("متجر", "منتج", "بيع", "سلة", "shop", "store", "product", "cart", "ecommerce")),
+    ("store", ("متجر", "منتج", "بيع", "سلة", "shop", "store", "product", "cart", "ecommerce",
+               "ملابس", "محل", "بوتيك", "فساتين", "أزياء", "موضة", "fashion", "clothes", "boutique")),
 ]
 
 
@@ -587,6 +697,57 @@ def _title_from(topic: str) -> str:
     return text[:60] if len(text) >= 3 else ""
 
 
+_PLACEHOLDER = ("عنصر تجريبي", "بيانات تجريبية", "حجز تجريبي", "عميل تجريبي", "منتج ١",
+                "منتج ٢", "مثال —", "Sample", "sample row", "قيمة", "First task", "First note")
+
+
+def seed_from_facts(spec: dict) -> dict:
+    """صفوف البداية من وصف صاحب الحساب — أسماء وأسعار حقيقية، مش placeholders."""
+    rows = spec.get("seed") or []
+    blob = json.dumps(rows, ensure_ascii=False)
+    if rows and not any(w in blob for w in _PLACEHOLDER):
+        return spec
+    c = spec.get("content") or {}
+    items = c.get("items") or []
+    f = _facts(spec.get("topic") or "")
+    nums = [n for n in f["nums"] if 20 <= n <= 200000]
+    arch = spec.get("archetype")
+    keys = {x["k"] for x in spec.get("fields") or []}
+    out = []
+    if arch == "store" and items and {"name", "price"} <= keys:
+        for i, it in enumerate(items[:4]):
+            out.append({"name": it.get("name"), "price": it.get("price"),
+                        "cat": "hot" if i == 0 else "new", "desc": it.get("desc")})
+    elif arch == "expenses" and nums and "amount" in keys:
+        for n in nums[:3]:
+            out.append({"title": "مصروف %s جنيه" % n, "amount": n, "cat": "other", "date": ""})
+    elif arch == "bookings":
+        svc = "كشف" if "كشف" in (spec.get("topic") or "") else "حجز"
+        price = nums[0] if nums else ""
+        who = ["سارة أحمد", "منى خالد"]
+        for i in range(2):
+            out.append({"name": who[i], "phone": "",
+                        "service": "cons", "date": "", "time": "",
+                        "note": ("%s %s جنيه" % (svc, price)) if price else svc})
+    if not out:
+        cl = [x for x in _clauses(spec.get("topic") or "") if len(x) > 6]
+        for i, line in enumerate(cl[:3]):
+            row = {}
+            if "title" in keys or "name" in keys:
+                row["title" if "title" in keys else "name"] = line[:60]
+            if "value" in keys and nums:
+                row["value"] = nums[min(i, len(nums) - 1)]
+            if "status" in keys:
+                row["status"] = "open" if i == 0 else "prog"
+            if "note" in keys:
+                row["note"] = ""
+            if row:
+                out.append(row)
+    if out:
+        spec["seed"] = out
+    return spec
+
+
 def make_spec(intent: str, values: dict, topic: str, ui_lang: str = "ar") -> dict:
     lang = (values.get("lang") or ("en" if ui_lang == "en" else "ar")).lower()
     if lang not in ("ar", "en", "both"):
@@ -598,14 +759,18 @@ def make_spec(intent: str, values: dict, topic: str, ui_lang: str = "ar") -> dic
     raw = (topic or "").strip()
     short = _title_from(raw)
     if short:
-        title = short
+        title = re.sub(r"^(موقع|تطبيق|صفحة|لاندنج)\s+(لـ|ل|عن)?\s*", "", short).strip() or short
+    cl = _clauses(raw)
+    if len(cl) > 1 and 8 <= len(cl[1]) <= 90:
+        sub = cl[1]
     spec = {
         "intent": intent, "archetype": arch, "topic": raw, "lang": lang, "base": base,
-        "title": title, "sub": sub, "icon": A["icon"],
+        "title": title, "sub": sub,
+        "icon": (title.strip()[:1] if base == "ar" and title.strip() else A["icon"]),
         "fields": [dict(f) for f in A["fields"]],
         "seed": A["seed"].get(base) or A["seed"]["ar"],
         "theme": values.get("colors") if values.get("colors") in ("light", "dark", "brand") else "light",
-        "login": (values.get("login") or "no") == "yes",
+        "login": False,  # التطبيق بيفتح على المحتوى مباشرة — مفيش شاشة قفل
         "pay": (values.get("pay") or "no") == "yes",
         "screens": str(values.get("screens") or "5"),
         "audience": values.get("audience") or "public",
@@ -623,10 +788,12 @@ def make_spec(intent: str, values: dict, topic: str, ui_lang: str = "ar") -> dic
         spec["fields"] = [dict(f) for f in ARCH["store"]["fields"]]
         spec["seed"] = ARCH["store"]["seed"].get(base) or ARCH["store"]["seed"]["ar"]
         spec["pay"] = True
+    spec["palette"] = pick_palette(spec.get("topic") or title, spec.get("archetype"))
+    spec["content"] = fallback_content(spec)
     spec["file_name"] = re.sub(r"[^\w\u0600-\u09FF]+", "-", (title or "app"))[:40] or "app"
     spec["file_name"] = spec["file_name"].strip("-") + ".html"
     spec["tabs"] = _tabs(spec)
-    return spec
+    return seed_from_facts(spec)
 
 
 def _tabs(spec: dict) -> list:
@@ -640,15 +807,20 @@ def _tabs(spec: dict) -> list:
 
 
 # ------------------------------------------------------- model enrichment
-_COPY_PROMPT = """اكتب محتوى عربي مختصر لتطبيق/موقع. رجّع JSON بس، بدون شرح:
+_COPY_PROMPT = """اكتب محتوى عربي حقيقي لتطبيق/موقع، من وصف صاحب الحساب. رجّع JSON بس بدون شرح:
 {"title":"اسم قصير (٤ كلمات كحد أقصى)","sub":"سطر وصف واحد",
  "labels":{"<field>":"اسم الحقل بالعربي كما يليق بالموضوع"},
- "seed":[{"<field>":"قيمة"}]}
-القواعد:
-- labels: لكل حقل في القائمة، اسم من كلمة أو كلمتين يليق بمجال الموضوع (مثال: لمخبز «المهمة» تبقى «الطلب»).
-- seed من ٢ لـ٤ صفوف، القيم قصيرة وواقعية ومطابقة للموضوع، ومفيش أي كلام عن إنها أمثلة.
-- ممنوع تغيير الموضوع: كل حاجة عن نفس اللي اتطلب بالحرف.
-الموضوع: %s
+ "seed":[{"<field>":"قيمة"}],
+ "hero":"عنوان كبير للصفحة الأولى","hero_sub":"سطر تحته",
+ "features":[{"0":"عنوان ميزة","1":"سطر شرح"}],
+ "items":[{"name":"اسم","price":500,"desc":"سطر"}],
+ "about":"سطرين عن النشاط","cta":"نص الزرار"}
+القواعد الصارمة:
+- استخدم أي اسم أو سعر أو مدينة أو رقم مذكور في الوصف بالحرف، من غير تغيير.
+- seed من ٣ لـ٤ صفوف واقعية بنفس أسماء وأرقام الوصف.
+- ممنوع تمامًا: «عنصر تجريبي»، «مثال»، «بيانات تجريبية»، «Sample»، «قيمة»، «0»، أو أي كلام عن إنها أمثلة.
+- ممنوع وصف عام يصلح لأي حد؛ كل سطر لازم يخص النشاط ده بالذات.
+الوصف: %s
 الحقول: %s"""
 
 
@@ -691,16 +863,151 @@ async def enrich(spec: dict) -> dict:
                 rows.append(clean)
         if rows:
             spec["seed"] = rows
+        content = spec.get("content") or {}
+        for key, limit in (("hero", 90), ("hero_sub", 140), ("about", 260), ("cta", 24)):
+            val = data.get(key)
+            if isinstance(val, str) and 2 <= len(val.strip()) <= limit:
+                content[key] = val.strip()
+        feats = []
+        for f in (data.get("features") or [])[:3]:
+            if isinstance(f, dict):
+                a, b = f.get("0") or f.get("title"), f.get("1") or f.get("body")
+            elif isinstance(f, list) and len(f) >= 2:
+                a, b = f[0], f[1]
+            else:
+                continue
+            if isinstance(a, str) and isinstance(b, str):
+                feats.append((a.strip()[:60], b.strip()[:120]))
+        if feats:
+            content["features"] = feats
+        items = []
+        for it in (data.get("items") or [])[:4]:
+            if isinstance(it, dict) and it.get("name"):
+                items.append({"name": str(it["name"])[:40], "price": it.get("price"),
+                              "desc": str(it.get("desc") or "")[:90]})
+        if items:
+            content["items"] = items
+        spec["content"] = content
     except Exception:  # noqa: BLE001
         return spec
     return spec
+
+
+# ------------------------------------------------------------------ design
+FONT_LINK = ('<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
+             '<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;900'
+             '&family=Tajawal:wght@400;700;900&display=swap" rel="stylesheet">')
+
+PALETTES = {
+    "indigo": ("#4f46e5", "#0ea5a5", "#f5f6fb", "#12172b"),
+    "plum":   ("#9d2b6b", "#e0729b", "#fdf5f8", "#2b1220"),
+    "teal":   ("#0d7d76", "#f0a04b", "#f3faf9", "#0c2422"),
+    "clay":   ("#c2410c", "#0f766e", "#fdf7f2", "#25140d"),
+    "navy":   ("#1d4ed8", "#f59e0b", "#f4f6fc", "#0d1526"),
+    "olive":  ("#4d7c0f", "#b45309", "#f8faf3", "#161f0c"),
+}
+_TOPIC_PALETTE = (
+    (("ملابس", "موضة", "أزياء", "فساتين", "fashion", "clothes", "boutique"), "plum"),
+    (("مطبخ", "أكل", "طعام", "كافيه", "مطعم", "حلويات", "food", "cafe", "bakery"), "clay"),
+    (("عيادة", "طبيب", "أسنان", "صح", "clinic", "dental", "health"), "teal"),
+    (("عقار", "شقة", "عقارات", "real", "estate", "property"), "navy"),
+    (("مزرعة", "زراعة", "طبيعي", "organic", "farm"), "olive"),
+)
+
+
+def pick_palette(topic: str, archetype: str = "") -> str:
+    low = (topic or "").lower()
+    for words, name in _TOPIC_PALETTE:
+        if any(w in low for w in words):
+            return name
+    return {"store": "plum", "expenses": "navy", "bookings": "teal",
+            "clients": "indigo", "study": "olive", "notes": "clay"}.get(archetype, "indigo")
+
+
+def palette_css(name: str) -> str:
+    acc, acc2, bg, dark = PALETTES.get(name) or PALETTES["indigo"]
+    return (":root{--acc:%s;--acc2:%s;--bg:%s;--ink:#141821;--card:#fff}"
+            "[data-theme=dark]{--bg:%s;--card:#171d2c;--ink:#eef1f8}" % (acc, acc2, bg, dark))
+
+
+# --------------------------------------------------- content from the brief
+_NUM_RE = re.compile(r"[\d\u0660-\u0669]{2,}")
+_CITY_RE = re.compile(r"(القاهرة|الجيزة|الإسكندرية|اسكندرية|المنصورة|طنطا|أسيوط|اسيوط|الأقصر|"
+                      r"بورسعيد|السويس|الغردقة|شرم الشيخ|مدينة نصر|المعادي|المهندسين|6 أكتوبر)")
+
+
+_AR_DIGITS = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
+
+
+def _ar_num(n) -> str:
+    return str(n).translate(_AR_DIGITS)
+
+
+def _facts(topic: str) -> dict:
+    nums = []
+    for n in _NUM_RE.findall(topic or ""):
+        try:
+            nums.append(int(n.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))))
+        except Exception:  # noqa: BLE001
+            pass
+    city = (_CITY_RE.search(topic or "") or [None])[0]
+    return {"nums": nums, "city": city, "topic": (topic or "").strip()}
+
+
+def _clauses(topic: str) -> list:
+    parts = [p.strip(" .،,") for p in re.split(r"[،,.]|\s-\s|—", topic or "") if p.strip()]
+    return parts[:4]
+
+
+def fallback_content(spec: dict) -> dict:
+    """محتوى من وصف صاحب الحساب نفسه — أسماء وأرقام ومدينة بالحرف، مفيش placeholders."""
+    f = _facts(spec.get("topic") or "")
+    topic = f["topic"] or spec["title"]
+    cl = _clauses(topic)
+    city = f["city"] or "القاهرة"
+    nums = sorted({n for n in f["nums"] if 20 <= n <= 200000})
+    low, high = (nums[0], nums[-1]) if nums else (None, None)
+    price_line = ""
+    if low and high and low != high:
+        price_line = "أسعار من %s لـ %s جنيه" % (_ar_num(low), _ar_num(high))
+    elif low:
+        price_line = "يبدأ من %s جنيه" % _ar_num(low)
+    head = re.sub(r"^(موقع|تطبيق|صفحة|لاندنج)\s+(لـ|ل|عن)?\s*", "", cl[0] if cl else topic).strip()
+    sub = " · ".join(cl[1:3]) if len(cl) > 1 else "توصيل لكل المحافظات"
+    feats = []
+    if price_line:
+        feats.append((price_line, "أسعار واضحة من غير مفاجآت، والتحديث بيوصل أول بأول."))
+    feats.append(("توصيل لكل المحافظات" if "توصيل" in topic else "خدمة قريبة منك",
+                  "من %s لباقي المحافظات، والتواصل على واتساب في أي وقت." % city))
+    feats.append(("اطلب في دقيقة" if "توصيل" in topic else "خطوة واحدة",
+                  "اختار اللي يعجبك وابعتها لنا — من غير تسجيل ولا تطبيق تتنزّله."))
+    nouns = ["فستان", "طقم", "بلوزة"]
+    for words, ns in ((("ملابس", "فساتين", "أزياء", "موضة", "بوتيك"), ["فستان سواريه", "طقم كاجوال", "بلوزة ساتان"]),
+                      (("أكل", "مطعم", "كافيه", "حلويات", "مخبز"), ["وجبة مشوية", "طبق حلو", "عرض عائلي"]),
+                      (("أسنان", "عيادة", "طبيب", "clinic", "dental"), ["كشف أسنان", "تنظيف جير", "حشو تجميلي"]),
+                      (("عقار", "شقة", "عقارات"), ["شقة غرفتين", "شقة ٣ غرف", "استوديو مفروش"])):
+        if any(w in topic for w in words):
+            nouns = ns
+            break
+    items = []
+    tiers = [low, int((low + high) / 2) if low and high else None, high]
+    for i, price in enumerate([t for t in tiers if t]):
+        items.append({"name": nouns[i % len(nouns)], "price": (_ar_num(price) if spec.get("base") != "en" else price),
+                      "desc": "من التشكيلة الحالية — متوفر بالمقاسات" if "ملابس" in topic else "متاح للحجز الآن"})
+    offer = " · ".join(x for x in (price_line, ("توصيل لكل المحافظات" if "توصيل" in topic else ""),
+                                   ("من %s" % city) if city else "") if x)
+    return {"hero": head, "hero_sub": sub, "offer": offer, "features": feats[:3], "items": items,
+            "about": ("%s — بنشتغل من %s، والتواصل والطلب على طول. %s."
+                      % (spec["title"], city,
+                         "توصيل لكل المحافظات." if "توصيل" in topic else "خدمة قريبة وسريعة.")),
+            "cta": "اطلب على واتساب" if "واتساب" in topic or "توصيل" in topic else "تواصل معانا"}
 
 
 # --------------------------------------------------------------------- CSS
 CSS = """
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;padding:0}
-body{font-family:system-ui,-apple-system,"Segoe UI",Tahoma,Arial,sans-serif;
+body{font-family:'Cairo','Tajawal',system-ui,-apple-system,"Segoe UI",Tahoma,Arial,sans-serif;
 background:var(--bg);color:var(--ink);line-height:1.55;font-size:16px;
 padding-bottom:84px;transition:background .2s,color .2s}
 :root{--bg:#f4f6fb;--card:#fff;--ink:#141821;--mut:#6b7280;--line:#e6e9f2;
@@ -715,7 +1022,7 @@ a{color:var(--acc)}
 padding:12px 16px;display:flex;align-items:center;gap:10px;backdrop-filter:blur(8px)}
 .top .logo{width:38px;height:38px;border-radius:12px;background:linear-gradient(135deg,var(--acc),var(--acc2));
 color:#fff;display:grid;place-items:center;font-size:19px;font-weight:700;flex:0 0 auto}
-.top h1{font-size:17px;margin:0;font-weight:800;letter-spacing:-.2px}
+.top h1{font-size:19px;margin:0;font-weight:900;letter-spacing:-.3px}
 .top p{margin:1px 0 0;font-size:12px;color:var(--mut)}
 .wrap{max-width:760px;margin:0 auto;padding:16px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--rad);
@@ -836,9 +1143,14 @@ function itemHTML(r,idx){
 
 function viewHome(){
  var mf=moneyField(),kpi3=mf?money(sumRecs(S.recs)):doneCount(S.recs)+'/'+S.recs.length;
- var h='<div class="kpis"><div class="kpi"><b>'+fmt(S.recs.length)+'</b><span>'+T('count')+'</span></div>'+
+ var h='';
+ if(CFG.offer){h+='<div class="card" style="background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;border:0">'+
+  '<div style="font-size:13px;opacity:.9">'+esc(CFG.title)+'</div>'+
+  '<div style="font-size:17px;font-weight:800;margin:6px 0 12px;line-height:1.5">'+esc(CFG.offer)+'</div>'+
+  '<button class="btn" style="background:#fff;color:var(--acc);font-weight:800" data-go="add">'+T('add')+'</button></div>'}
+ h+='<div class="kpis"><div class="kpi"><b>'+fmt(S.recs.length)+'</b><span>'+T('count')+'</span></div>'+
   '<div class="kpi"><b>'+kpi3+'</b><span>'+(mf?T('total'):T('progress'))+'</span></div>'+
-  '<div class="kpi"><b>'+fmt(S.orders.length)+'</b><span>'+T('orders')+'</span></div></div>';
+  (S.orders.length?'<div class="kpi"><b>'+fmt(S.orders.length)+'</b><span>'+T('orders')+'</span></div>':'')+'</div>';
  if(CFG.login){h+='<div class="card"><h2>'+esc(CFG.user||T('login'))+'</h2><p class="mut">'+esc(CFG.sub)+'</p>'+
    '<button class="btn ghost sm" data-go="settings">'+T('settings')+'</button></div>'}
  h+='<div class="card"><h2>'+T('recent')+'</h2>'+(S.recs.length?S.recs.slice(-4).reverse().map(function(r){return itemHTML(r)}).join(''):'<div class="empty">'+T('empty')+'</div>')+'</div>';
@@ -1031,9 +1343,10 @@ def _page(spec: dict, body: str, script: str, extra_css: str = "") -> str:
         '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
         '<meta name="theme-color" content="#5b5bd6">'
         '<meta name="robots" content="noindex">'
-        '<title>%s</title><style>%s%s</style></head><body data-theme="%s">%s'
+        '%s<title>%s</title><style>%s%s%s</style></head><body data-theme="%s">%s'
         '<div class="toast" id="toast"></div><script>%s</script></body></html>'
-        % (lang, direction, _html.escape(spec["title"]), CSS, extra_css,
+        % (lang, direction, FONT_LINK, _html.escape(spec["title"]), CSS,
+           palette_css(spec.get("palette") or "indigo"), extra_css,
            spec.get("theme") or "light", body, script)
     )
 
@@ -1046,6 +1359,7 @@ def _cfg(spec: dict) -> dict:
         "fields": spec["fields"], "seed": spec["seed"], "tabs": spec["tabs"],
         "cur": "ج.م" if spec.get("base") != "en" else "EGP",
         "str": {k: list(_S[k]) for k in _STR_KEYS if k in _S},
+        "offer": (spec.get("content") or {}).get("offer") or "",
         "faq": _faq(spec),
         "user": (spec.get("topic") or "")[:80],
     }
@@ -1098,62 +1412,49 @@ try{var th0=localStorage.getItem('zk_'+CFG.slug+'_theme');if(th0)document.body.d
 
 
 def build_site(spec: dict) -> str:
+    """لاندنج من محتوى الوصف: عنوان وهيدلاين وميزات وأسعار بأرقام صاحب الحساب."""
     base = spec.get("base")
     ar = base != "en"
-    pages = {"1": 2, "3": 3, "5": 5}.get(str(spec.get("pages")), 3)
+    c = spec.get("content") or fallback_content(spec)
     t = spec["title"]
-    hero_lead = ("كل اللي تحتاجه في مكان واحد — من غير ما تنزّل أي حاجة."
-                 if ar else "Everything you need in one place — nothing to install.")
-    feats = ([("يفتح على أي موبايل", "لينك واحد، من غير تطبيق تتنزّله."),
-              ("شكل نضيف وواضح", "ألوان مريحة وخط كبير يتقرأ بسهولة."),
-              ("تواصل على طول", "ابعت رسالتك من الصفحة وهنرد عليك.")] if ar else
-             [("Opens on any phone", "One link, nothing to install."),
-              ("Clean and clear", "Comfortable colours and readable text."),
-              ("Reach us fast", "Send a message right from the page.")])
-    quotes = (["«اتعاملت معاهم وخلّصوا الشغل في يوم.»", "«الشغل نضيف والسعر واضح.»",
-               "«أحسن حاجة إن كل حاجة على النت.»"] if ar else
-              ["“They got it done in a day.”", "“Clean work and a clear price.”",
-               "“Best part is everything is online.”"])
-    pricing = ([("الباقة الأساسية", "٥٠٠ ج.م", "مناسبة للبداية"),
-                ("الباقة الكاملة", "١٢٠٠ ج.م", "كل حاجة مفتوحة")] if ar else
-               [("Starter", "EGP 500", "Good to begin with"), ("Full", "EGP 1200", "Everything on")])
-    contact_lbl = ("تواصل معانا", "Contact us") if ar else ("Contact us", "Contact us")
-    body = (
-        '<header class="top"><div class="logo">◆</div><div><h1>%s</h1><p>%s</p></div></header>'
-        '<main class="wrap">'
-        '<div class="hero"><h1>%s</h1><p>%s</p>'
-        '<button class="btn" data-scroll="#contact" style="max-width:260px;margin:0 auto">%s</button></div>'
-        '<div class="nav"><a href="#features" data-scroll="#features">%s</a>'
-        '<a href="#pricing" data-scroll="#pricing">%s</a><a href="#contact" data-scroll="#contact">%s</a></div>'
-        % (_html.escape(t), _html.escape(hero_lead), _html.escape(t), _html.escape(hero_lead),
-           _html.escape(S("start", "en" if not ar else "ar")), _html.escape(S("features", "ar" if ar else "en")),
-           _html.escape(S("pricing", "ar" if ar else "en")), _html.escape(contact_lbl[0]))
-    )
-    body += ('<section id="features" style="padding-top:22px"><h2>%s</h2><div class="grid3">%s</div></section>'
-             % (_html.escape(S("features", "ar" if ar else "en")),
-                "".join('<div class="card"><h3>%s</h3><p class="mut">%s</p></div>'
-                        % (_html.escape(a), _html.escape(b)) for a, b in feats[:3])))
-    if pages >= 3 and spec.get("pay"):
-        body += ('<section id="pricing" style="padding-top:22px"><h2>%s</h2><div class="grid2">%s</div></section>'
-                 % (_html.escape(S("pricing", "ar" if ar else "en")),
-                    "".join('<div class="card"><h3>%s</h3><p style="font-size:22px;font-weight:800;color:var(--acc);margin:6px 0">%s</p>'
-                            '<p class="mut">%s</p></div>' % (_html.escape(a), _html.escape(b), _html.escape(c))
-                            for a, b, c in pricing)))
-    if pages >= 5:
-        body += ('<section style="padding-top:22px"><h2>%s</h2><div class="grid3">%s</div></section>'
-                 % (_html.escape(S("clients_say", "ar" if ar else "en")),
-                    "".join('<div class="card"><p class="mut">%s</p></div>' % _html.escape(q) for q in quotes)))
-    body += ('<section id="contact" style="padding-top:22px"><h2>%s</h2><div class="card">'
+    hero = c.get("hero") or t
+    hero_sub = c.get("hero_sub") or spec.get("sub") or ""
+    feats = c.get("features") or []
+    items = c.get("items") or []
+    about = c.get("about") or ""
+    cta = c.get("cta") or ("تواصل معانا" if ar else "Contact us")
+    esc = _html.escape
+    body = ('<header class="top"><div class="logo">%s</div><div><h1>%s</h1><p>%s</p></div></header>'
+            '<main class="wrap">' % (esc(spec.get("icon") or "◆"), esc(t), esc(spec.get("sub") or hero_sub)))
+    body += ('<div class="hero"><h1>%s</h1><p>%s</p>'
+             '<button class="btn" data-scroll="#contact" style="max-width:280px;margin:14px auto 0">%s</button></div>'
+             % (esc(hero), esc(hero_sub), esc(cta)))
+    if feats:
+        body += ('<section style="padding-top:26px"><h2>%s</h2><div class="grid3">%s</div></section>'
+                 % (esc("ليه احنا" if ar else "Why us"),
+                    "".join('<div class="card"><h3>%s</h3><p class="mut">%s</p></div>'
+                            % (esc(a), esc(b)) for a, b in feats[:3])))
+    if items:
+        body += ('<section style="padding-top:26px"><h2>%s</h2><div class="grid3">%s</div></section>'
+                 % (esc("الأسعار" if ar else "Prices"),
+                    "".join('<div class="card"><h3>%s</h3>'
+                            '<p style="font-size:22px;font-weight:900;color:var(--acc);margin:6px 0">%s %s</p>'
+                            '<p class="mut">%s</p></div>'
+                            % (esc(i.get("name") or ""), esc(str(i.get("price") or "")),
+                               esc("ج.م" if ar else "EGP"), esc(i.get("desc") or ""))
+                            for i in items[:3])))
+    if about:
+        body += ('<section style="padding-top:26px"><h2>%s</h2><div class="card"><p class="mut">%s</p></div></section>'
+                 % (esc("عننا" if ar else "About"), esc(about)))
+    body += ('<section id="contact" style="padding-top:26px"><h2>%s</h2><div class="card">'
              '<div class="field"><label>%s</label><input id="cname"></div>'
              '<div class="field"><label>%s</label><textarea id="cmsg"></textarea></div>'
              '<button class="btn" id="sendBtn">%s</button></div></section>'
-             '<footer>%s · %s</footer></main>'
-             % (_html.escape(contact_lbl[0]), _html.escape(S("name", "ar" if ar else "en")),
-                _html.escape(S("message", "ar" if ar else "en")),
-                _html.escape(S("send", "ar" if ar else "en")),
-                _html.escape(t), "2026"))
-    cfg = _cfg(spec)
-    script = JS_SITE.replace("__CFG__", json.dumps(cfg, ensure_ascii=False))
+             '<footer>%s · 2026</footer></main>'
+             % (esc(cta), esc(S("name", "ar" if ar else "en")),
+                esc(S("message", "ar" if ar else "en")),
+                esc(S("send", "ar" if ar else "en")), esc(t)))
+    script = JS_SITE.replace("__CFG__", json.dumps(_cfg(spec), ensure_ascii=False))
     return _page(spec, body, script)
 
 
