@@ -3076,16 +3076,6 @@ async def brief_start(bot, message: Message, text: str) -> bool:
     if not intent:
         return False
     lang = "ar" if looks_arabic(text) else "en"
-    # «تطبيق» و«موقع» مقفولين: مفيش مخرج حقيقي لسه، وممنوع نخصم نقاط على وعد.
-    if intent in ("app", "website"):
-        await bot.send_message(
-            message.chat.id,
-            "الميزة دي مش جاهزة عندي لسه — مش هخصم منك أي نقاط. "
-            "أقدر أعملك مستند فيه المواصفات والكود لو تحب."
-            if lang != "en" else
-            "That feature isn't ready yet — I won't charge you any points. "
-            "I can give you a document with the specs and code if you like.")
-        return True
     brief = {"intent": intent, "values": {}, "lang": lang, "created": int(time.time())}
     # لو الموضوع موجود في الرسالة نفسها: خزّنه فورًا وما تسألش عنه تاني
     _topic = _topic_from(text)
@@ -3371,9 +3361,14 @@ def chat_command(bot: AsyncTeleBot) -> None:
                         chat_id, IMAGE_FAILED_AR if lang_i != "en" else IMAGE_FAILED_EN)
                     image_retry_later(bot, chat_id, prompt, lang_i)
                 return
-            if intent in ("app", "website", "text"):
+            if intent in ("app", "website"):
+                import appbuild  # noqa: PLC0415
+
+                await appbuild.flow_go(bot, chat_id, uid, intent, values, points_gate_ids)
+                return
+            if intent == "text":
                 lang_i = "en" if (await ChatSetting.fetch(uid, "ui:lang")) == "en" else "ar"
-                kind_charge = "app" if intent in ("app", "website") else "file"
+                kind_charge = "file"
                 if not await points_gate_ids(bot, chat_id, uid, kind_charge, lang_i):
                     return
                 spec_lines = [f"{k}: {values.get(k)}" for k in
