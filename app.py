@@ -4447,6 +4447,40 @@ def api_selftest_say_media(name: str):
     return send_file(path, as_attachment=True, download_name=safe)
 
 
+@app.get("/api/selftest/last-replies")
+@require_api_key
+def api_selftest_last_replies():
+    """آخر ردود البوت من قاعدة البيانات — قناة قياس مستقلة عن أي اعتراض إرسال."""
+    try:
+        uid = int(request.args.get("uid") or SIM_CHAT_ID)
+    except Exception:  # noqa: BLE001
+        uid = SIM_CHAT_ID
+    try:
+        limit = max(1, min(10, int(request.args.get("n") or 3)))
+    except Exception:  # noqa: BLE001
+        limit = 3
+    ai = _holder.get("ai")
+    loop = _holder.get("loop")
+    if ai is None or loop is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+
+    async def _q():
+        rows = await ai.ChatMessage.filter(user_id=uid, role="assistant",
+                                           order_by="id DESC", limit=limit)
+        out = []
+        for row in rows:
+            data = getattr(row, "_data", {}) or {}
+            out.append({"content": str(data.get("content") or "")[:900],
+                        "at": data.get("created_at")})
+        return out
+
+    try:
+        replies = asyncio.run_coroutine_threadsafe(_q(), loop).result(timeout=20)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 500
+    return jsonify(ok=True, user_id=uid, count=len(replies), replies=replies)
+
+
 @app.get("/api/selftest/timing")
 @require_api_key
 def api_selftest_timing():
