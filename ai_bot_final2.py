@@ -4943,19 +4943,19 @@ VOICE_LOG: list[dict] = []
 
 
 def pick_voice(gender: str) -> tuple[str, str]:
-    """المكان الوحيد اللي بيختار الصوت: (engine, voice_id)."""
+    """المكان الوحيد اللي بيختار الصوت: (engine, voice_id).
+
+    الترتيب: Fish بصوتها المكلون ← Cartesia ← edge. مفيش return مبكر بيمنع أي مزوّد.
+    """
     g = "female"
-    # صوت عبدو بس: مهما كان الإعداد، الـremote هو اللي بيتكلم
-    if (VOICE_REMOTE_URL or "").strip():
+    if (VOICE_REMOTE_URL or "").strip() and VOICE_ENGINE == "remote":
         return "remote", g
-    return "none", g
-    if VOICE_ENGINE == "remote" and (VOICE_REMOTE_URL or "").strip():
-        return "remote", g
-    if VOICE_ENGINE == "cartesia" and _cartesia_tts_key():
-        cid = CARTESIA_FEMALE_DEFAULT if g == "female" else CARTESIA_MALE_DEFAULT
-        if cid and not cartesia_budget()["blocked"]:
-            return "cartesia", cid
-    return "fish", (FEMALE_VOICE_DEFAULT if g == "female" else MALE_VOICE_DEFAULT)
+    if _fish_tts_key():
+        return "fish", (FEMALE_VOICE_DEFAULT if g == "female" else MALE_VOICE_DEFAULT)
+    cid = _cartesia_voice_id()
+    if cid and _cartesia_tts_key() and not cartesia_budget()["blocked"]:
+        return "cartesia", cid
+    return "edge", (EDGE_FOR_GENDER.get(g) or "ar-SY-AmanyNeural")
 
 
 def edge_voice_for(gender: str) -> str:
@@ -5109,8 +5109,35 @@ async def _voice_later(chat_id: int, spoken: str, gender: str, full_text: str = 
         logger.exception("text fallback send failed")
 
 
+def _cartesia_voice_id() -> str:
+    """voice id لـCartesia: من env، أو من سر الأدمن، أو الافتراضي."""
+    cid = (CARTESIA_FEMALE_DEFAULT or "").strip()
+    if cid:
+        return cid
+    try:
+        import admin_panel  # noqa: PLC0415
+        return (admin_panel.secret_get("tts:cartesia_voice") or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def voice_providers() -> dict:
+    """حالة كل مزوّد صوت من غير ما نكشف أي مفتاح: جاهز ولا لأ."""
+    out = {"fish": False, "cartesia": False, "cartesia_voice": bool(_cartesia_voice_id()),
+           "edge": True, "off": (os.environ.get("VOICE_OFF") or "").strip() == "1"}
+    try:
+        out["fish"] = bool(_fish_tts_key())
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        out["cartesia"] = bool(_cartesia_tts_key()) and not cartesia_budget()["blocked"]
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
-    """صوت ذكية الحقيقي من Fish بالكلون بتاعه — ومفيش أي صوت تاني بديل."""
+    """سلسلة صوت حقيقية: Fish بالكلون ← Cartesia ← edge آخر حل. الصوت مايقفش."""
     voice = FEMALE_VOICE_DEFAULT
     t0 = time.time()
     if (os.environ.get("VOICE_OFF") or "").strip() == "1":
@@ -5120,6 +5147,8 @@ async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
     if cached:
         _voice_event("cache", voice, 0, text[:40])
         return "cache", voice, cached
+
+    # ١) Fish Audio بصوتها المكلون — s2.1 الأول وبعده s3
     for model in ("s2.1-pro-free", "s3-pro-free"):
         try:
             audio = await asyncio.to_thread(fish_say, text, voice, model)
@@ -5132,7 +5161,34 @@ async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
                 _cache_put((voice, text), audio)
             return "fish", voice, audio
     _voice_event("fish-fail", voice, int((time.time() - t0) * 1000), text[:40])
-    # مفيش صوت بديل: لو Fish وقع، الرد بيروح كتابة — أحسن من صوت تاني مش صوتها.
+
+    # ٢) Cartesia Sonic — مزوّد تاني حقيقي بنفس شخصية الصوت
+    cid = _cartesia_voice_id()
+    if cid:
+        try:
+            if not cartesia_budget()["blocked"]:
+                audio = await asyncio.to_thread(cartesia_say, text, cid, "ar")
+                if audio:
+                    _voice_event("cartesia", cid, int((time.time() - t0) * 1000), text[:40])
+                    if len(text) <= 80:
+                        _cache_put((voice, text), audio)
+                    return "cartesia", cid, audio
+        except Exception:  # noqa: BLE001
+            pass
+        _voice_event("cartesia-fail", cid, int((time.time() - t0) * 1000), text[:40])
+
+    # ٣) آخر حل: صوت edge الناعم (مش Salma المفلطح) — الصوت مايقفش أبدًا
+    try:
+        edge_voice = EDGE_FOR_GENDER.get("female") or "ar-SY-AmanyNeural"
+        import tts_free  # noqa: PLC0415
+
+        audio = await asyncio.to_thread(tts_free.say, text, edge_voice)
+        if audio:
+            _voice_event("edge", edge_voice, int((time.time() - t0) * 1000), text[:40])
+            return "edge", edge_voice, audio
+    except Exception:  # noqa: BLE001
+        pass
+    _voice_event("none", voice, int((time.time() - t0) * 1000), text[:40])
     return "none", voice, b""
 
 
