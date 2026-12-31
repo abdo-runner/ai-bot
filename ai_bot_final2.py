@@ -6732,7 +6732,9 @@ async def _boot_broadcast(bot) -> None:
                "at": int(time.time())}
     try:
         site_pages._kv_put("broadcast:last", payload)
-        site_pages._kv_put(marker, {"done": 1})
+        # العلامة تتكتب بس لو البث نجح فعلًا — عشان فشل كامل مايقفلش المحاولة الجاية
+        if ok > 0:
+            site_pages._kv_put(marker, {"done": 1})
     except Exception:  # noqa: BLE001
         pass
     _publish(payload)
