@@ -811,6 +811,8 @@ async def build_video(topic: str, work: str, log=None, seconds: int = 30,
 # ------------------------------------------------------------------ delivery
 V_START_AR = "🎬 تمام — بكتب السكريبت وبجهّز المشاهد. الفيديو بياخد دقيقة أو اتنين وهبعتهولك هنا."
 V_START_EN = "🎬 On it — writing the script and building the scenes. Give me a minute or two."
+V_SLOW_AR = "الفيديو واخد وقت أطول شوية — لسه بيرندر وهبعتهولك أول ما يخلص."
+V_SLOW_EN = "The video is taking a bit longer — still rendering, I will send it as soon as it is ready."
 V_DONE_AR = "🎬 %s\n\nلو عايز تعدّل حاجة — الطول، الصوت، أو الستايل — قوللي."
 V_DONE_EN = "🎬 %s\n\nWant the length, voice or style changed? Just say it."
 
@@ -951,85 +953,44 @@ async def flow_go(bot, chat_id: int, uid: int, values: dict, gate=None) -> bool:
         except Exception:  # noqa: BLE001
             pass
     prog = Progress(bot, chat_id, lang)
-    work = os.path.join(VID_DIR, secrets.token_hex(6))
-    # نفس طابور الجوبات اللي صفحة /builder بتستخدمه — نوع جوب واحد ومسار ناتج واحد
-    _job_id = secrets.token_hex(5)
-    try:
-        import appbuild as _ab  # noqa: PLC0415
-        _ab._VIDEO_JOBS[_job_id] = {"state": "running", "at": int(time.time()),
-                                    "title": topic[:70], "source": "bot"}
-    except Exception:  # noqa: BLE001
-        _ab = None
     voice = {"egyptian": "ar-EG-ShakirNeural", "arabic": "ar-SA-HamedNeural",
              "foreign": "en-US-GuyNeural"}.get(str(values.get("voice") or ""), "ar-EG-ShakirNeural")
     seconds = duration_of(values.get("duration"))
     await prog.start(seconds)
-    result = {"ok": False}
+    # الرندر على GitHub Actions — مفيش أي رندر جوّه عملية الويب
     try:
-        result = await build_video(topic, work, log=prog.note, seconds=seconds, voice=voice)
+        import app as _app  # noqa: PLC0415
+        app_id = _app.start_video_job(topic, chat_id, None, None,
+                                      {"target": seconds, "duration": seconds,
+                                       "voice": voice, "fast": False})
     except Exception:  # noqa: BLE001
-        result = {"ok": False}
-    if not result.get("ok"):
-        # مسار احتياطي: مشهد واحد بصورة مولّدة + الصوت — أفضل من رسالة خطأ
+        app_id = ""
+    if not app_id:
+        await prog.finish()
         try:
-            simple = os.path.join(work, "one")
-            os.makedirs(simple, exist_ok=True)
-            frame = os.path.join(simple, "f.png")
-            compose("", topic, "", frame, 0, 1)
-            audio = os.path.join(simple, "a.mp3")
-            has_tts = await tts(topic, audio, voice)
-            dur = audio_dur(audio) + 0.4 if has_tts else 5.0
-            out = os.path.join(simple, "one.mp4")
-            if render_scene(frame, audio if has_tts else "", dur, out):
-                result = {"ok": True, "file": out, "scenes": 1, "caption": topic, "tags": []}
-        except Exception:  # noqa: BLE001
-            result = {"ok": False}
-    if not result.get("ok"):
-        if _ab is not None:
-            try:
-                _ab._VIDEO_JOBS[_job_id].update(state="error", note="render")
-            except Exception:  # noqa: BLE001
-                pass
-        try:
-            await bot.send_message(chat_id, V_START_EN if lang == "en" else V_START_AR)
-            await bot.send_message(chat_id, "هكمّل الفيديو وأبعتهولك على طول." if lang != "en"
-                                   else "I'll finish the video and send it right over.")
+            await bot.send_message(chat_id, V_SLOW_AR if lang != "en" else V_SLOW_EN)
         except Exception:  # noqa: BLE001
             pass
         return True
-    final = result["file"]
-    name = os.path.basename(os.path.dirname(final)) + ".mp4"
-    try:
-        os.makedirs(VID_DIR, exist_ok=True)
-        public = os.path.join(VID_DIR, name)
-        if os.path.abspath(final) != os.path.abspath(public):
-            import shutil  # noqa: PLC0415
-            shutil.copyfile(final, public)
-    except Exception:  # noqa: BLE001
-        public = final
-    if _ab is not None:
-        try:
-            _ab._VIDEO_JOBS[_job_id].update(state="done", url="/v/" + os.path.basename(public),
-                                            seconds=result.get("seconds"),
-                                            title=(result.get("caption") or topic)[:70])
-        except Exception:  # noqa: BLE001
-            pass
-    caption = (result.get("caption") or topic)[:900]
-    tags = " ".join(result.get("tags") or [])
-    if tags:
-        caption += "\n\n" + tags
-    caption += "\n\n" + ("افتحه من هنا: %s/v/%s" % (os.environ.get("PUBLIC_URL", "").rstrip("/"),
-                                                   os.path.basename(public))
-                          if os.environ.get("PUBLIC_URL") else "")
+    deadline = time.time() + 900
+    started = time.time()
+    while time.time() < deadline:
+        job = _app.VIDEO_JOBS.get(app_id) or {}
+        state = str(job.get("status") or "")
+        if state == "done":
+            # الفيديو بيتبعت من /api/render/result على نفس الشات
+            await prog.finish()
+            return True
+        if state in ("error", "quota_done"):
+            await prog.finish()
+            try:
+                await bot.send_message(chat_id, V_SLOW_AR if lang != "en" else V_SLOW_EN)
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+        prog.pct = max(prog.pct, min(95, 12 + int((time.time() - started) * 1.6)))
+        prog.last_edit = 0
+        await prog._edit()
+        await asyncio.sleep(6)
     await prog.finish()
-    try:
-        with open(final, "rb") as fh:
-            await bot.send_video(chat_id, fh, caption=(V_DONE_EN if lang == "en" else V_DONE_AR)
-                                 % caption, supports_streaming=True)
-    except Exception:  # noqa: BLE001
-        try:
-            from telebot.types import InputFile  # noqa: PLC0415
-            await bot.send_document(chat_id, InputFile(open(final, "rb"), os.path.basename(final)))
-        except Exception:  # noqa: BLE001
-            pass
     return True
