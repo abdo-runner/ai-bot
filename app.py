@@ -1002,12 +1002,13 @@ def publish_file(item_id):
 
 @app.post("/publish/mark")
 def publish_mark():
-    if not _key_ok():
-        abort(403)
+    """تأكيد النشر: بمفتاح إداري أو بنفس توقيع التنزيل (sig+exp) — وكيل النشر يقفل السطر لوحده."""
     body = request.get_json(force=True, silent=True) or {}
-    item_id = str(body.get("id") or "").strip()
+    item_id = str(body.get("id") or request.args.get("id") or "").strip()
     if not item_id:
         return jsonify(ok=False, error="id مطلوب"), 400
+    if not _key_ok() and not _pub_sig_ok(item_id):
+        abort(403)
     try:
         rec = pq.store_mark(PUBLISH_QUEUE_PATH, item_id,
                             str(body.get("status") or "done"), str(body.get("url") or ""))
