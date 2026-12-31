@@ -2465,7 +2465,8 @@ async def history_for(user: User, session: ChatSession) -> list[dict[str, str]]:
     if int(getattr(session, "user_id", 0) or 0) != int(user.id):
         logger.warning("session %s does not belong to user %s — refusing history", session.id, user.id)
         return []
-    messages = await ChatMessage.history(session.id, min(40, int(global_config["history_limit"] or 20)))
+    _hist_cap = int(global_config["history_limit"] or 12)
+    messages = await ChatMessage.history(session.id, max(4, min(12, _hist_cap)))
     LAST_HISTORY["user"] = user.id
     LAST_HISTORY["rows"] = messages[-12:]
     if await ChatSetting.fetch(user.id, DAN_KEY) == "1":
@@ -3218,6 +3219,11 @@ def is_balance_question(text: str) -> bool:
 
 def chat_command(bot: AsyncTeleBot) -> None:
     async def respond(message: Message, prompt: str) -> None:
+        # «بيكتب…» فورًا أول ما الرسالة توصل — البوت مايبانش ميت وهو بيفكر.
+        try:
+            await bot.send_chat_action(message.chat.id, "typing")
+        except Exception:  # noqa: BLE001
+            pass
         # خط أحمر: في الشات الخاص، المحادثة لازم تكون بين صاحبها والبوت بس.
         if message.chat.type == "private" and int(message.chat.id) != int(message.from_user.id):
             logger.warning("chat %s != user %s — refused", message.chat.id, message.from_user.id)
