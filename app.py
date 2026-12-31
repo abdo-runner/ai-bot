@@ -3856,6 +3856,10 @@ def stats():
             pass
         out["channel_intro"] = getattr(ai, "CHANNEL_INTRO_STATE", None)
         out["voice_engine_counts"] = dict(getattr(ai, "VOICE_ENGINE_COUNTS", {}) or {})
+        try:
+            out["voice_providers"] = ai.voice_providers()
+        except Exception as exc:  # noqa: BLE001
+            out["voice_providers"] = {"error": str(exc)[:120]}
     return jsonify(out)
 
 
