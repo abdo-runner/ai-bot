@@ -302,7 +302,7 @@ def build(topic: str, work: str, seconds: int = 10, style: str = "", say=None) -
 
 
 def _plan(topic: str, count: int, style: str, say,
-          translate: bool = True) -> tuple[list[str], list[str], str]:
+          translate: bool = True, scene_en: str = "") -> tuple[list[str], list[str], str]:
     """خطة اللقطات: نحاول نجيبها من مولّد السكريبت، ولو فشل نبنيها من الموضوع."""
     prompts: list[str] = []
     captions: list[str] = []
@@ -312,7 +312,7 @@ def _plan(topic: str, count: int, style: str, say,
             "cinematic wide shot, golden hour light, slow smooth camera, high detail, no text")
     shots_en = ("establishing wide view", "close detail shot",
                 "slow pan across the scene", "final wide shot")
-    english = _english_scene(topic) if translate else ""
+    english = (scene_en or "").strip() or (_english_scene(topic) if translate else "")
     if english:
         logger.info("big english scene: %s", english[:120])
     while len(prompts) < count:
@@ -324,7 +324,7 @@ def _plan(topic: str, count: int, style: str, say,
     return prompts, captions, title
 
 def plan_urls(topic: str, seconds: int = 10, style: str = "", say=None,
-              translate: bool = True) -> dict:
+              translate: bool = True, scene_en: str = "") -> dict:
     """بيسجّل اللقطات على المزوّد ويستنى جاهزيتها، ويرجّع **روابط** بس.
 
     مفيد للسيرفر الصغير: مفيش تنزيل ولا ffmpeg جوّه العملية — التركيب بره.
@@ -334,7 +334,8 @@ def plan_urls(topic: str, seconds: int = 10, style: str = "", say=None,
         return {"ok": False, "error": "no-key"}
     seconds = max(5, min(60, int(seconds or 10)))
     count = max(1, min(4, int(round(seconds / SHOT_SECONDS))))
-    prompts, captions, title = _plan(topic, count, style, say, translate=translate)
+    prompts, captions, title = _plan(topic, count, style, say, translate=translate,
+                                     scene_en=scene_en)
     tasks = []
     for i, prompt in enumerate(prompts):
         try:
