@@ -205,15 +205,20 @@ def register(app) -> None:
         prompt = ("ده كود صفحة HTML شغالة. عدّلها حسب الطلب، وارجع HTML كامل بس "
                   "من غير أي شرح ومن غير ```:\n\nالطلب: %s\n\nالكود:\n%s"
                   % (ask, rec["html"][:12000]))
-        out = (_model_sync(prompt, timeout=70) or "").strip()
-        if not out:
-            return jsonify(ok=False, error="مش قادر أعدّل دلوقتي"), 502
-        a, b = out.find("<!doctype"), out.rfind("</html>")
-        if a < 0 or b <= a:
-            a, b = out.find("<html"), out.rfind("</html>")
-        if a < 0 or b <= a:
-            return jsonify(ok=False, error="الموديل رجّع كود مش مفهوم"), 502
-        html_new = out[a:b + 7]
+        html_new = _quick_edit(rec.get("html") or "", ask)
+        if not html_new:
+            out = (_model_sync(prompt, timeout=70) or "").strip()
+            a, b = out.find("<!doctype"), out.rfind("</html>")
+            if a < 0 or b <= a:
+                a, b = out.find("<html"), out.rfind("</html>")
+            if a < 0 or b <= a:
+                try:
+                    import app as _app  # noqa: PLC0415
+                    _app.log("edit model unusable: %r" % out[:120])
+                except Exception:  # noqa: BLE001
+                    pass
+                return jsonify(ok=False, error="مش عارف أعدّل الطلب ده — جرّب صيغة أوضح"), 502
+            html_new = out[a:b + 7]
         meta = dict(rec.get("meta") or {})
         meta["at"] = int(time.time())
         meta["edited"] = True
@@ -1659,6 +1664,37 @@ ul{padding-inline-start:22px}
 def _plain(fragment: str) -> str:
     txt = re.sub(r"<[^>]+>", " ", fragment or "")
     return re.sub(r"\s+", " ", _html.unescape(txt)).strip()
+
+
+EDIT_COLORS = (("وردي", "#e0729b"), ("بمبي", "#e0729b"), ("أحمر", "#c0392b"), ("احمر", "#c0392b"),
+                ("أخضر", "#0d7d76"), ("اخضر", "#0d7d76"), ("أزرق", "#2563eb"), ("ازرق", "#2563eb"),
+                ("بنفسجي", "#7c3aed"), ("برتقالي", "#f0a04b"), ("ذهبي", "#c9962b"),
+                ("أسود", "#111827"), ("اسود", "#111827"), ("تركواز", "#0ea5a5"))
+
+
+def _quick_edit(page: str, ask: str) -> str:
+    """تعديلات شائعة من غير موديل: العنوان واللون. بيرجع HTML جديد أو ""."""
+    out = page
+    changed = False
+    m = re.search(r"(?:العنوان|الاسم|الهيدلاين|التايتل)[^«\"]*[«\"]([^»\"]{2,60})[»\"]", ask)
+    if not m:
+        m = re.search(r"(?:غيّر|غير|خلي|خلّي)\s+(?:العنوان|الاسم)\s+(?:لـ|ل|إلى|الى)?\s*(.{2,60})", ask)
+    if m:
+        new_title = m.group(1).strip().strip("«»\"'").strip()[:60]
+        if new_title:
+            esc = _html.escape(new_title)
+            if re.search(r"<title>.*?</title>", out, re.S):
+                out = re.sub(r"<title>.*?</title>", "<title>%s</title>" % esc, out, count=1, flags=re.S)
+            if re.search(r"<h1[^>]*>.*?</h1>", out, re.S):
+                out = re.sub(r"(<h1[^>]*>).*?(</h1>)", r"\1%s\2" % esc, out, count=1, flags=re.S)
+            changed = True
+    for word, hexv in EDIT_COLORS:
+        if word in ask:
+            out = re.sub(r"--acc:\s*#[0-9a-fA-F]{3,8}", "--acc: " + hexv, out)
+            out = re.sub(r"--acc2:\s*#[0-9a-fA-F]{3,8}", "--acc2: " + hexv, out)
+            changed = True
+            break
+    return out if changed else ""
 
 
 def preview_png(slug: str) -> str:
