@@ -71,7 +71,13 @@ _boot_lock = threading.Lock()
 
 
 def log(msg: str) -> None:
-    print(f"[launcher pid={os.getpid()}] {msg}", flush=True)
+    text = f"[launcher pid={os.getpid()}] {msg}"
+    print(text, flush=True)
+    try:  # كمان في السجل الداخلي اللي بيتقرا من /api/selftest/log
+        import logging as _lg  # noqa: PLC0415
+        _lg.getLogger("app").info(text)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _missing() -> list[str]:
@@ -713,7 +719,8 @@ def is_public_media_url(url: str) -> bool:
     return address.is_global
 
 
-def publish_to_targets(text: str, media_url: str = "", targets: list[str] | None = None) -> dict:
+def publish_to_targets(text: str, media_url: str = "", targets: list[str] | None = None,
+                       chat_id: str = "") -> dict:
     results = {}
     targets = targets or ["telegram"]
 
@@ -722,7 +729,7 @@ def publish_to_targets(text: str, media_url: str = "", targets: list[str] | None
         try:
             if target == "telegram":
                 token = os.environ.get("BOT_TOKEN", "").strip()
-                chat_id = os.environ.get("TELEGRAM_CHANNEL_ID", "").strip()
+                chat_id = (chat_id or "").strip() or os.environ.get("TELEGRAM_CHANNEL_ID", "").strip()
                 if not token or not chat_id:
                     raise RuntimeError("BOT_TOKEN أو TELEGRAM_CHANNEL_ID غير مضبوط")
                 base = f"https://api.telegram.org/bot{token}"
@@ -1046,6 +1053,50 @@ def publish_mark():
     return jsonify(ok=True, item=rec)
 
 
+def _channel_fast_path(bot, ai, msg: dict) -> bool:
+    """طلب إدارة قناة: بيرد على طول من غير موديل. True يعني اتعالج هنا."""
+    text = (msg.get("text") or "").strip()
+    chat = msg.get("chat") or {}
+    frm = msg.get("from") or {}
+    if not text or chat.get("type") != "private" or not frm.get("id"):
+        return False
+    fn = getattr(ai, "channel_request_platform", None)
+    app.logger.info("fp probe: type=%r uid=%r fn=%s text=%r",
+                    chat.get("type"), frm.get("id"), bool(fn), text[:40])
+    if fn is None:
+        return False
+    plat = fn(text)
+    app.logger.info("fp probe: plat=%r", plat)
+    if plat is None:
+        return False
+    loop = _holder["loop"]
+    uid = int(frm["id"])
+    if plat == "telegram":
+        class _Shim:
+            pass
+        shim = _Shim()
+        shim.chat = _Shim()
+        shim.chat.id = chat.get("id")
+        asyncio.run_coroutine_threadsafe(
+            ai.channel_setup_reply(bot, shim, uid), loop).result(timeout=60)
+        app.logger.info("channel fast path: telegram setup asked uid=%s", uid)
+        return True
+    label = (getattr(ai, "PLATFORM_LABEL", {}) or {}).get(plat, "القناة")
+    txt = ("أيوه، بمسك قناتك على " + label + " وأنا اللي أرفع وأنشر لوحدي، "
+           "مش هتلمس حاجة بعد كده.\nمحتاج ربط حسابك مرة واحدة بس.")
+    try:
+        link = ai.channel_link(uid)
+    except Exception:  # noqa: BLE001
+        link = ""
+    if link:
+        txt += "\nاربط من هنا (صالح ٧ أيام):\n" + link
+    txt += ("\n\nوعلى تليجرام مش محتاج أي ربط: ضيفني أدمن في قناتك "
+            "وابعتلي @اسم_القناة وأنا أبدأ أنشر على طول.")
+    asyncio.run_coroutine_threadsafe(bot.send_message(chat.get("id"), txt), loop).result(timeout=60)
+    app.logger.info("channel fast path: %s asked uid=%s", plat, uid)
+    return True
+
+
 @app.post("/telegram/<secret>")
 def hook(secret: str):
     ensure_booted()
@@ -1064,6 +1115,15 @@ def hook(secret: str):
             return "", 200
     except Exception:  # noqa: BLE001
         app.logger.exception("publish capture failed")
+    # «امسك لي قناة» — رد ثابت قبل أي هاندلر تاني: مفيش «مقدرش» ومفيش موديل
+    try:
+        if _channel_fast_path(bot, ai, msg):
+            STATE["updates"] += 1
+            return "", 200
+    except Exception as _exc:  # noqa: BLE001
+        app.logger.error("channel fast path failed: %s: %s",
+                         type(_exc).__name__, str(_exc)[:200])
+        app.logger.exception("channel fast path traceback")
     STATE["updates"] += 1
     STATE["last_update_id"] = payload.get("update_id")
     STATE["last_update_at"] = int(time.time())
@@ -2421,6 +2481,101 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
                   daily: str | None = None) -> None:
     import time as _time
     job = VIDEO_JOBS[job_id]
+    log(f"video worker start {job_id} topic={topic[:40]!r} chat={chat_id}")
+    # جوبات قديمة راجعة من الاستعادة بتعمل حلقة أعطال (OOM) — بنسيبها تمشي
+    try:
+        _age = time.time() - float(job.get("started") or time.time())
+    except Exception:  # noqa: BLE001
+        _age = 0.0
+    if _age > 900:
+        job.update(status="error", error="stale job")
+        log(f"video job {job_id} stale ({int(_age)}s) — skipped")
+        _log_job("video", topic, "failed", "stale")
+        return
+    # المسار الأول: لقطات حقيقية من BigModel CogVideoX في نفس العملية (لو المفتاح موجود).
+    # لو فشل، بنرجع للرندر الخارجي بهدوء — من غير أي رسالة خطأ للمستخدم.
+    try:
+        import videobig  # noqa: PLC0415
+        _big_ready = videobig.available()
+        log(f"videobig import ok available={_big_ready}")
+    except Exception as exc:  # noqa: BLE001
+        _big_ready = False
+        log(f"videobig import failed: {type(exc).__name__}: {str(exc)[:200]}")
+    # مسار BigModel لسه مش مستقر (بيوقّع العملية) — متقفل افتراضيًا لحد ما يتشخّص
+    if (os.environ.get("VIDEO_BIG") or "1").strip() == "0":
+        job.update(status="error", error="video path paused")
+        _log_job("video", topic, "failed", "video paused")
+        _b = _holder.get("bot")
+        if chat_id and _b:
+            try:
+                _bot_call(_b.send_message, chat_id,
+                          "الفيديو مش جاهز عندي دلوقتي — بشتغل عليه وهقولك أول ما يظبط.")
+            except Exception as exc:  # noqa: BLE001
+                log(f"pause notice failed: {type(exc).__name__}")
+        return
+    if _big_ready:
+        job.update(status="running", queue_pos=0)
+        try:
+            _seconds = int((opts or {}).get("target") or (opts or {}).get("duration") or 10)
+        except Exception:  # noqa: BLE001
+            _seconds = 10
+        _seconds = max(5, min(60, _seconds))
+        plan = {"ok": False, "error": "skipped"}
+        # الوقت المتوقع قبل ما يبدأ: عدد اللقطات ÷ ٢ في المرة × ٧٠ ث + التركيب
+        try:
+            _shots = max(1, min(8, int(round(_seconds / 5.0))))
+            _eta = ((_shots + 1) // 2) * 70 + 50
+            _b0 = _holder.get("bot")
+            if chat_id and _b0:
+                _bot_call(_b0.send_message, chat_id,
+                          "هجهّز فيديو %d ثانية (%d لقطة) — هيوصلك في حوالي %d دقيقة."
+                          % (_seconds, _shots, max(1, int(round(_eta / 60.0)))))
+        except Exception as exc:  # noqa: BLE001
+            log(f"eta line failed: {type(exc).__name__}")
+        # الترجمة بقت جوّه plan_urls بنداء HTTP مباشر لـGroq (مفيش loop، مفيش وقوع)
+        try:
+            plan = videobig.plan_urls(topic, _seconds, "", None, True, "")
+        except Exception as exc:  # noqa: BLE001
+            plan = {"ok": False, "error": "%s: %s" % (type(exc).__name__, str(exc)[:140])}
+        if plan.get("ok"):
+            # السيرفر 512 ميجا: مفيش تنزيل ولا ffmpeg هنا — اللقطات بتتركّب على Actions
+            log("video big clips ready: %d" % len(plan.get("clips") or []))
+            spec = _content_spec(kind)
+            _render_enqueue({"id": job_id, "topic": topic, "chat_id": chat_id,
+                             "kind": kind or "",
+                             "voice": spec.get("voice", "ar-EG-ShakirNeural"),
+                             "rate": spec.get("rate", "-12%"),
+                             "target": plan.get("seconds") or _seconds,
+                             "fast": False,
+                             "caption": plan.get("title") or topic,
+                             "clips": plan.get("clips") or [],
+                             "clip_captions": plan.get("captions") or [],
+                             "clip_title": plan.get("title") or "",
+                             "clip_seconds": plan.get("seconds") or _seconds})
+            job.update(status="remote", steps="clips-ready")
+            _log_job("video", topic, "running", "big clips")
+            if jobs_db is not None:
+                try:
+                    jobs_db.start(job_id)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                _dispatch_render_workflow(job_id)
+            except Exception as exc:  # noqa: BLE001
+                log(f"workflow dispatch failed: {type(exc).__name__}: {str(exc)[:120]}")
+            return
+        log("videobig plan failed (%s)" % str(plan.get("error"))[:120])
+        # ممنوع فيديو فاضي: لو اللقطات مش جاهزة بنقول للمستخدم مرة واحدة
+        job.update(status="error", error="clips failed: %s" % str(plan.get("error"))[:100])
+        _log_job("video", topic, "failed", "big clips failed")
+        _b2 = _holder.get("bot")
+        if chat_id and _b2:
+            try:
+                _bot_call(_b2.send_message, chat_id,
+                          "الفيديو مش جاهز عندي دلوقتي — بشتغل عليه وهقولك أول ما يظبط.")
+            except Exception as exc:  # noqa: BLE001
+                log(f"fail notice failed: {type(exc).__name__}")
+        return
     # افتراضي: رندر خارجي على GitHub Actions. "local" للتجربة المحلية بس —
     # أي رندر جوّه عملية الويب بيقتل الخدمة على الخطة المجانية.
     _render_mode = (os.environ.get("VIDEO_RENDER_ENABLED") or "").strip().lower()
@@ -3146,6 +3301,7 @@ def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = N
                     log(f"quota notice failed: {type(exc).__name__}: {exc}")
             return _qid
     job_id = secrets.token_hex(6)
+    log(f"video job {job_id} created topic={topic[:40]!r} chat={chat_id} opts={opts}")
     VIDEO_JOBS[job_id] = {"status": "queued", "topic": topic, "started": time.time(),
                           "chat_id": chat_id, "kind": kind or "", "daily": daily or "",
                           "opts": opts or {}}
@@ -4407,6 +4563,16 @@ def api_selftest_say():
         uid = SIM_CHAT_ID
     _sim_clear()
     SIM["running"] = True
+    payload_pre = {"message": {"chat": {"id": uid, "type": "private"},
+                               "from": {"id": uid}, "text": text}}
+    try:  # نفس المسار السريع اللي في الويبهوك — الاختبار يمشي على الكود الحقيقي
+        if _channel_fast_path(bot, _holder["ai"], payload_pre.get("message") or {}):
+            return jsonify(ok=True, ms=0, error="", chat_id=payload_pre.get("message", {}).get("chat", {}).get("id"),
+                           installed=SIM["installed"], events=_sim_read(0))
+    except Exception as _exc:  # noqa: BLE001
+        app.logger.error("sim channel fast path failed: %s: %s",
+                         type(_exc).__name__, str(_exc)[:200])
+        app.logger.exception("sim channel fast path traceback")
     payload = {"update_id": int(time.time()) % 2147483000,
                "message": {"message_id": 1, "date": int(time.time()),
                            "chat": {"id": uid, "type": "private", "first_name": "Test"},
@@ -4537,6 +4703,108 @@ def api_selftest_log():
     if pat:
         lines = [ln for ln in lines if pat in ln]
     return jsonify(ok=True, count=len(lines), lines=lines[-n:])
+
+
+@app.get("/api/selftest/voice-timing")
+@require_api_key
+def api_selftest_voice_timing():
+    """أرقام آخر رسالة صوتية: تحويل الصوت → الرد → توليد الصوت."""
+    ai = _holder.get("ai")
+    if ai is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    data = dict(getattr(ai, "VOICE_TIMING", {}) or {})
+    stt = dict(getattr(ai, "STT_TIMING", {}) or {})
+    last = dict(getattr(ai, "LAST_STT", {}) or {})
+    return jsonify(ok=True, timing=data, stt=stt,
+                   last_texts=[{"uid": k, "text": (v or {}).get("text", "")[:120]}
+                               for k, v in list(last.items())[-3:]])
+
+
+@app.get("/api/selftest/mem")
+@require_api_key
+def api_selftest_mem():
+    """الذاكرة الحالية للعملية — RSS بالميجا، عشان نشوف أي خطوة بتاكل الذاكرة."""
+    out = {"ok": True, "pid": os.getpid()}
+    try:
+        with open("/proc/self/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith(("VmRSS:", "VmHWM:", "VmSize:")):
+                    key, val = line.split(":", 1)
+                    out[key] = val.strip()
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = type(exc).__name__
+    try:
+        import resource  # noqa: PLC0415
+        out["maxrss_mb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
+    except Exception:  # noqa: BLE001
+        pass
+    return jsonify(**out)
+
+
+@app.get("/api/selftest/plan")
+@require_api_key
+def api_selftest_plan():
+    """يشغّل plan_urls لوحده (بدون job وبدون Actions) — لتشخيص وقوع العملية."""
+    topic = (request.args.get("topic") or "غروب على كورنيش النيل").strip()
+    try:
+        sec = int(request.args.get("sec") or 5)
+    except Exception:  # noqa: BLE001
+        sec = 5
+    ai = _holder.get("ai")
+    loop = _holder.get("loop")
+    if ai is None or loop is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    try:
+        import videobig  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, step="import", error="%s: %s" % (type(exc).__name__, str(exc)[:200])), 500
+    mem_before = {}
+    try:
+        with open("/proc/self/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith(("VmRSS:", "VmHWM:")):
+                    mem_before[line.split(":")[0]] = line.split(":", 1)[1].strip()
+    except Exception:  # noqa: BLE001
+        pass
+    started = time.time()
+    try:
+        res = asyncio.run_coroutine_threadsafe(
+            asyncio.to_thread(videobig.plan_urls, topic, sec, "",
+                              None, False, (request.args.get("scene") or "")), loop).result(timeout=300)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, step="plan", error="%s: %s" % (type(exc).__name__, str(exc)[:250]),
+                       seconds=round(time.time() - started, 1), mem_before=mem_before), 500
+    return jsonify(ok=bool(res.get("ok")), plan=res, seconds=round(time.time() - started, 1),
+                   mem_before=mem_before)
+
+
+@app.get("/api/selftest/bigmodel")
+@require_api_key
+def api_selftest_bigmodel():
+    """فحص مسار BigModel: الاستيراد + المفتاح + (اختياري) لقطة حقيقية واحدة."""
+    out = {"ok": True}
+    try:
+        import videobig  # noqa: PLC0415
+        out["import"] = "ok"
+        out["available"] = bool(videobig.available())
+        out["model"] = getattr(videobig, "MODEL", "")
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, step="import", error="%s: %s" % (type(exc).__name__, str(exc)[:300]))
+    if not out["available"]:
+        return jsonify(**out)
+    if (request.args.get("run") or "") == "1":
+        prompt = (request.args.get("prompt") or "a quiet Cairo street at sunset, people walking").strip()
+        work = os.path.join(tempfile.gettempdir(), "bmtest")
+        os.makedirs(work, exist_ok=True)
+        started = time.time()
+        try:
+            path = videobig.shot(prompt, os.path.join(work, "t0.mp4"), deadline_seconds=300)
+            out["shot"] = {"file": os.path.basename(path), "bytes": os.path.getsize(path),
+                           "seconds": round(time.time() - started, 1)}
+        except Exception as exc:  # noqa: BLE001
+            out["shot_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:300])
+            out["shot_seconds"] = round(time.time() - started, 1)
+    return jsonify(**out)
 
 
 @app.get("/api/selftest/provider")
