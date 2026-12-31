@@ -3437,6 +3437,7 @@ def is_balance_question(text: str) -> bool:
 
 def chat_command(bot: AsyncTeleBot) -> None:
     async def respond(message: Message, prompt: str) -> None:
+        logger.info("respond-enter: %r", (prompt or "")[:60])
         _t0 = time.time()
         _cid = message.chat.id
         # «بيكتب…» فورًا أول ما الرسالة توصل — البوت مايبانش ميت وهو بيفكر.
@@ -3847,6 +3848,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
         except Exception:  # noqa: BLE001
             pass
         if await channel_pending_text(bot, message, text):
+            logger.info("txt-exit: channel_pending")
             return
         if text.strip() in ("زود حد القناة", "زوّد حد القناة", "زيادة حد القناة"):
             import accounts as _acc  # noqa: PLC0415
@@ -3889,6 +3891,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
             await bot.send_message(
                 message.chat.id, f"نزل لك {_granted} نقطة للنهاردة.")
         if await brief_on_text(bot, message):
+            logger.info("txt-exit: brief_on_text")
             return
         if is_video_status_question(text):
             _st = _video_job_state(message.from_user.id)
@@ -3896,6 +3899,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 await bot.send_message(message.chat.id, _st)
                 return
         if await brief_start(bot, message, text):
+            logger.info("txt-exit: brief_start")
             return
         if text.strip() in ("الغاء", "إلغاء", "الغي"):
             if await brief_get(message.from_user.id):
@@ -3903,6 +3907,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 await bot.send_message(message.chat.id, "تمام، لغيت الطلب.")
                 return
         if _img_pending_peek(message.from_user.id) and text.strip():
+            logger.info("txt-exit: img_pending->respond")
             await respond(message, text)
             return
         if VIDEO_HOOK and wants_video(text):
@@ -3947,6 +3952,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
         if text.strip() in ("سيب", "سيبه", "مش عايز", "الغاء", "إلغاء"):
             await bot.send_message(message.chat.id, "تمام، مش هنشر حاجة.")
             return
+        logger.info("txt-enter: %r", (text or "")[:60])
         kind_only = detect_content_kind(text)
         _bf_active = None
         if kind_only and len(text) <= 20:
@@ -3961,6 +3967,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 f"تمام، نوع المحتوى بقى: {type_label(kind_only)}.\n"
                 "اكتب الموضوع وأنا أعملك الفيديو.")
             return
+        logger.info("txt-exit: respond")
         await respond(message, text)
 def dan_mode_command(bot: AsyncTeleBot) -> None:
     @bot.message_handler(commands=["danmode"])
