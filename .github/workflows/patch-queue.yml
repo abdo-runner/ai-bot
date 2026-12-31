@@ -1,0 +1,29 @@
+name: patch-queue
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: expire stale render jobs and clear the stuck one
+        run: |
+          python3 - <<'PYEOF'
+          import base64
+          NEW = base64.b64decode("ZGVmIF9yZW5kZXJfY2xhaW0oKSAtPiBkaWN0IHwgTm9uZToKICAgICIiItio2YrYr9mKINij2YLYr9mFINis2YjYqCDZhdiz2KrZhtmKINmI2YrYudmE2ZHZhdmHIGNsYWltZWQgKNmI2KjZitix2KzYuSDYp9mE2YTZiiDYp9iq2LPYp9ioINij2YPYqtixINmF2YYg2aLZoCDYr9mC2YrZgtipKS4iIiIKICAgIG5vdyA9IGludCh0aW1lLnRpbWUoKSkKICAgIGNvbm4gPSBfcmVuZGVyX2RiKCkKICAgIGlmIGNvbm4gaXMgbm90IE5vbmU6CiAgICAgICAgdHJ5OgogICAgICAgICAgICB3aXRoIF9SRU5ERVJfTE9DSzoKICAgICAgICAgICAgICAgICMg2KPZiiDYrNmI2Kgg2LnYr9mR2Ykg2LnZhNmK2Ycg2aHZpSDYr9mC2YrZgtipINio2YrYqti52YTZkdmFIGZhaWxlZCDigJQg2KzZiNioINmF2YrZkdiqINmF2YrZhtmB2LnYtCDZiti52LfZkdmEINin2YTYt9in2KjZiNixINmE2YTYo9io2K8uCiAgICAgICAgICAgICAgICBjb25uLmV4ZWN1dGUoIlVQREFURSByZW5kZXJfcXVldWUgU0VUIHN0YXR1cyA9ICdmYWlsZWQnLCBjbGFpbWVkX2F0ID0gPyAiCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIldIRVJFIHN0YXR1cyBJTiAoJ3BlbmRpbmcnLCAnY2xhaW1lZCcpIEFORCBjcmVhdGVkIDwgPyIsCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgKG5vdywgbm93IC0gOTAwKSkKICAgICAgICAgICAgICAgIGNvbm4uY29tbWl0KCkKICAgICAgICAgICAgICAgIHJvd3MgPSBjb25uLmV4ZWN1dGUoCiAgICAgICAgICAgICAgICAgICAgIlNFTEVDVCBpZCwgcGF5bG9hZCBGUk9NIHJlbmRlcl9xdWV1ZSBXSEVSRSBzdGF0dXMgPSAncGVuZGluZyciCiAgICAgICAgICAgICAgICAgICAgIiBPUiAoc3RhdHVzID0gJ2NsYWltZWQnIEFORCBjbGFpbWVkX2F0IDwgPykgT1JERVIgQlkgY3JlYXRlZCBMSU1JVCAxIiwKICAgICAgICAgICAgICAgICAgICAobm93IC0gMTIwMCwpKS5mZXRjaGFsbCgpCiAgICAgICAgICAgICAgICBpZiBub3Qgcm93czoKICAgICAgICAgICAgICAgICAgICByZXR1cm4gTm9uZQogICAgICAgICAgICAgICAgcmlkLCBwYXlsb2FkID0gcm93c1swXQogICAgICAgICAgICAgICAgY29ubi5leGVjdXRlKCJVUERBVEUgcmVuZGVyX3F1ZXVlIFNFVCBzdGF0dXMgPSAnY2xhaW1lZCcsIGNsYWltZWRfYXQgPSA/IFdIRVJFIGlkID0gPyIsCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgKG5vdywgcmlkKSkKICAgICAgICAgICAgICAgIGNvbm4uY29tbWl0KCkKICAgICAgICAgICAgaXRlbSA9IGpzb24ubG9hZHMocGF5bG9hZCkKICAgICAgICAgICAgaXRlbS51cGRhdGUoc3RhdHVzPSJjbGFpbWVkIiwgY2xhaW1lZF9hdD1ub3cpCiAgICAgICAgICAgIHJldHVybiBpdGVtCiAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbiBhcyBleGM6ICAjIG5vcWE6IEJMRTAwMQogICAgICAgICAgICBsb2coZiJyZW5kZXIgcXVldWUgY2xhaW0gZmFpbGVkOiB7dHlwZShleGMpLl9fbmFtZV9ffToge2V4Y30iKQogICAgd2l0aCBfUkVOREVSX0xPQ0s6CiAgICAgICAgdHJ5OgogICAgICAgICAgICBpZiBub3QgUkVOREVSX1FVRVVFX0ZJTEUuZXhpc3RzKCk6CiAgICAgICAgICAgICAgICByZXR1cm4gTm9uZQogICAgICAgICAgICBpdGVtcyA9IGpzb24ubG9hZHMoUkVOREVSX1FVRVVFX0ZJTEUucmVhZF90ZXh0KGVuY29kaW5nPSJ1dGYtOCIpKSBvciBbXQogICAgICAgICAgICBwaWNrID0gTm9uZQogICAgICAgICAgICBmb3IgaXQgaW4gaXRlbXM6CiAgICAgICAgICAgICAgICBzdGF0ZSA9IGl0LmdldCgic3RhdHVzIikKICAgICAgICAgICAgICAgIGlmIHN0YXRlID09ICJwZW5kaW5nIiBvciAoc3RhdGUgPT0gImNsYWltZWQiIGFuZCBub3cgLSBpbnQoaXQuZ2V0KCJjbGFpbWVkX2F0Iikgb3IgMCkgPiAxMjAwKToKICAgICAgICAgICAgICAgICAgICBwaWNrID0gaXQKICAgICAgICAgICAgICAgICAgICBicmVhawogICAgICAgICAgICBpZiBub3QgcGljazoKICAgICAgICAgICAgICAgIHJldHVybiBOb25lCiAgICAgICAgICAgIHBpY2tbInN0YXR1cyJdID0gImNsYWltZWQiCiAgICAgICAgICAgIHBpY2tbImNsYWltZWRfYXQiXSA9IG5vdwogICAgICAgICAgICBSRU5ERVJfUVVFVUVfRklMRS53cml0ZV90ZXh0KGpzb24uZHVtcHMoaXRlbXMsIGVuc3VyZV9hc2NpaT1GYWxzZSksIGVuY29kaW5nPSJ1dGYtOCIpCiAgICAgICAgICAgIHJldHVybiBwaWNrCiAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbiBhcyBleGM6ICAjIG5vcWE6IEJMRTAwMQogICAgICAgICAgICBsb2coZiJyZW5kZXIgcXVldWUgZmlsZSBjbGFpbSBmYWlsZWQ6IHt0eXBlKGV4YykuX19uYW1lX199OiB7ZXhjfSIpCiAgICByZXR1cm4gTm9uZQoKCg==").decode()
+          src = open("app.py", encoding="utf-8").read()
+          start = src.index("def _render_claim(")
+          end = src.index("\ndef _render_finish(", start)
+          src = src[:start] + NEW + src[end+1:]
+          open("app.py", "w", encoding="utf-8").write(src)
+          import ast
+          ast.parse(open("app.py", encoding="utf-8").read())
+          print("patched")
+          PYEOF
+          git config user.email "abdo-runner@users.noreply.github.com"
+          git config user.name "abdo-runner"
+          git add app.py
+          git commit -m "queue: expire jobs older than 15 minutes so a dead job cannot block the queue"
+          git push
