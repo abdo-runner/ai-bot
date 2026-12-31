@@ -4046,12 +4046,30 @@ def points_handlers(bot: AsyncTeleBot) -> None:
             return
         onboard_bot.await_payment(tg_id)
         price = float(item.get("price") or 0)
-        text = (f"باقة {pts} نقطة = {price:g} جنيه.\n"
-                + (f"حوّل على رقم فودافون كاش: {number}\n" if number else "")
-                + f"وبعد التحويل ابعت صورة التحويل ورقم المُحوِّل هنا في رسالة واحدة.\n"
-                  f"طلب #{pid} — النقاط بتنزل بعد ما الأدمن يأكّد.")
+        text = (f"باقة {pts} نقطة — {price:g} جنيه\n"
+                + (f"فودافون كاش: {number}\n" if number else "")
+                + f"طلب #{pid}")
+        from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup  # noqa: PLC0415
+        kb = InlineKeyboardMarkup()
+        kb.add(InlineKeyboardButton("تم الدفع", callback_data=f"pv:go:{pid}"))
         await bot.answer_callback_query(call.id)
-        await bot.send_message(chat_id, text)
+        await bot.send_message(chat_id, text, reply_markup=kb)
+
+    @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("pv:go:"))
+    async def _(call: CallbackQuery) -> None:
+        if call.message is None or call.from_user is None:
+            await bot.answer_callback_query(call.id)
+            return
+        try:
+            pid = int((call.data or "").split(":")[-1])
+        except ValueError:
+            await bot.answer_callback_query(call.id)
+            return
+        import onboard_bot  # noqa: PLC0415
+        onboard_bot.set_step(int(call.from_user.id), "photo", pid)
+        await bot.answer_callback_query(call.id)
+        await bot.send_message(call.message.chat.id,
+                               "ابعت صورة التحويل، وبعدها رقم المُحوِّل أو اسم الحساب.")
 
     @bot.callback_query_handler(func=lambda c: (c.data or "") == "pt:ref")
     async def _(call: CallbackQuery) -> None:
@@ -5703,15 +5721,16 @@ def payment_handlers(bot: AsyncTeleBot) -> None:
     def _admin(user_id: int) -> bool:
         return bool(admin_id) and int(user_id or 0) == admin_id
 
-    def _card_text(row: dict) -> str:
+    def _card_text(row: dict, who: str = "") -> str:
         method = commerce.METHOD_LABELS.get(row.get("method") or "", row.get("method") or "—")
-        return (f"طلب دفع جديد #{row.get('id')}\n"
-                f"الحساب: {row.get('email') or '—'}\n"
-                f"تليجرام: {row.get('tg_id') or '—'}\n"
-                f"المبلغ: ${float(row.get('amount_usd') or 0):g}\n"
-                f"الطريقة: {method}\n"
-                f"رقم/اسم المُحوِّل: {row.get('sender_ref') or '—'}\n\n"
-                "مفيش أي حاجة بتتفتح غير لما تدوس تأكيد.")
+        ref = (row.get("sender_ref") or "").strip() or "—"
+        amount = row.get("currency") or ""
+        return (f"طلب دفع #{row.get('id')}\n"
+                f"👤 {who or '—'}\n"
+                f"💵 {float(row.get('amount_usd') or 0):g} {amount}\n"
+                f"🏦 {method}\n"
+                f"🔖 المُحوِّل: {ref}\n\n"
+                "مفيش أي حاجة بتتفتح غير لما تدوس قبول.")
 
     def _keyboard(pid: int):
         from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup  # noqa: PLC0415
@@ -5726,7 +5745,25 @@ def payment_handlers(bot: AsyncTeleBot) -> None:
         row = commerce.payment(pid) or {}
         if not row:
             return
-        text = _card_text(row)
+        who = ""
+        try:
+            tg = str(row.get("tg_id") or "")
+            if tg.isdigit():
+                chat = await bot.get_chat(int(tg))
+                name = " ".join(x for x in [getattr(chat, "first_name", "") or "",
+                                            getattr(chat, "last_name", "") or ""] if x).strip()
+                uname = getattr(chat, "username", "") or ""
+                phone = getattr(chat, "phone_number", "") or ""
+                bits = [name or "بدون اسم"]
+                if uname:
+                    bits.append("@" + uname)
+                if phone:
+                    bits.append(phone)
+                bits.append("tg " + tg)
+                who = " — ".join(bits)
+        except Exception:  # noqa: BLE001
+            who = "tg " + str(row.get("tg_id") or "—")
+        text = _card_text(row, who)
         photo = row.get("photo_file_id") or ""
         try:
             if with_photo and photo:
@@ -5801,12 +5838,18 @@ def payment_handlers(bot: AsyncTeleBot) -> None:
         if not file_id:
             return
         email = f"tg{message.from_user.id}@zakai.local"
-        cfg = commerce.pay_config()
-        enabled = [name for name in commerce.METHODS
-                   if (cfg["methods"].get(name) or {}).get("enabled")]
-        pid = commerce.request_payment(email, message.from_user.id, amount_usd=2,
-                                       method=(enabled[0] if enabled else ""),
-                                       sender_ref=caption, photo_file_id=file_id)
+        _state = onboard_bot.awaiting(message.from_user.id) or {}
+        pid = int(_state.get("payment") or 0)
+        if pid:
+            commerce.attach_photo(pid, photo_file_id=file_id,
+                                  sender_ref=caption or None)
+        else:
+            cfg = commerce.pay_config()
+            enabled = [name for name in commerce.METHODS
+                       if (cfg["methods"].get(name) or {}).get("enabled")]
+            pid = commerce.request_payment(email, message.from_user.id, amount_usd=2,
+                                           method=(enabled[0] if enabled else ""),
+                                           sender_ref=caption, photo_file_id=file_id)
         if not pid:
             await bot.send_message(message.chat.id, "مقدرتش أسجّل الطلب، جرّب تاني بعد شوية.")
             return
@@ -5916,6 +5959,7 @@ def _adm_home_kb():
     kb.row(IKB("👥 مستخدمين", callback_data="adm:users"), IKB("🪙 نقاط", callback_data="adm:points"))
     kb.row(IKB("📢 برودكاست", callback_data="adm:bcast"), IKB("⚙️ إعدادات", callback_data="adm:set"))
     kb.row(IKB("💾 نسخة احتياطية", callback_data="adm:backup"))
+    kb.row(IKB("✖️ خروج", callback_data="adm:close"))
     public = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
     if public:
         kb.row(IKB("🌐 فتح الموقع (احتياطي)", url=admin_panel_url() or (public + "/")))
@@ -6041,6 +6085,38 @@ def _adm_users_text() -> str:
     return "\n".join(lines)
 
 
+CFG_LABELS = [("cost_image", "صورة"), ("cost_video", "فيديو"), ("cost_file", "مستند"),
+              ("cost_app", "تطبيق/موقع"), ("cost_channel", "قناة"), ("daily_grant", "هدية يومية"),
+              ("referral_points", "إحالة"), ("trial_hours", "ساعات التجربة"),
+              ("daily_cap", "سقف يومي")]
+
+
+def _adm_settings_text() -> str:
+    cfg = _adm_config()
+    lines = ["⚙️ <b>الإعدادات</b>", "━━━━━━━━━━━━━━"]
+    for key, label in CFG_LABELS:
+        lines.append(f"{label} — <b>{_adm_num(cfg.get(key))}</b>")
+    lines.append("━━━━━━━━━━━━━━")
+    lines.append("دوس على الإعداد اللي عايز تغيّره 👇")
+    return "\n".join(lines)
+
+
+def _adm_settings_kb():
+    from telebot.types import InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM  # noqa: PLC0415
+    cfg = _adm_config()
+    kb = IKM()
+    row = []
+    for key, label in CFG_LABELS:
+        row.append(IKB(f"{label}: {_adm_num(cfg.get(key))}", callback_data="adm:cfg:" + key))
+        if len(row) == 2:
+            kb.row(*row)
+            row = []
+    if row:
+        kb.row(*row)
+    kb.row(IKB("⬅️ رجوع", callback_data="adm:home"), IKB("✖️ خروج", callback_data="adm:close"))
+    return kb
+
+
 def _adm_points_text() -> str:
     cfg = _adm_config()
     keys = [("cost_image", "صورة"), ("cost_video", "فيديو"), ("cost_file", "مستند"),
@@ -6059,7 +6135,15 @@ def _adm_points_text() -> str:
 def admin_panel_bot(bot: AsyncTeleBot) -> None:
     from telebot.types import InlineKeyboardButton as IKB, InlineKeyboardMarkup as IKM  # noqa: PLC0415
 
-    async def _show(chat_id: int, text: str, kb) -> None:
+    async def _show(chat_id: int, text: str, kb, edit_id: int | None = None) -> None:
+        """يفضّل تعديل نفس الرسالة (مفيش لوحة مكررة)، ولو مش ممكن يبعت جديدة."""
+        if edit_id:
+            try:
+                await bot.edit_message_text(text, chat_id=chat_id, message_id=edit_id,
+                                            parse_mode="HTML", reply_markup=kb)
+                return
+            except Exception:  # noqa: BLE001
+                pass
         try:
             await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
         except Exception as exc:  # noqa: BLE001
@@ -6077,18 +6161,39 @@ def admin_panel_bot(bot: AsyncTeleBot) -> None:
             await bot.answer_callback_query(call.id)
         except Exception:  # noqa: BLE001
             pass
+        edit_id = call.message.message_id if call.message else None
+        if section == "close":
+            try:
+                await bot.edit_message_text("تم إغلاق اللوحة ✅", chat_id=chat_id, message_id=edit_id)
+            except Exception:  # noqa: BLE001
+                pass
+            ADM_STATE.pop(int(call.from_user.id), None)
+            return
+        if section == "cfg" and len(parts) >= 3:
+            key = parts[2]
+            cfg = _adm_config()
+            if key not in cfg:
+                await _show(chat_id, "الإعداد ده مش موجود.", _adm_settings_kb(), edit_id)
+                return
+            label = dict(CFG_LABELS).get(key, key)
+            ADM_STATE[int(call.from_user.id)] = {"action": "set", "key": key}
+            await _show(chat_id,
+                        f"✏️ <b>{label}</b>\nالقيمة الحالية: <b>{_adm_num(cfg.get(key))}</b>\n"
+                        f"ابعت القيمة الجديدة كرقم في رسالة.",
+                        _adm_back_kb(), edit_id)
+            return
         if section == "home":
-            await _show(chat_id, _adm_home_text(), _adm_home_kb())
+            await _show(chat_id, _adm_home_text(), _adm_home_kb(), edit_id)
             return
         if section == "stats":
-            await _show(chat_id, _adm_stats_text(), _adm_back_kb())
+            await _show(chat_id, _adm_stats_text(), _adm_back_kb(), edit_id)
             return
         if section == "pays":
             text, kb = _adm_pays_text()
             await _show(chat_id, text, kb)
             return
         if section == "users":
-            await _show(chat_id, _adm_users_text(), _adm_users_kb())
+            await _show(chat_id, _adm_users_text(), _adm_users_kb(), edit_id)
             return
         if section == "user" and len(parts) >= 3:
             await _show(chat_id, _adm_user_text(parts[2]), _adm_users_kb())
@@ -6098,7 +6203,7 @@ def admin_panel_bot(bot: AsyncTeleBot) -> None:
             return
         if section == "set":
             ADM_STATE[int(call.from_user.id)] = {"action": "set"}
-            await _show(chat_id, _adm_points_text(), _adm_back_kb())
+            await _show(chat_id, _adm_points_text(), _adm_back_kb(), edit_id)
             return
         if section == "bcast":
             ADM_STATE[int(call.from_user.id)] = {"action": "bcast"}
@@ -6155,6 +6260,28 @@ def admin_panel_bot(bot: AsyncTeleBot) -> None:
         state = ADM_STATE.get(int(message.from_user.id)) or {}
         action = state.get("action")
         text = (message.text or "").strip()
+        if action == "set" and state.get("key"):
+            key = state.get("key")
+            value = text.strip().replace("٬", "").replace(",", "")
+            if not value.lstrip("-").isdigit():
+                await _show(message.chat.id, "القيمة لازم رقم.", _adm_settings_kb())
+                return
+            cfg = _adm_config()
+            if key not in cfg:
+                await _show(message.chat.id, "المفتاح مش موجود.", _adm_settings_kb())
+                return
+            cfg[key] = int(value)
+            try:
+                import points_core as _p  # noqa: PLC0415
+                _p.save_config(cfg)
+                ADM_STATE.pop(int(message.from_user.id), None)
+                label = dict(CFG_LABELS).get(key, key)
+                await _show(message.chat.id,
+                            f"✅ اتحدث: <b>{label}</b> = <b>{int(value)}</b>\n\n"
+                            + _adm_settings_text(), _adm_settings_kb())
+            except Exception as exc:  # noqa: BLE001
+                await _show(message.chat.id, f"الحفظ فشل: {type(exc).__name__}", _adm_settings_kb())
+            return
         if action == "set":
             if "=" not in text:
                 await _show(message.chat.id, "الصيغة: <code>اسم=رقم</code> — مثال: <code>cost_video=3</code>",
