@@ -495,9 +495,11 @@ img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px s
 <div id="backupList"></div></section>
 </main>
 <script>
-const TOK={{ tok|tojson }};
+const _T0={{ tok|tojson }};
+try{if(_T0)sessionStorage.setItem('adm_t',_T0)}catch(e){}
+const TOK=(function(){try{return _T0||sessionStorage.getItem('adm_t')||''}catch(e){return _T0||''}})();
 (function(){const _f=window.fetch.bind(window);
- window.fetch=function(u,o){try{if(TOK&&typeof u==='string'&&u.indexOf('/admin')===0){
+ window.fetch=function(u,o){try{if(TOK&&typeof u==='string'&&u.indexOf('/admin')===0&&u.indexOf('t=')<0){
    u+=((u.indexOf('?')>=0)?'&':'?')+'t='+encodeURIComponent(TOK);}}catch(e){}
   return _f(u,o);};})();
 const csrf=document.querySelector('meta[name=csrf]').content;
@@ -646,6 +648,30 @@ def register(app) -> None:
         session.pop("adm", None)
         session.pop("adm_csrf", None)
         return jsonify(ok=True)
+
+    @app.get("/admin/_probe")
+    def admin_probe():
+        """تشخيص مؤقت: يبني توكن من نفس الدالة ويفتح اللوحة والـAPI جوا العملية."""
+        if time.time() > 1798714800:  # 2026-12-31 14:00 UTC — بعد كده المسار ميت
+            abort(404)
+        tok = _magic(time.strftime("%Y-%m-%d"))
+        out = {"pwd_set": bool(_password()), "token_len": len(tok)}
+        try:
+            client = app.test_client()
+            r1 = client.get("/admin?t=" + tok)
+            out["panel"] = r1.status_code
+            out["panel_len"] = len(r1.data or b"")
+            out["has_tabs"] = b'id="tabs"' in (r1.data or b"")
+            r2 = client.get("/admin/api/overview?t=" + tok)
+            out["overview"] = r2.status_code
+            out["overview_len"] = len(r2.data or b"")
+            r3 = client.get("/admin/api/menu?t=" + tok)
+            out["menu"] = r3.status_code
+            r4 = client.get("/admin/api/overview")
+            out["overview_no_token"] = r4.status_code
+        except Exception as exc:  # noqa: BLE001
+            out["error"] = type(exc).__name__ + ": " + str(exc)[:200]
+        return jsonify(out)
 
     @app.get("/admin/enter")
     def admin_enter():
