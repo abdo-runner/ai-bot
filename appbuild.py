@@ -173,6 +173,44 @@ def register(app) -> None:
         return jsonify(ok=bool(stored), url="/a/" + spec["slug"], slug=spec["slug"],
                        title=spec["title"])
 
+    @app.route("/a/<slug>/zip", methods=["GET"])
+    def _appbuild_zip(slug):
+        rec = fetch(slug)
+        if not rec:
+            return jsonify(ok=False, error="not found"), 404
+        import io as _io  # noqa: PLC0415
+        import zipfile  # noqa: PLC0415
+        from flask import send_file  # noqa: PLC0415
+        meta = rec.get("meta") or {}
+        title = meta.get("title") or slug
+        html_text = rec.get("html") or ""
+        buf = _io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("index.html", html_text)
+            z.writestr("manifest.json", json.dumps({
+                "name": title, "short_name": title[:12], "start_url": "./index.html",
+                "display": "standalone", "background_color": "#ffffff",
+                "theme_color": "#6B2A6B", "dir": "rtl", "lang": "ar",
+                "icons": [{"src": "icon.svg", "sizes": "any", "type": "image/svg+xml"}]},
+                ensure_ascii=False, indent=2))
+            letter = (title.strip()[:1] or "Z")
+            z.writestr("icon.svg", (
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">'
+                '<rect width="512" height="512" rx="96" fill="#6B2A6B"/>'
+                '<text x="256" y="340" font-size="260" text-anchor="middle" fill="#fff" '
+                'font-family="Tahoma,Arial">%s</text></svg>') % letter)
+            z.writestr("README.txt", (
+                "%s\n\nالملفات:\n  index.html  — التطبيق كامل، يشتغل من غير إنترنت\n"
+                "  manifest.json — إعدادات التثبيت على الموبايل (PWA)\n  icon.svg — الأيقونة\n\n"
+                "طريقة التشغيل:\n  1) فك الضغط.\n  2) افتح index.html بأي متصفح.\n"
+                "  3) للرفع على استضافة: ارفع محتويات الفولدر كما هي.\n\n"
+                "البيانات بتتحفظ على جهاز المستخدم (localStorage) ومفيش سيرفر مطلوب.\n"
+                % title))
+            z.writestr("start.sh", "#!/usr/bin/env sh\ncd \"$(dirname \"$0\")\" && python3 -m http.server 8080\n")
+        buf.seek(0)
+        return send_file(buf, mimetype="application/zip", as_attachment=True,
+                         download_name="%s.zip" % (meta.get("file_name") or slug).replace(".html", ""))
+
     @app.route("/f/<fid>", methods=["GET"])
     def _files_serve(fid):
         from flask import send_from_directory  # noqa: PLC0415
@@ -992,7 +1030,7 @@ def fallback_content(spec: dict) -> dict:
     items = []
     tiers = [low, int((low + high) / 2) if low and high else None, high]
     for i, price in enumerate([t for t in tiers if t]):
-        items.append({"name": nouns[i % len(nouns)], "price": (_ar_num(price) if spec.get("base") != "en" else price),
+        items.append({"name": nouns[i % len(nouns)], "price": price,
                       "desc": "من التشكيلة الحالية — متوفر بالمقاسات" if "ملابس" in topic else "متاح للحجز الآن"})
     offer = " · ".join(x for x in (price_line, ("توصيل لكل المحافظات" if "توصيل" in topic else ""),
                                    ("من %s" % city) if city else "") if x)
@@ -1028,6 +1066,12 @@ color:#fff;display:grid;place-items:center;font-size:19px;font-weight:700;flex:0
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--rad);
 padding:14px;box-shadow:var(--shadow);margin-bottom:12px}
 .kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:12px}
+.kpirow{display:flex;background:var(--card);border:1px solid var(--line);border-radius:var(--rad);
+padding:12px 8px;margin-bottom:12px;box-shadow:var(--shadow)}
+.kpirow>div{flex:1;text-align:center;min-width:0}
+.kpirow>div+div{border-inline-start:1px solid var(--line)}
+.kpirow b{display:block;font-size:19px;line-height:1.25;font-weight:900}
+.kpirow span{font-size:11px;color:var(--mut)}
 .kpi{background:var(--card);border:1px solid var(--line);border-radius:var(--rad);padding:12px;text-align:center}
 .kpi b{display:block;font-size:22px;line-height:1.2}
 .kpi span{font-size:11px;color:var(--mut)}
@@ -1113,7 +1157,7 @@ function load(){try{S=JSON.parse(localStorage.getItem(K())||'null')}catch(e){S=n
  (S.recs||[]).forEach(function(r){if(!r.id)r.id=uid()});save();return S}
 function save(){try{localStorage.setItem(K(),JSON.stringify(S))}catch(e){}}
 function fmt(n){var v=Number(n||0);try{return v.toLocaleString(L==='en'?'en-US':'ar-EG')}catch(e){return String(v)}}
-function money(n){return fmt(n)+' '+CFG.cur}
+function money(n){if(n===''||n==null)return '';var v=Number(n);if(!isFinite(v))return '';return fmt(v)+' '+CFG.cur}
 function lbl(f){return L==='en'?f.en:f.ar}
 function optLabel(f,v){for(var i=0;i<f.opts.length;i++){if(f.opts[i][2]===v){return L==='en'?f.opts[i][1]:f.opts[i][0]}}return v||''}
 function T(k){var p=CFG.str[k]||[k,k];return L==='en'?p[1]:p[0]}
@@ -1148,11 +1192,13 @@ function viewHome(){
   '<div style="font-size:13px;opacity:.9">'+esc(CFG.title)+'</div>'+
   '<div style="font-size:17px;font-weight:800;margin:6px 0 12px;line-height:1.5">'+esc(CFG.offer)+'</div>'+
   '<button class="btn" style="background:#fff;color:var(--acc);font-weight:800" data-go="add">'+T('add')+'</button></div>'}
- h+='<div class="kpis"><div class="kpi"><b>'+fmt(S.recs.length)+'</b><span>'+T('count')+'</span></div>'+
-  '<div class="kpi"><b>'+kpi3+'</b><span>'+(mf?T('total'):T('progress'))+'</span></div>'+
-  (S.orders.length?'<div class="kpi"><b>'+fmt(S.orders.length)+'</b><span>'+T('orders')+'</span></div>':'')+'</div>';
- if(CFG.login){h+='<div class="card"><h2>'+esc(CFG.user||T('login'))+'</h2><p class="mut">'+esc(CFG.sub)+'</p>'+
-   '<button class="btn ghost sm" data-go="settings">'+T('settings')+'</button></div>'}
+ var kp=[];
+ kp.push('<div><b>'+fmt(S.recs.length)+'</b><span>'+T('count')+'</span></div>');
+ var tot=mf?sumRecs(S.recs):0;
+ if(mf&&tot>0)kp.push('<div><b>'+money(tot)+'</b><span>'+T('total')+'</span></div>');
+ else if(!mf&&S.recs.length)kp.push('<div><b>'+doneCount(S.recs)+'/'+S.recs.length+'</b><span>'+T('progress')+'</span></div>');
+ if(S.orders.length)kp.push('<div><b>'+fmt(S.orders.length)+'</b><span>'+T('orders')+'</span></div>');
+ h+='<div class="kpirow">'+kp.join('')+'</div>';
  h+='<div class="card"><h2>'+T('recent')+'</h2>'+(S.recs.length?S.recs.slice(-4).reverse().map(function(r){return itemHTML(r)}).join(''):'<div class="empty">'+T('empty')+'</div>')+'</div>';
  $('#v-home').innerHTML=h}
 
@@ -1279,6 +1325,38 @@ function viewAbout(){
   '<h3 style="margin-top:14px">'+T('features')+'</h3><ul class="mut" style="padding-inline-start:18px;margin:0">'+
   CFG.faq.map(function(x){return '<li>'+esc(x)+'</li>'}).join('')+'</ul></div>'}
 
+function selfTest(){
+ var fails=[],notes=[];
+ function ok(c,m){if(!c)fails.push(m)}
+ try{
+  CFG.tabs.forEach(function(t){
+   try{go(t)}catch(e){fails.push('tab '+t+': '+e.message);return}
+   var v=$('#v-'+t);
+   ok(!!v,'view missing '+t);
+   if(v){ok(!v.hidden,'hidden '+t);ok(v.innerHTML.length>60,'empty '+t)}
+  });
+  var txt=document.body.innerText||'';
+  ['NaN','undefined','null','ليس رقمًا','[object'].forEach(function(w){
+   ok(txt.indexOf(w)<0,'forbidden text: '+w)});
+  ok(Array.isArray(S.recs),'recs not array');
+  notes.push('records='+S.recs.length);
+  var before=S.recs.length, probe={id:uid(),at:Date.now()};
+  F.forEach(function(f){if(f.req){probe[f.k]=f.t==='number'?1:(f.opts&&f.opts[0]?f.opts[0][2]:'اختبار')}});
+  S.recs.push(probe);save();
+  var raw=null;try{raw=localStorage.getItem('zk_'+CFG.slug)}catch(e){}
+  ok(!!raw,'localStorage save failed');
+  S.recs=S.recs.filter(function(x){return x.id!==probe.id});save();
+  ok(S.recs.length===before,'record add/remove failed');
+  go('home');
+  CFG.seed.slice(0,3).forEach(function(row){
+   var name=row.title||row.name||row.front||'';
+   if(name)ok((document.body.innerText||'').indexOf(name)>=0,'seed not rendered: '+name)});
+  F.forEach(function(f){ok(!!f.ar,'field without arabic label: '+f.k)});
+ }catch(e){fails.push('crash: '+e.message)}
+ document.title=(fails.length?'SELFTEST:FAIL ':'SELFTEST:PASS ')+fails.join(' | ')+' ['+notes.join(',')+']';
+ var d=document.createElement('div');d.id='selftest';d.textContent=document.title;
+ d.style.cssText='position:fixed;bottom:0;left:0;font-size:9px;opacity:.01';document.body.appendChild(d)}
+
 function bind(){
  document.addEventListener('click',function(e){
   var t=e.target.closest?e.target.closest('[data-go],[data-edit],[data-del],[data-tog],[data-theme-pick],[data-lang],[data-f],[data-flip]'):null;
@@ -1319,6 +1397,7 @@ function boot(){
  document.documentElement.lang=L;document.documentElement.dir=(L==='ar'?'rtl':'ltr');
  document.body.dataset.theme=S.settings.theme||CFG.theme;
  bind();renderTabs();go('home');
+if(location.search.indexOf('selftest')>=0){setTimeout(selfTest,80)}
  if(CFG.login&&!S.logged){gateShow()}}
 window.ZK={state:function(){return S},add:submitRec,go:go,save:save,cfg:CFG,reset:function(){localStorage.removeItem(K())}};
 if(document.readyState!=='loading')boot();else document.addEventListener('DOMContentLoaded',boot);
@@ -1408,6 +1487,18 @@ document.addEventListener('click',function(e){
   window._msg=window._msg||[];window._msg.push({n:n.value,m:m.value,at:Date.now()});save();
   n.value='';m.value='';toast(T('sent'));return}});
 try{var th0=localStorage.getItem('zk_'+CFG.slug+'_theme');if(th0)document.body.dataset.theme=th0}catch(e){}
+if(location.search.indexOf('selftest')>=0){setTimeout(function(){
+ var fails=[];function ok(c,m){if(!c)fails.push(m)}
+ var txt=document.body.innerText||'';
+ ['NaN','undefined','null','[object'].forEach(function(w){ok(txt.indexOf(w)<0,'text:'+w)});
+ ok(document.querySelectorAll('section').length>=3,'sections<3');
+ ok(!!document.querySelector('#cname'),'no form');
+ ok(!!document.querySelector('#sendBtn'),'no send');
+ ok(document.documentElement.dir==='rtl','not rtl');
+ ok(txt.length>250,'little text');
+ ok(!!document.querySelector('.btn[data-scroll]'),'no cta');
+ document.title=(fails.length?'SELFTEST:FAIL ':'SELFTEST:PASS ')+fails.join(' | ');
+},80)}
 """
 
 
@@ -1440,7 +1531,7 @@ def build_site(spec: dict) -> str:
                     "".join('<div class="card"><h3>%s</h3>'
                             '<p style="font-size:22px;font-weight:900;color:var(--acc);margin:6px 0">%s %s</p>'
                             '<p class="mut">%s</p></div>'
-                            % (esc(i.get("name") or ""), esc(str(i.get("price") or "")),
+                            % (esc(i.get("name") or ""), esc(_ar_num(i.get("price")) if ar else str(i.get("price") or "")),
                                esc("ج.م" if ar else "EGP"), esc(i.get("desc") or ""))
                             for i in items[:3])))
     if about:
