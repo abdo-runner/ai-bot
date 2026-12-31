@@ -6843,11 +6843,23 @@ async def _joined_all(bot, uid: int):
 _JOIN_CACHE: dict = {}
 
 
-async def _joined_all_fast(bot, uid: int, ttl: int = 600, timeout: float = 3.0):
-    """نسخة سريعة من فحص الاشتراك: بالتوازي + مهلة ٣ ثواني + كاش ١٠ دقايق.
+async def _join_check_bg(bot, uid: int, ttl: int = 600) -> None:
+    """فحص الاشتراك في الخلفية — النتيجة بتتكاش، ومبتعطّلش أي رد."""
+    try:
+        ok, missing = await _joined_all(bot, uid)
+        if len(_JOIN_CACHE) > 500:
+            _JOIN_CACHE.clear()
+        _JOIN_CACHE[uid] = (time.time(), ok, missing)
+    except Exception:  # noqa: BLE001
+        pass
 
-    الفحص القديم كان بيسأل تيليجرام عن كل قناة واحدة ورا التانية، ولو قناة وحدة بطيئة
-    كان بياخد ١٥ ثانية قبل أي رد. لو الفحص اتأخر أو فشل مش بنمنع المستخدم.
+
+async def _joined_all_fast(bot, uid: int, ttl: int = 600, timeout: float = 3.0):
+    """فحص اشتراك مش بيعطّل الرد.
+
+    المشكلة الأصلية: get_chat_member على قناة بطيئة كان بيقفل الـevent loop ١٥ ثانية
+    قبل أي رد. دلوقتي: نتيجة متكاشة تُستخدم فورًا، وأول مرة الفحص بيتبعت في الخلفية
+    والرسالة بتعدي — يعني أقصى تنازل رسالة واحدة قبل ما القناة تتفرض.
     """
     now = time.time()
     hit = _JOIN_CACHE.get(uid)
@@ -6856,34 +6868,11 @@ async def _joined_all_fast(bot, uid: int, ttl: int = 600, timeout: float = 3.0):
     chans = must_join_channels()
     if not chans:
         return True, []
-
-    async def _one(ch):
-        try:
-            m = await bot.get_chat_member(ch["id"], uid)
-            st = str(getattr(m, "status", "") or "")
-            return None if st in ("member", "administrator", "creator") else ch
-        except Exception:  # noqa: BLE001
-            return ch
-
-    tasks = [asyncio.create_task(_one(c)) for c in chans]
-    done, pending = await asyncio.wait(tasks, timeout=timeout)
-    for _t in pending:
-        _t.cancel()
-    if not done:
-        # الفحص بطيء: منمنعش المستخدم — النتيجة هتتكاش في المرة الجاية
-        return True, []
-    missing = []
-    for _t in done:
-        try:
-            _ch = _t.result()
-        except Exception:  # noqa: BLE001
-            _ch = None
-        if _ch:
-            missing.append(_ch)
-    if len(_JOIN_CACHE) > 500:
-        _JOIN_CACHE.clear()
-    _JOIN_CACHE[uid] = (now, not missing, missing)
-    return (not missing), missing
+    try:
+        asyncio.create_task(_join_check_bg(bot, uid))
+    except Exception:  # noqa: BLE001
+        pass
+    return True, []
 
 
 def _join_kb(missing: list):
