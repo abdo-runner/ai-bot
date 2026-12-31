@@ -879,6 +879,45 @@ def api_auth_logout():
     return jsonify(ok=True)
 
 
+PUBLISH_SIG_DAYS = 7
+
+
+def _pub_sign(item_id: str, exp: int) -> str:
+    """توقيع HMAC لرابط تنزيل عنصر من الطابور — من غير ما المفتاح نفسه يتنقل."""
+    key = (os.environ.get("PUBLISH_SIGN_KEY") or SETUP_KEY or "").encode()
+    return hmac.new(key, f"{item_id}:{exp}".encode(), "sha256").hexdigest()[:40]
+
+
+def _pub_download_url(item_id: str, days: int = PUBLISH_SIG_DAYS) -> str:
+    base = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
+    if not base:
+        return ""
+    exp = int(time.time()) + days * 86400
+    return f"{base}/publish/file/{item_id}?sig={_pub_sign(item_id, exp)}&exp={exp}"
+
+
+def _pub_sig_ok(item_id: str) -> bool:
+    sig = (request.args.get("sig") or "").strip()
+    exp = (request.args.get("exp") or "").strip()
+    if not sig or not exp.isdigit():
+        return False
+    if int(exp) < int(time.time()):
+        return False
+    return hmac.compare_digest(sig, _pub_sign(item_id, int(exp)))
+
+
+def _queue_update(item_id: str, **fields) -> None:
+    """تحديث حقول سطر في الطابور (زي download_url) من غير ما نلمس منطق الموديول."""
+    items = pq.store_list(PUBLISH_QUEUE_PATH)
+    for item in items:
+        if item.get("id") == item_id:
+            item.update(fields)
+            break
+    path = Path(PUBLISH_QUEUE_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
 def _tg_send(token: str, chat_id, text: str) -> None:
     """رسالة تأكيد بسيطة لعبدو — من غير أي مكتبة."""
     try:
@@ -921,6 +960,10 @@ def _publish_capture(msg: dict) -> bool:
         channel=os.environ.get("PUBLISH_CHANNEL", ""), source="telegram")
     entry["file_id"] = file_id
     rec = pq.store_add(entry, PUBLISH_QUEUE_PATH)
+    url = _pub_download_url(str(rec.get("id") or ""))
+    if url:
+        rec["download_url"] = url
+        _queue_update(str(rec.get("id") or ""), download_url=url)
     log(f"publish queued {rec.get('id')} bytes={rec.get('bytes')}")
     _tg_send(token, chat_id, "اتحفظ في طابور النشر ✅ — هيترفع على القناة في أقرب وقت.")
     return True
@@ -935,7 +978,8 @@ def publish_queue_list():
 
 @app.get("/publish/file/<item_id>")
 def publish_file(item_id):
-    if not _key_ok():
+    # التنزيل متاح بمفتاح إداري أو برابط موقّع (sig+exp) — عشان وكيل النشر ينزّل لوحده
+    if not _key_ok() and not _pub_sig_ok(item_id):
         abort(403)
     rec = next((i for i in pq.store_list(PUBLISH_QUEUE_PATH) if i.get("id") == item_id), None)
     if not rec:
