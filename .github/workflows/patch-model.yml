@@ -1,0 +1,27 @@
+name: patch-model
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: switch the chat model to the stronger flash tier
+        run: |
+          python3 - <<'PYEOF'
+          p = "ai_bot_final2.py"
+          src = open(p, encoding="utf-8").read()
+          before = src.count("gemini-3.5-flash-lite")
+          src = src.replace("gemini-3.5-flash-lite", "gemini-3.8-flash")
+          open(p, "w", encoding="utf-8").write(src)
+          import ast
+          ast.parse(open(p, encoding="utf-8").read())
+          print("replaced", before)
+          PYEOF
+          git config user.email "abdo-runner@users.noreply.github.com"
+          git config user.name "abdo-runner"
+          git add ai_bot_final2.py
+          git commit -m "model: chat default gemini-3.5-flash-lite -> gemini-3.8-flash"
+          git push
