@@ -2651,7 +2651,9 @@ BRIEF_FIELDS = {
           (("ثلاثي الأبعاد", "3D"), "3d"), (("أنيميشن", "Animation"), "animation"),
           (("سيبها عليّا", "You pick"), "auto")]),
         ("duration", ("الفيديو يكون كام ثانية؟", "How many seconds?"),
-         [(("١٠ ثواني (الأسرع)", "10s (fastest)"), "10")]),
+         [(("١٠ ثواني (الأسرع)", "10s (fastest)"), "10"),
+          (("٣٠ ثانية", "30s"), "30"),
+          (("دقيقة", "60s"), "60")]),
         ("voice", ("تحب الصوت يكون إيه؟", "Which voice?"), list(VOICE_CHOICES)),
         ("overlay", ("تحب يبقى فيه كتابة على الشاشة؟", "On-screen text?"),
          [(("كتابة فوق", "Text on top"), "top"), (("كتابة تحت", "Text at bottom"), "bottom"),
@@ -2716,11 +2718,11 @@ BRIEF_FIELDS = {
 
 BRIEF_TEXT = {
     "ar": {
-        "specs": "اكتب مواصفات الفيديو — الموضوع والفكرة والستايل اللي في دماغك.",
-        "specs_image": "اكتب مواصفات الصورة — الموضوع والفكرة والستايل اللي في دماغك.",
-        "specs_app": "اكتب التطبيق عايزه يعمل إيه بالظبط — لمين، وإيه أهم حاجة فيه.",
-        "specs_site": "اكتب الموقع عايزه يعمل إيه بالظبط — لمين، وإيه أهم صفحة فيه.",
-        "specs_text": "اكتب عايز تكتب إيه بالظبط ولمين.",
+        "specs": "اكتب في سطر: الفيديو عن إيه وستايله — مثال: «فيديو كرتون عن أضرار السهر».",
+        "specs_image": "اكتب في سطر: الصورة عن إيه وستايلها — مثال: «صورة واقعية لقطة بتشرب قهوة الصبح».",
+        "specs_app": "اكتب في سطر: التطبيق بيعمل إيه ولمين — مثال: «تطبيق ميزانية بسيط لمصروف البيت».",
+        "specs_site": "اكتب في سطر: الموقع بيعمل إيه ولمين — مثال: «موقع منيو لمطعم صغير».",
+        "specs_text": "اكتب في سطر: عايز إيه ولمين — مثال: «بوست قصير عن العرض الجديد».",
         "summary": "📋 ملخص الطلب:",
         "kind": "• النوع: ",
         "topic": "• الموضوع: ",
@@ -3502,7 +3504,13 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 if not await points_gate_ids(bot, chat_id, uid, "video"):
                     return
                 opts = video_options(topic)
-                opts.update({"style": values.get("style"), "duration": values.get("duration"),
+                _dur = values.get("duration")
+                try:
+                    _dur_i = max(10, min(90, int(str(_dur)))) if _dur else None
+                except Exception:  # noqa: BLE001
+                    _dur_i = None
+                opts.update({"style": values.get("style"), "duration": _dur,
+                             "target": _dur_i or opts.get("target"),
                              "voice": VOICE_MAP.get(values.get("voice") or "", values.get("voice")),
                              "overlay": values.get("overlay"),
                              "brief": brief})
@@ -3545,6 +3553,11 @@ def chat_command(bot: AsyncTeleBot) -> None:
         text = (message.text or "").strip()
         if len(text) < 2:
             return
+        try:
+            if await moderate_message(bot, message):
+                return
+        except Exception:  # noqa: BLE001
+            logger.warning("moderation error")
         await respond(message, text)
 
     @bot.message_handler(
@@ -4447,6 +4460,111 @@ async def _channel_intro_once(bot: AsyncTeleBot, upd) -> None:
                                    "perms": len(perms), "ok": True, "at": int(time.time())}
     _publish_channel_intro()
     logger.info("channel intro sent to %s (%s perms)", chat_id, len(perms))
+
+
+# ---------------------------------------------------------------- مودريشن القروبات
+# بيمسك بس الشتيمة/الإهانة الواضحة والكلام الجنسي الصريح — مش الهزار ولا السخرية.
+MOD_MUTE_KEY = "mod:mute_minutes"
+MOD_LOG_KEY = "mod:log"
+MOD_DEFAULT_MUTE = 10
+# شتيمة واضحة أو كلام جنسي صريح بس. مفيش "غبي" ولا "كلب" ولا سخرية ولا هزار.
+MOD_BAD = (
+    "كسم", "كسمك", "كسمه", "كسمها", "كوس", "شرموط", "شرموطة", "عرص", "خول",
+    "متناك", "منيوك", "قحب", "زبر", "طيز", "نيك", "ينيك", "كس ام", "كس امك", "كس اخت",
+    "fuck", "fucking", "shit", "bitch", "asshole", "bastard", "slut", "whore",
+)
+_MOD_RE = None
+
+
+def _mod_regex():
+    global _MOD_RE
+    if _MOD_RE is None:
+        parts = []
+        for w in MOD_BAD:
+            esc = re.escape(w).replace(r"\ ", r"\s+")
+            parts.append(r"(?<![\w\u0600-\u06FF])" + esc + r"(?![\w\u0600-\u06FF])")
+        _MOD_RE = re.compile("|".join(parts), re.IGNORECASE)
+    return _MOD_RE
+
+
+def is_toxic(text: str) -> str:
+    """يرجّع الكلمة اللي مسكتها، أو "" لو الكلام عادي/هزار. مطابقة على حدود الكلمة."""
+    t = (text or "").strip()
+    if not t or len(t) > 2000:
+        return ""
+    m = _mod_regex().search(t)
+    return (m.group(0) if m else "")
+
+
+async def _mod_mute_minutes() -> int:
+    try:
+        raw = await ChatSetting.fetch(0, MOD_MUTE_KEY)
+        if raw:
+            return max(1, min(10080, int(str(raw).strip())))
+    except Exception:  # noqa: BLE001
+        pass
+    return MOD_DEFAULT_MUTE
+
+
+async def _mod_log(entry: dict) -> None:
+    try:
+        raw = await ChatSetting.fetch(0, MOD_LOG_KEY)
+        items = json.loads(raw) if raw else []
+        if not isinstance(items, list):
+            items = []
+    except Exception:  # noqa: BLE001
+        items = []
+    items.append(entry)
+    try:
+        await ChatSetting.put(0, MOD_LOG_KEY, json.dumps(items[-50:], ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import app  # noqa: PLC0415
+        app.STATE["moderation"] = {"count": len(items[-50:]), "last": items[-1]}
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def moderate_message(bot: AsyncTeleBot, message: Message) -> bool:
+    """يحذف الرسالة ويكتم اللي كتبها. بيرجّع True لو اتدخّل."""
+    if getattr(message, "chat", None) is None or message.chat.type not in ("group", "supergroup"):
+        return False
+    who = getattr(message, "from_user", None)
+    if who is None or getattr(who, "is_bot", False) or is_sudo(who.id):
+        return False
+    hit = is_toxic(message.text or message.caption or "")
+    if not hit:
+        return False
+    chat_id = int(message.chat.id)
+    uid = int(who.id)
+    minutes = await _mod_mute_minutes()
+    deleted = False
+    try:
+        await bot.delete_message(chat_id, message.message_id)
+        deleted = True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("mod delete failed: %s", type(exc).__name__)
+    muted = False
+    until = int(time.time()) + minutes * 60
+    try:
+        from telebot.types import ChatPermissions  # noqa: PLC0415
+        await bot.restrict_chat_member(chat_id, uid,
+                                       ChatPermissions(can_send_messages=False),
+                                       until_date=until)
+        muted = True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("mod mute failed: %s", type(exc).__name__)
+    try:
+        await bot.send_message(chat_id, f"الكلام ده مش مقبول هنا — هتوقف {minutes} دقيقة.")
+    except Exception:  # noqa: BLE001
+        pass
+    await _mod_log({"at": int(time.time()), "chat_id": chat_id, "user_id": uid,
+                    "name": (getattr(who, "first_name", "") or ""),
+                    "word": hit[:20], "deleted": deleted, "muted": muted,
+                    "until": until if muted else 0, "minutes": minutes})
+    logger.info("moderation: chat=%s user=%s deleted=%s muted=%s", chat_id, uid, deleted, muted)
+    return True
 
 
 def channel_intro_handler(bot: AsyncTeleBot) -> None:
