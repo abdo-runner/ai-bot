@@ -1262,6 +1262,31 @@ def _key_ok() -> bool:
     return bool(supplied) and hmac.compare_digest(supplied, SETUP_KEY)
 
 
+# ------------------------------------------------------- إغلاق المسارات الحسّاسة
+# اللي بيقدر يوصل: جلسة الأدمن (لينك البوت) أو SETUP_KEY. أي حد تاني 404.
+_GUARDED_PREFIXES = ("/api/admin/", "/api/channels/", "/api/social/", "/data/",
+                     "/api/backup", "/api/points/test-", "/api/admin")
+_GUARDED_EXACT = {"/api/tts/key"}
+
+
+@app.before_request
+def _guard_sensitive_routes():
+    path = request.path or ""
+    if not (path in _GUARDED_EXACT or path.startswith(_GUARDED_PREFIXES)):
+        return None
+    try:
+        if session.get("adm"):
+            return None
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if _key_ok():
+            return None
+    except Exception:  # noqa: BLE001
+        pass
+    abort(404)
+
+
 def _yt_token(user_id: str) -> str:
     """توكن موقّع للينك يوتيوب بدل ما نبعت المفتاح نفسه في الشات."""
     return hmac.new(SETUP_KEY.encode(), f"yt:{user_id}".encode(), "sha256").hexdigest()[:32]
