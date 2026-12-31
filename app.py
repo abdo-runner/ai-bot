@@ -3940,6 +3940,40 @@ SELFTEST_IMAGE_PATH = "/tmp/zakai_selftest_image.bin"
 SELFTEST_IMAGE_INFO: dict = {}
 
 
+@app.get("/api/selftest/files")
+@require_api_key
+def api_selftest_files():
+    """بيبني كل أنواع الملفات على السيرفر ويرجّع الأحجام — دليل حقيقي مش كلام."""
+    topic = (request.args.get("t") or "خطة تسويق لمحل ملابس نسائية في القاهرة").strip()
+    out = []
+    try:
+        import files_make as _fm  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="import: %s: %s" % (type(exc).__name__, str(exc)[:160])), 200
+    makers = [("pdf", getattr(_fm, "make_pdf", None)),
+              ("docx", getattr(_fm, "make_docx", None)),
+              ("xlsx", getattr(_fm, "make_xlsx", None)),
+              ("pptx", getattr(_fm, "make_pptx", None)),
+              ("txt", getattr(_fm, "make_txt", None)),
+              ("csv", getattr(_fm, "make_csv", None)),
+              ("html", getattr(_fm, "make_html_doc", None))]
+    for kind, fn in makers:
+        started = time.time()
+        if fn is None:
+            out.append({"kind": kind, "ok": False, "error": "missing function"})
+            continue
+        try:
+            spec = _fm.build_plan(topic, topic[:40])
+            body, name = fn(spec)
+            out.append({"kind": kind, "ok": bool(body), "bytes": len(body or b""),
+                        "name": name, "ms": int((time.time() - started) * 1000)})
+        except Exception as exc:  # noqa: BLE001
+            out.append({"kind": kind, "ok": False,
+                        "error": "%s: %s" % (type(exc).__name__, str(exc)[:160]),
+                        "ms": int((time.time() - started) * 1000)})
+    return jsonify(ok=all(item.get("ok") for item in out), files=out)
+
+
 @app.get("/api/selftest/guard")
 @require_api_key
 def api_selftest_guard():
