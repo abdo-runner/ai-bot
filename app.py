@@ -4362,7 +4362,8 @@ def _install_sim_capture(bot) -> None:
         names = ("send_message", "send_photo", "send_video", "send_animation", "send_document",
                  "send_audio", "send_voice", "send_media_group", "send_chat_action",
                  "edit_message_text", "edit_message_reply_markup", "delete_message",
-                 "answer_callback_query", "send_message_draft")
+                 "answer_callback_query", "send_message_draft",
+                 "send_rich_message", "send_rich_message_draft")
         done = 0
         cls = type(bot)
         for name in names:
