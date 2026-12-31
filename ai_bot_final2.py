@@ -947,8 +947,23 @@ class ExtraProvider(OpenAIProvider):
         self.label = label
         self.endpoint = endpoint
         self.model = os.getenv(f"{name.upper()}_MODEL") or model
+        self.default_model = model  # موديل معروف شغال — بنرجع له لو اسم الموديل في البيئة غلط
         self.supports_vision = vision
         super().__init__((os.getenv(env_key) or "").strip())
+
+    async def chat(self, messages: Messages, *, model: str | None = None) -> str:
+        """لو اسم الموديل في البيئة مش موجود (404/400) بنجرب الموديل المعروف قبل ما نستسلم."""
+        try:
+            return await super().chat(messages, model=model)
+        except Exception as exc:  # noqa: BLE001
+            low = str(exc).lower()
+            bad_model = ("404" in low or "not found" in low or "does not exist" in low
+                         or "400" in low or "invalid model" in low or "decommissioned" in low)
+            if bad_model and (model or self.model) != self.default_model:
+                self.model = self.default_model
+                logger.warning("%s: model fallback -> %s", self.name, self.default_model)
+                return await super().chat(messages, model=self.default_model)
+            raise
 
 
 EXTRA_SPECS = [
@@ -962,8 +977,8 @@ EXTRA_SPECS = [
      "meta-llama/Llama-3.3-70B-Instruct-Turbo-Free", "TOGETHER_API_KEY", False),
     ("github_models", "GitHub Models", "https://models.inference.ai.azure.com/chat/completions",
      "gpt-4o-mini", "GITHUB_MODELS_TOKEN", False),
-    ("hf", "HF Inference", "https://api-inference.huggingface.co/v1/chat/completions",
-     "meta-llama/Llama-3.1-8B-Instruct", "HF_TOKEN", False),
+    ("hf", "HF Inference", "https://router.huggingface.co/v1/chat/completions",
+     "meta-llama/Llama-3.3-70B-Instruct", "HF_TOKEN", False),
 ]
 extra_providers = [ExtraProvider(*spec) for spec in EXTRA_SPECS]
 class Gemini(OpenAIProvider):
@@ -971,7 +986,7 @@ class Gemini(OpenAIProvider):
     name = "gemini"
     label = "Gemini"
     endpoint = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-    model = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+    model = os.getenv("GEMINI_MODEL") or "gemini-3-flash-preview"
     supports_vision = True
     requires_key = True
     timeout = 120.0
