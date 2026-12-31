@@ -249,6 +249,21 @@ def _password() -> str:
             or os.environ.get("WEB_API_KEY") or "").strip()
 
 
+def _valid_token(tok: str) -> bool:
+    """توكن اللينك نفسه صلاحية — من غير أي كوكي. صالح لآخر ٣١ يوم."""
+    tok = (tok or "").strip()
+    if not tok or not _password():
+        return False
+    for back in range(0, 31):
+        day = time.strftime("%Y-%m-%d", time.localtime(time.time() - back * 86400))
+        try:
+            if hmac.compare_digest(tok, _magic(day)):
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
 def _magic(day: str) -> str:
     """توكن دخول للوحة صالح يوم واحد — بيتولد للأدمن بس."""
     secret = _password() or "no-secret"
@@ -261,7 +276,7 @@ def admin_link() -> str:
     public = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
     if not public or not _password():
         return ""
-    return f"{public}/admin/enter?t={_magic(time.strftime('%Y-%m-%d'))}"
+    return f"{public}/admin?t={_magic(time.strftime('%Y-%m-%d'))}"
 
 
 _CACHE: dict = {}
@@ -293,10 +308,12 @@ def _is_admin() -> bool:
 def require_admin(view):
     @functools.wraps(view)
     def wrapper(*args, **kwargs):
-        if not _is_admin():
+        by_token = _valid_token(request.args.get("t", ""))
+        if not _is_admin() and not by_token:
             # مقفول تمامًا: مفيش صفحة باسورد ومفيش تحويل — 404 وخلاص
             abort(404)
-        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        # CSRF بيخص الجلسة بس؛ التوكن في اللينك نفسه هو الإذن
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and not by_token:
             supplied = request.headers.get("X-CSRF-Token", "")
             expected = session.get("adm_csrf", "")
             if not expected or not hmac.compare_digest(supplied, expected):
@@ -478,6 +495,11 @@ img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px s
 <div id="backupList"></div></section>
 </main>
 <script>
+const TOK={{ tok|tojson }};
+(function(){const _f=window.fetch.bind(window);
+ window.fetch=function(u,o){try{if(TOK&&typeof u==='string'&&u.indexOf('/admin')===0){
+   u+=((u.indexOf('?')>=0)?'&':'?')+'t='+encodeURIComponent(TOK);}}catch(e){}
+  return _f(u,o);};})();
 const csrf=document.querySelector('meta[name=csrf]').content;
 const H={'Content-Type':'application/json','X-CSRF-Token':csrf};
 async function api(path,opt){const o=opt||{};o.headers=Object.assign({},H,o.headers||{});
@@ -645,12 +667,13 @@ def register(app) -> None:
         session.permanent = True
         session["adm_csrf"] = secrets.token_hex(16)
         log_action("login_magic", request.remote_addr or "")
-        return redirect("/admin")
+        return redirect("/admin?t=" + supplied)
 
     @app.get("/admin")
     @require_admin
     def admin_panel():
-        return render_template_string(PANEL_PAGE, csrf=_csrf())
+        return render_template_string(PANEL_PAGE, csrf=_csrf(),
+                                      tok=(request.args.get("t") or ""))
 
     # ------------------------------------------------------------- overview
     @app.get("/admin/api/overview")
