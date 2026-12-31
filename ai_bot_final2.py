@@ -2588,7 +2588,9 @@ def _image_request(prompt: str) -> str | None:
 
 _IMG_PENDING: dict = {}
 _IMG_LAST_SUBJECT: dict = {}
-_CORRECTION_RE = re.compile(r"^(?:لا|لأ|مش|قصدي|قصدى|قصده|غلط|مش كده|تاني|تانى|بدل|غير|غيّر|عدّل|اعدل|أعدل)\b", re.I)
+_CORRECTION_RE = re.compile(
+    r"(?:^|[\s])(?:لا|لأ|مش|دي|ده|دى|قصدي|قصدى|قصده|غلط|بدل|غيّر|غير|عدّل|اعدل|أعدل|"
+    r"شيل|ضيف|زوّد|زود|خليها|خليها|خليه|كمان|برضه|تانى|تاني|مدرسة|أوضة|اوضة)\b", re.I)
 
 
 def _img_pending_set(uid: int, extra: str = "") -> None:
@@ -3480,9 +3482,11 @@ def chat_command(bot: AsyncTeleBot) -> None:
             _waiting = _img_pending_take(_uid_now)
             if _waiting is not None and prompt.strip():
                 _img_subject = prompt.strip()
-        if _img_subject is None and _CORRECTION_RE.match(prompt.strip()):
-            # تصحيح لصورة سابقة: توليد جديد فورًا بنفس الطلب المعدّل
-            if _IMG_LAST_SUBJECT.get(_uid_now) or _IMG_LAST_SUBJECT:
+        if _img_subject is None and _IMG_LAST_SUBJECT.get(_uid_now):
+            _last = _IMG_LAST_SUBJECT.get(_uid_now) or {}
+            _recent = (time.time() - float(_last.get("at") or 0)) < 900 if isinstance(_last, dict) else True
+            if _recent and _CORRECTION_RE.search(prompt.strip()):
+                # تصحيح لصورة سابقة: توليد جديد فورًا بنفس الطلب المعدّل
                 _img_subject = prompt.strip()
         if _img_subject is not None and not _img_subject.strip():
             # طلب صورة من غير موضوع: سؤال واحد قصير، والإجابة اللي بعدها تكمّل التوليد
@@ -3495,7 +3499,7 @@ def chat_command(bot: AsyncTeleBot) -> None:
             return
         if _img_subject is not None:
             _subject = _img_subject.strip()
-            _IMG_LAST_SUBJECT[_uid_now] = _subject
+            _IMG_LAST_SUBJECT[_uid_now] = {"subject": _subject, "at": time.time()}
             try:
                 await bot.send_chat_action(message.chat.id, "upload_photo")
                 raw = await generate_image(_subject, width=1024, height=1024)
