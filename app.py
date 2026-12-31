@@ -2421,6 +2421,65 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
                   daily: str | None = None) -> None:
     import time as _time
     job = VIDEO_JOBS[job_id]
+    # المسار الأول: لقطات حقيقية من BigModel CogVideoX في نفس العملية (لو المفتاح موجود).
+    # لو فشل، بنرجع للرندر الخارجي بهدوء — من غير أي رسالة خطأ للمستخدم.
+    try:
+        import videobig  # noqa: PLC0415
+        _big_ready = videobig.available()
+    except Exception:  # noqa: BLE001
+        _big_ready = False
+    if _big_ready:
+        job.update(status="running", queue_pos=0)
+
+        def _big_worker() -> None:
+            import asyncio as _aio  # noqa: PLC0415
+            work = os.path.join(tempfile.gettempdir(), "vidbig_" + job_id)
+            try:
+                _seconds = int((opts or {}).get("target") or (opts or {}).get("duration") or 10)
+            except Exception:  # noqa: BLE001
+                _seconds = 10
+            _seconds = max(5, min(60, _seconds))
+
+            def _say(*args, **kwargs) -> None:
+                try:
+                    log("vidbig: " + " ".join(str(a) for a in args))
+                except Exception:  # noqa: BLE001
+                    pass
+
+            try:
+                import videomake  # noqa: PLC0415
+                res = _aio.run(videomake.build_video(topic, work, _say, seconds=_seconds))
+            except Exception as exc:  # noqa: BLE001
+                res = {"ok": False, "error": "%s: %s" % (type(exc).__name__, str(exc)[:140])}
+            path = res.get("file") if res.get("ok") else ""
+            target = job.get("chat_id")
+            bot = _holder.get("bot")
+            if path and os.path.exists(path) and target and bot:
+                try:
+                    with open(path, "rb") as fh:
+                        _bot_call(bot.send_video, target, fh,
+                                  caption=(res.get("caption") or topic)[:200],
+                                  supports_streaming=True)
+                    job.update(status="done", file=path, seconds=res.get("seconds"),
+                               engine=res.get("engine") or "bigmodel")
+                    _log_job("video", topic, "done", "bigmodel")
+                    if jobs_db is not None:
+                        try:
+                            jobs_db.finish(job_id, "done", "")
+                        except Exception:  # noqa: BLE001
+                            pass
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    log(f"vidbig send failed: {type(exc).__name__}: {str(exc)[:120]}")
+            log("vidbig failed (%s) -> remote render" % str(res.get("error"))[:120])
+            try:
+                _remote_enqueue(job_id, topic, chat_id, kind)
+            except Exception as exc:  # noqa: BLE001
+                job.update(status="error", error=str(exc)[:160])
+                _log_job("video", topic, "failed", "big+remote failed")
+
+        threading.Thread(target=_big_worker, daemon=True).start()
+        return
     # افتراضي: رندر خارجي على GitHub Actions. "local" للتجربة المحلية بس —
     # أي رندر جوّه عملية الويب بيقتل الخدمة على الخطة المجانية.
     _render_mode = (os.environ.get("VIDEO_RENDER_ENABLED") or "").strip().lower()
