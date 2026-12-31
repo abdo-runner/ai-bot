@@ -294,9 +294,8 @@ def require_admin(view):
     @functools.wraps(view)
     def wrapper(*args, **kwargs):
         if not _is_admin():
-            if request.method == "GET" and not request.path.startswith("/admin/api"):
-                return redirect(url_for("admin_login", next=request.path))
-            return jsonify(ok=False, error="سجّل دخول الأدمن الأول"), 403
+            # مقفول تمامًا: مفيش صفحة باسورد ومفيش تحويل — 404 وخلاص
+            abort(404)
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             supplied = request.headers.get("X-CSRF-Token", "")
             expected = session.get("adm_csrf", "")
@@ -611,7 +610,7 @@ async function loadData(){try{const d=await api('/admin/api/data');
  (d.backups||[]).map(b=>'<tr><td dir="ltr">'+esc(b.name)+'</td><td>'+Math.round(b.size/1024)+' KB</td>'+
  '<td><a class="act" href="/admin/backup/'+encodeURIComponent(b.name)+'">تنزيل</a></td></tr>').join('')+'</table>'}catch(e){document.querySelector('#dataOut').textContent=e.message}}
 
-async function logout(){await fetch('/admin/logout',{method:'POST',headers:H});location.href='/admin/login'}
+async function logout(){await fetch('/admin/logout',{method:'POST',headers:H});location.href='/'}
 loadOverview();
 </script></body></html>"""
 
@@ -620,57 +619,27 @@ def register(app) -> None:
     if _password():
         app.config["ADMIN_PANEL_PASSWORD_SET"] = True
 
-    @app.get("/admin/login")
-    def admin_login():
-        if _is_admin():
-            return redirect("/admin")
-        return render_template_string(LOGIN_PAGE, error="")
-
-    @app.post("/admin/login")
-    def admin_login_post():
-        want = _password()
-        supplied = (request.form.get("password") or "").strip()
-        if not want:
-            return render_template_string(
-                LOGIN_PAGE, error="مفيش كلمة سر أدمن مضبوطة على السيرفر (ADMIN_PANEL_PASSWORD)"), 503
-        if not hmac.compare_digest(supplied, want):
-            log_action("login_fail", request.remote_addr or "")
-            return render_template_string(LOGIN_PAGE, error="كلمة السر غلط"), 401
-        session.clear()
-        session["adm"] = True
-        session.permanent = True
-        session["adm_csrf"] = secrets.token_hex(16)
-        log_action("login_ok", request.remote_addr or "")
-        return redirect("/admin")
-
     @app.post("/admin/logout")
     def admin_logout():
         session.pop("adm", None)
         session.pop("adm_csrf", None)
         return jsonify(ok=True)
 
-    @app.get("/admin/go")
-    def admin_go():
-        """لينك ثابت يتعمله bookmark — بيحوّل دايمًا لتوكن اليوم."""
-        if not _password():
-            abort(403)
-        return redirect("/admin/enter?t=" + _magic(time.strftime("%Y-%m-%d")))
-
     @app.get("/admin/enter")
     def admin_enter():
         if not _password():
             abort(403)
         supplied = request.args.get("t", "")
-        # التوكن صالح لآخر ٧ أيام — السيرفر بينام فالزرار ممكن يبقى بتاريخ قديم
+        # التوكن صالح لآخر ٣١ يوم — السيرفر بينام فالزرار ممكن يبقى بتاريخ قديم
         ok = False
         if supplied:
-            for back in range(0, 7):
+            for back in range(0, 31):
                 day = time.strftime("%Y-%m-%d", time.localtime(time.time() - back * 86400))
                 if hmac.compare_digest(supplied, _magic(day)):
                     ok = True
                     break
         if not ok:
-            abort(403)
+            abort(404)
         session.clear()
         session["adm"] = True
         session.permanent = True
