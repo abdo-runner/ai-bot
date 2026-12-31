@@ -2567,15 +2567,21 @@ _IMAGE_NOUNS = ("صورة", "صوره", "صور", "image", "picture", "photo", "
 _IMAGE_STRIP = ("اريد", "أريد", "عايز", "عاوز", "محتاج", "اعمل", "أعمل", "انشئ", "أنشئ", "انشي",
                 "اصنع", "ارسم", "ارسمي", "لي", "لى", "من فضلك", "لو سمحت", "بس", "كامان", "كمان",
                 "generate", "create", "make", "draw", "an", "a", "image", "picture", "photo",
+                "عبارة عن", "عباره عن", "فيها", "فيه", "الصورة", "الصوره", "صورة", "صوره",
                 "صورة", "صوره", "لوحة", "رسمة", "انشاء", "إنشاء", "عايزة", "عاوزه")
 
 
 def _image_request(prompt: str) -> str | None:
     """لو الرسالة طلب صورة: بيرجّع الموضوع (فاضي لو مفيش موضوع). مش طلب صورة: None."""
-    low = (prompt or "").lower()
+    low = (prompt or "").lower().strip()
     if not any(n in low for n in _IMAGE_NOUNS):
         return None
-    if not any(w in low for w in _IMAGE_ASK_WORDS):
+    has_ask = any(w in low for w in _IMAGE_ASK_WORDS)
+    starts_like = low.startswith(("الصورة", "صوره", "صورة", "image", "picture", "photo"))
+    about = ("عبارة عن" in low) or ("عباره عن" in low) or ("عاوز صورة" in low)
+    if not (has_ask or starts_like or about):
+        return None
+    if low.endswith("?") or low.endswith("؟"):
         return None
     subject = low
     for w in sorted(_IMAGE_STRIP, key=len, reverse=True):
