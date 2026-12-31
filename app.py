@@ -4641,6 +4641,21 @@ def api_selftest_log():
     return jsonify(ok=True, count=len(lines), lines=lines[-n:])
 
 
+@app.get("/api/selftest/voice-timing")
+@require_api_key
+def api_selftest_voice_timing():
+    """أرقام آخر رسالة صوتية: تحويل الصوت → الرد → توليد الصوت."""
+    ai = _holder.get("ai")
+    if ai is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    data = dict(getattr(ai, "VOICE_TIMING", {}) or {})
+    stt = dict(getattr(ai, "STT_TIMING", {}) or {})
+    last = dict(getattr(ai, "LAST_STT", {}) or {})
+    return jsonify(ok=True, timing=data, stt=stt,
+                   last_texts=[{"uid": k, "text": (v or {}).get("text", "")[:120]}
+                               for k, v in list(last.items())[-3:]])
+
+
 @app.get("/api/selftest/mem")
 @require_api_key
 def api_selftest_mem():

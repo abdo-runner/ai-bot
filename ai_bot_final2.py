@@ -6017,7 +6017,8 @@ STT_NOTICE_GAP = 600.0
 def stt_notice_allowed(uid: int) -> bool:
     """رسالة «مش سامع» مرة واحدة كل ١٠ دقايق — مش ٤ مرات ورا بعض."""
     now = time.time()
-    if now - STT_LAST_NOTICE.get(uid, 0.0) < STT_NOTICE_GAP:
+    # كل رسالة صوتية لازم تاخد رد — الفاصل بقى قصير جدًا بدل ١٠ دقايق
+    if now - STT_LAST_NOTICE.get(uid, 0.0) < min(15, STT_NOTICE_GAP):
         return False
     STT_LAST_NOTICE[uid] = now
     return True
