@@ -3502,7 +3502,27 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 return
             if intent == "video" and topic:
                 import videomake  # noqa: PLC0415
-                await videomake.flow_go(bot, chat_id, uid, dict(values, topic=topic))
+                # بوابة النقاط زي المسار القديم بالحرف: خصم قبل ما الجوب يبدأ
+                _cost = 0
+                try:
+                    import points_core as _pc  # noqa: PLC0415
+                    _cost = int((_pc.can_spend(uid, "video")[1] or {}).get("cost") or 0)
+                except Exception:  # noqa: BLE001
+                    _cost = 0
+                if not await points_gate_ids(bot, chat_id, uid, "video"):
+                    return
+                try:
+                    await videomake.flow_go(bot, chat_id, uid, dict(values, topic=topic))
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("video flow failed")
+                    if _cost:
+                        try:  # استرجاع النقاط لو الرندر وقع
+                            import points_core as _pc  # noqa: PLC0415
+                            await asyncio.to_thread(_pc.grant, uid, _cost, "video-refund")
+                            logger.info("video refund %s points to %s", _cost, uid)
+                        except Exception:  # noqa: BLE001
+                            logger.warning("video refund failed for %s", uid)
+                    await bot.send_message(chat_id, USER_ERR)
                 return
             elif topic:
                 await respond(call.message, topic)
