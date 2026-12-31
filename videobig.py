@@ -192,7 +192,8 @@ def compose(shots: list[str], captions: list[str], out: str, duration: float,
         return False
     fade = 0.25
     seg = (duration + fade * (n - 1)) / n
-    cmd = [videomake.ffmpeg(), "-y", "-loglevel", "error"]
+    ffbin = "/usr/bin/ffmpeg" if os.path.exists("/usr/bin/ffmpeg") else videomake.ffmpeg()
+    cmd = [ffbin, "-y", "-loglevel", "error"]
     for path in shots:
         cmd += ["-i", path]
     overlays = []           # (png_path, start, end)
@@ -229,10 +230,8 @@ def compose(shots: list[str], captions: list[str], out: str, duration: float,
         cur = nxt
     graph.append("[%s]fade=t=in:st=0:d=0.3,fade=t=out:st=%.2f:d=0.4[vout]"
                  % (cur, max(0.0, duration - 0.5)))
-    script = os.path.join(work or "/tmp", "graph.txt")
-    with open(script, "w", encoding="utf-8") as fh:
-        fh.write(";\n".join(graph))
-    cmd += ["-filter_complex_script", script, "-map", "[vout]",
+    graph_text = ";\n".join(graph)
+    cmd += ["-filter_complex", graph_text, "-map", "[vout]",
             "-t", "%.3f" % duration, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
             "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", out]
     try:
