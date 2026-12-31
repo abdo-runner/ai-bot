@@ -4480,6 +4480,140 @@ def api_selftest_last_replies():
         return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 500
     return jsonify(ok=True, user_id=uid, count=len(replies), replies=replies)
 
+# ---------------------------------------------------------------------------
+# تشخيص داخلي: سجل في الذاكرة + كشف أي معالج بيمسك الرسالة (بدون داشبورد)
+# ---------------------------------------------------------------------------
+_LOG_RING = None
+
+
+def _install_log_ring() -> None:
+    global _LOG_RING
+    try:
+        import logging as _lg
+        from collections import deque as _dq
+        if _LOG_RING is None:
+            _LOG_RING = _dq(maxlen=800)
+
+        class _Ring(_lg.Handler):
+            def emit(self, record):
+                try:
+                    _LOG_RING.append("%s %s: %s" % (
+                        record.levelname, record.name, record.getMessage()))
+                except Exception:  # noqa: BLE001
+                    pass
+
+        root = _lg.getLogger()
+        for h in list(root.handlers):
+            if isinstance(h, _Ring):
+                return
+        rh = _Ring()
+        rh.setLevel(_lg.INFO)
+        root.addHandler(rh)
+        root.setLevel(_lg.INFO)
+        for name in list(_lg.Logger.manager.loggerDict):
+            try:
+                _lg.getLogger(name).setLevel(_lg.INFO)
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_install_log_ring()
+
+
+@app.get("/api/selftest/log")
+@require_api_key
+def api_selftest_log():
+    """آخر سطور اللوج من الذاكرة — ?grep=فلتر ?n=عدد."""
+    try:
+        n = max(1, min(800, int(request.args.get("n") or 200)))
+    except Exception:  # noqa: BLE001
+        n = 200
+    pat = (request.args.get("grep") or "").strip()
+    lines = list(_LOG_RING or [])
+    if pat:
+        lines = [ln for ln in lines if pat in ln]
+    return jsonify(ok=True, count=len(lines), lines=lines[-n:])
+
+
+@app.get("/api/selftest/dispatch")
+@require_api_key
+def api_selftest_dispatch():
+    """أي معالج رسايل بيمسك النص ده فعلًا؟ بيرجّع الملف والسطر لكل معالج مطابق."""
+    text = (request.args.get("t") or "").strip()
+    if not text:
+        return jsonify(ok=False, error="اكتب t"), 400
+    try:
+        uid = int(request.args.get("uid") or SIM_CHAT_ID)
+    except Exception:  # noqa: BLE001
+        uid = SIM_CHAT_ID
+    bot = _holder.get("bot")
+    if bot is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    payload = {"update_id": int(time.time()) % 2147483000,
+               "message": {"message_id": 1, "date": int(time.time()),
+                           "chat": {"id": uid, "type": "private", "first_name": "Test"},
+                           "from": {"id": uid, "is_bot": False, "first_name": "Test",
+                                    "language_code": "ar"},
+                           "text": text}}
+    try:
+        from telebot.types import Update  # noqa: PLC0415
+        msg = Update.de_json(payload).message
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, exc)), 500
+    matches = []
+    for idx, h in enumerate(getattr(bot, "message_handlers", []) or []):
+        f = (h or {}).get("filters") or {}
+        ok = True
+        why = ""
+        ct = f.get("content_types")
+        if ct and msg.content_type not in ct:
+            ok, why = False, "content_type"
+        fn = f.get("func")
+        if ok and fn:
+            try:
+                ok = bool(fn(msg))
+                why = "" if ok else "func_false"
+            except Exception as exc:  # noqa: BLE001
+                ok, why = False, "func_err:%s" % type(exc).__name__
+        if ok:
+            cb = getattr((h or {}).get("function"), "__code__", None)
+            matches.append({"index": idx,
+                            "file": (cb.co_filename.split("/")[-1] if cb else ""),
+                            "line": (cb.co_firstlineno if cb else 0),
+                            "name": getattr((h or {}).get("function"), "__name__", "")})
+    return jsonify(ok=True, total_handlers=len(getattr(bot, "message_handlers", []) or []),
+                   matches=matches)
+
+
+@app.get("/api/selftest/probe")
+@require_api_key
+def api_selftest_probe():
+    """قرارات النية على نص معيّن — من غير أي إرسال ولا شبكة."""
+    text = (request.args.get("t") or "").strip()
+    ai = _holder.get("ai")
+    if ai is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    out = {}
+    for name in ("_image_request", "is_capability_question", "is_balance_question",
+                 "is_self_probe", "is_override", "wants_video", "detect_content_kind",
+                 "is_video_status_question", "looks_arabic", "_wants_story", "_wants_voice",
+                 "_looks_build"):
+        fn = getattr(ai, name, None)
+        if fn is None:
+            continue
+        try:
+            out[name] = fn(text)
+        except Exception as exc:  # noqa: BLE001
+            out[name] = "ERR:%s" % type(exc).__name__
+    import shutil as _sh  # noqa: PLC0415
+    env = {k: bool(os.environ.get(k)) for k in
+           ("BIGMODEL_API_KEY", "ZHIPU_API_KEY", "HF_TOKEN", "GEMINI_API_KEY",
+            "CLOUDFLARE_API_TOKEN", "GROQ_API_KEY")}
+    return jsonify(ok=True, text=text, decisions=out,
+                   ffmpeg=_sh.which("ffmpeg") or "", env=env)
+
 
 @app.get("/api/selftest/timing")
 @require_api_key
