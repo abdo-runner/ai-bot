@@ -4770,6 +4770,49 @@ def api_selftest_say():
                    chat_id=uid, installed=SIM["installed"], events=_sim_read(0))
 
 
+@app.get("/api/selftest/cb")
+@require_api_key
+def api_selftest_cb():
+    """يشغّل مسار البوت الحقيقي على ضغطة زرار (callback) من محادثة اختبار."""
+    data = (request.args.get("data") or "").strip()
+    if not data:
+        return jsonify(ok=False, error="اكتب data زي pt:buy:10"), 400
+    bot = _holder.get("bot")
+    loop = _holder.get("loop")
+    if bot is None or loop is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    _install_sim_capture(bot)
+    try:
+        uid = int(request.args.get("uid") or SIM_CHAT_ID)
+    except Exception:  # noqa: BLE001
+        uid = SIM_CHAT_ID
+    _sim_clear()
+    SIM["running"] = True
+    t0 = time.time()
+    err = ""
+    payload = {"update_id": int(time.time()) % 2147483000,
+               "callback_query": {
+                   "id": str(int(time.time() * 1000))[-12:],
+                   "from": {"id": uid, "is_bot": False, "first_name": "Test",
+                            "language_code": "ar"},
+                   "chat_instance": "sim",
+                   "data": data,
+                   "message": {"message_id": 1, "date": int(time.time()),
+                               "chat": {"id": uid, "type": "private", "first_name": "Test"},
+                               "text": "…"}}}
+    try:
+        from telebot.types import Update  # noqa: PLC0415
+        upd = Update.de_json(payload)
+        fut = asyncio.run_coroutine_threadsafe(bot.process_new_updates([upd]), loop)
+        fut.result(timeout=float(request.args.get("wait") or 60))
+    except Exception as exc:  # noqa: BLE001
+        err = "%s: %s" % (type(exc).__name__, str(exc)[:200])
+    finally:
+        SIM["running"] = False
+    return jsonify(ok=not err, ms=int((time.time() - t0) * 1000), error=err, uid=uid,
+                   events=_sim_read(0))
+
+
 @app.get("/api/selftest/say/events")
 @require_api_key
 def api_selftest_say_events():

@@ -891,6 +891,7 @@ def register(app) -> None:
             me = await bot.get_me()
             member = await bot.get_chat_member(chat.id, me.id)
             return {"id": str(chat.id), "title": getattr(chat, "title", "") or str(chat.id),
+                    "handle": getattr(chat, "username", "") or "",
                     "status": str(getattr(member, "status", ""))}
 
         try:
@@ -902,7 +903,7 @@ def register(app) -> None:
         if info.get("status") not in ("administrator", "creator"):
             return jsonify(ok=False, error="البوت لازم يكون مشرف في القناة — حالته دلوقتي: %s"
                                            % info.get("status")), 409
-        out = subs.add(info["id"], info["title"])
+        out = subs.add(info["id"], info["title"], info.get("handle") or "")
         log_action("subchannels", "add " + info["id"])
         return jsonify(ok=True, channels=out["channels"], added=info)
 
