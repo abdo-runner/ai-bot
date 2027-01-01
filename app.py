@@ -5075,6 +5075,19 @@ def api_selftest_dispatch():
 
 # ------------------------------------------------------------------ video jobs
 VIDEO_QUEUE: dict = {}
+VIDEO_FILES: dict = {}
+
+
+@app.get("/api/video/file/<job>.mp4")
+def api_video_file(job: str):
+    """ملف الفيديو اللي وصل من الـrunner (للفحص والتحميل)."""
+    if not _video_key_ok():
+        abort(401)
+    path = VIDEO_FILES.get(job)
+    if not path or not os.path.exists(path):
+        abort(404)
+    return send_file(path, mimetype="video/mp4", as_attachment=False,
+                     download_name="zakai_%s.mp4" % job)
 
 
 def _video_key_ok() -> bool:
@@ -5160,6 +5173,7 @@ def api_video_upload():
             ok = True
     except Exception as exc:  # noqa: BLE001
         log("video send failed: %s: %s" % (type(exc).__name__, str(exc)[:140]))
+    VIDEO_FILES[job_id] = path
     VIDEO_QUEUE.pop(job_id, None)
     return jsonify(ok=True, sent=ok, bytes=len(blob))
 
@@ -5183,12 +5197,26 @@ async def video_prepare(job_id: str, topic: str, seconds: int, style: str,
             raw = (getattr(reply, "text", "") or "").strip()
             start, end = raw.find("{"), raw.rfind("}")
             if start >= 0 and end > start:
-                scenes = (json.loads(raw[start:end + 1]).get("scenes") or [])[:6]
+                try:
+                    scenes = (json.loads(raw[start:end + 1]).get("scenes") or [])[:6]
+                except Exception:  # noqa: BLE001
+                    # JSON مقطوع: نلقط الأزواج بالـregex بدل ما نرمي الرد كله
+                    pairs = re.findall(r'"text"\s*:\s*"([^"]{2,60})"\s*,\s*"img"\s*:\s*"([^"]{4,160})"', raw)
+                    scenes = [{"text": a, "img": b} for a, b in pairs][:6]
     except Exception as exc:  # noqa: BLE001
         log("video scenes failed: %s: %s" % (type(exc).__name__, str(exc)[:120]))
     if len(scenes) < 6:
+        # مشاهد مختلفة بالقالب — مش نفس اللقطة ٦ مرات
         base_txt = (topic or "فيديو").strip()
-        scenes = [{"text": base_txt[:40], "img": "%s, cinematic photo" % base_txt} for _ in range(6)]
+        shots = [
+            ("%s — البداية" % base_txt[:26], "%s, wide establishing shot, cinematic light" % base_txt),
+            ("%s" % base_txt[:30], "%s, product close up, shallow depth of field" % base_txt),
+            ("التفاصيل بتفرق", "%s, macro detail shot, warm light" % base_txt),
+            ("لحظة الاستخدام", "%s, hands in frame, natural light" % base_txt),
+            ("من قلب المكان", "%s, interior atmosphere, soft light" % base_txt),
+            ("اطلب دلوقتي", "%s, clean hero shot, bright background" % base_txt),
+        ]
+        scenes = [{"text": t, "img": i} for t, i in shots]
     job = VIDEO_QUEUE.get(job_id) or {}
     job.update({"topic": topic, "seconds": seconds, "style": style,
                 "scenes": [{"text": sc.get("text") or ""} for sc in scenes],
@@ -5205,10 +5233,12 @@ async def video_prepare(job_id: str, topic: str, seconds: int, style: str,
             if not raw_img:
                 continue
             data = raw_img if isinstance(raw_img, (bytes, bytearray)) else bytes(raw_img)
-            if ai is not None and loop is not None:
-                asyncio.run_coroutine_threadsafe(
-                    ai.KeyValue.put("videoimg:%s:%d" % (job_id, idx),
-                                    base64.b64encode(data).decode()), loop).result(timeout=30)
+            if ai is not None:
+                try:
+                    await ai.KeyValue.put("videoimg:%s:%d" % (job_id, idx),
+                                          base64.b64encode(data).decode())
+                except Exception as exc:  # noqa: BLE001
+                    log("video img store failed: %s" % type(exc).__name__)
             log("video image %d/%d: %d bytes" % (idx + 1, len(scenes), len(data)))
     except Exception as exc:  # noqa: BLE001
         log("video images failed: %s: %s" % (type(exc).__name__, str(exc)[:120]))
