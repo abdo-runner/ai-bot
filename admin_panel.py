@@ -505,7 +505,7 @@ img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px s
 <div class="card mut">مفيش أي حاجة بتتفتح غير لما تدوس «تأكيد». الرفض بيسيب الحساب زي ما هو.</div>
 <div id="payList"></div></section>
 
-<section id="users"><h2>المستخدمين</h2><div id="userList"></div></section>
+<section id="users"><h2>المستخدمين</h2><div class="card"><h2>إضافة / خصم نقاط</h2><div class="row"><input id="ptWho" placeholder="اليوزر أو الـID" style="flex:1"><input id="ptDelta" type="number" placeholder="عدد النقاط (سالب للخصم)" style="flex:1"><button class="act" onclick="previewPoints()">معاينة</button><button class="act ok" onclick="applyPoints()">طبّق</button></div><div id="ptPreview" class="mut" style="margin-top:8px"></div></div><div id="userList"></div></section>
 
 <section id="points"><h2>النقاط</h2>
 <div class="card mut">كل أرقام النقاط من هنا — من غير كود. الكلام العادي (نص وصوت) مجاني دايمًا ومش داخل الحساب ده.</div>
@@ -761,6 +761,17 @@ async function decide(id,action){if(!confirm((action==='approve'?'تأكيد':'�
 
 async function delWallet(tg){if(!confirm('مسح محفظة '+tg+' وكل نقاطها؟'))return;
  try{await api('/admin/api/wallet/delete',{method:'POST',body:JSON.stringify({tg_id:tg})});loadUsers()}catch(e){alert(e.message)}}
+async function previewPoints(){const q=document.getElementById('ptWho').value.trim();
+ const delta=parseInt(document.getElementById('ptDelta').value||'0',10);
+ if(!q||!delta){document.getElementById('ptPreview').textContent='اكتب اليوزر/الـID وعدد النقاط';return}
+ try{const d=await api('/admin/api/points/preview?q='+encodeURIComponent(q)+'&delta='+delta);
+  document.getElementById('ptPreview').textContent='هتضيف '+d.delta+' نقطة لـ '+d.id+' — رصيده دلوقتي '+d.before+'، هيبقى '+d.after;
+  window._ptTarget={id:d.id,delta:d.delta}}catch(e){document.getElementById('ptPreview').textContent=e.message;window._ptTarget=null}}
+async function applyPoints(){const t=window._ptTarget;
+ if(!t){document.getElementById('ptPreview').textContent='اعمل معاينة الأول';return}
+ if(!confirm('تأكيد '+t.delta+' نقطة لـ '+t.id+'؟'))return;
+ try{const d=await api('/admin/api/points',{method:'POST',body:JSON.stringify({id:t.id,delta:t.delta})});
+  document.getElementById('ptPreview').textContent=d.message||'تم';window._ptTarget=null;loadUsers()}catch(e){document.getElementById('ptPreview').textContent=e.message}}
 async function loadUsers(){try{const d=await api('/admin/api/users');
  const rows=(d.users||[]).map(u=>'<tr><td>'+esc(u.email)+'</td><td><span class="pill '+(u.plan==='extra'?'ok':'')+'">'+esc(u.plan)+'</span></td><td>'+u.channels+'</td><td>'+u.referrals+'</td><td>'+u.videos+'</td><td>'+esc(u.per_day==null?'—':u.per_day)+'</td><td>'+esc(u.created||'')+
  '</td><td>'+(u.plan==='extra'?'<button class="act" onclick="userAct(\\''+u.email+'\\',\\'reset\\')">إرجاع مجاني</button>':'<button class="act ok" onclick="userAct(\\''+u.email+'\\',\\'unlock\\')">فتح قناة تانية</button>')+'</td><td><button class="act bad" onclick="delUser(\\''+u.email+'\\')">مسح</button>'+
@@ -1254,6 +1265,58 @@ def register(app) -> None:
         return send_file(path)
 
     # ---------------------------------------------------------------- users
+    @app.get("/admin/api/points/preview")
+    @require_admin
+    def admin_points_preview():
+        q = (request.args.get("q") or "").strip().lstrip("@")
+        try:
+            delta = int(request.args.get("delta") or 0)
+        except Exception:  # noqa: BLE001
+            delta = 0
+        if not q or not delta:
+            return jsonify(ok=False, error="اكتب المستخدم وعدد النقاط"), 400
+        tg = ""
+        if q.isdigit():
+            tg = q
+        else:
+            try:
+                rows = _rows("SELECT tg_id FROM point_wallets WHERE tg_id LIKE ? LIMIT 1", ("%" + q + "%",))
+                tg = str(rows[0]["tg_id"]) if rows else ""
+            except Exception:  # noqa: BLE001
+                tg = ""
+        if not tg:
+            return jsonify(ok=False, error="مفيش مستخدم بالاسم أو الرقم ده"), 404
+        before = 0
+        try:
+            import points_core  # noqa: PLC0415
+            before = int(points_core.balance(tg))
+        except Exception:  # noqa: BLE001
+            before = 0
+        return jsonify(ok=True, id=tg, delta=delta, before=before, after=before + delta)
+
+    @app.post("/admin/api/points")
+    @require_admin
+    def admin_points_apply():
+        payload = request.get_json(force=True, silent=True) or {}
+        tg = str(payload.get("id") or "").strip()
+        try:
+            delta = int(payload.get("delta") or 0)
+        except Exception:  # noqa: BLE001
+            delta = 0
+        if not tg or not delta:
+            return jsonify(ok=False, error="طلب غير مكتمل"), 400
+        try:
+            import points_core  # noqa: PLC0415
+            before = int(points_core.balance(tg))
+            after = int(points_core.grant(tg, delta, "admin-add" if delta > 0 else "admin-deduct",
+                                          ref=(request.remote_addr or "")[:40]))
+        except Exception as exc:  # noqa: BLE001
+            return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, str(exc)[:160])), 500
+        log_action("points", "%s %+d (%s -> %s)" % (tg, delta, before, after))
+        word = "اتضافت" if delta > 0 else "اتخصمت"
+        return jsonify(ok=True, id=tg, before=before, after=after,
+                       message="%s %d نقطة لـ %s — الرصيد بقى %d" % (word, abs(delta), tg, after))
+
     @app.get("/admin/api/users")
     @require_admin
     def admin_users():
