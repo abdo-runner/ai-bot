@@ -1877,9 +1877,23 @@ def preview_png(slug: str) -> str:
     W = 900
     H = 300 + 56 * len(subs) + 62 * len(prices) + 170
     img = Image.new("RGB", (W, H), (12, 15, 30))
-    d = ImageDraw.Draw(img)
     accent = col(acc)
+    hero_path = site_image(slug, "hero")  # صورة حقيقية للموقع لو موجودة
+    if hero_path:
+        try:
+            from PIL import Image as _Img  # noqa: PLC0415
+            ph = _Img.open(hero_path).convert("RGB")
+            ph = ph.resize((W, int(W * ph.height / max(1, ph.width))))
+            crop_h = min(420, ph.height)
+            ph = ph.crop((0, 0, W, crop_h))
+            H = crop_h + 300 + 56 * len(subs) + 62 * len(prices) + 150
+            img = Image.new("RGB", (W, H), (12, 15, 30))
+            img.paste(ph, (0, 0))
+        except Exception:  # noqa: BLE001
+            pass
+    d = ImageDraw.Draw(img)
     d.rectangle([0, 0, W, 10], fill=accent)
+    top = (H - (300 + 56 * len(subs) + 62 * len(prices) + 150)) + 40
     def font(sz):
         if font_path:
             try:
@@ -1887,7 +1901,7 @@ def preview_png(slug: str) -> str:
             except Exception:  # noqa: BLE001
                 pass
         return ImageFont.load_default()
-    y = 70
+    y = top
     d.text((W - 50, y), shape(title)[:60], font=font(46), fill=(255, 255, 255), anchor="ra")
     y += 90
     for i in range(0, len(hero), 42):
