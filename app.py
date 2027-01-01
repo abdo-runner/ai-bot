@@ -5223,12 +5223,20 @@ async def video_prepare(job_id: str, topic: str, seconds: int, style: str,
     VIDEO_QUEUE[job_id] = job
     # صور المشاهد: بنستخدم مولّد الصور الموجود وب نخزنها في القاعدة
     try:
-        import base64  # noqa: PLC0415
         ai = _holder.get("ai")
         loop = _holder.get("loop")
         for idx, sc in enumerate(scenes):
             prompt = str(sc.get("img") or topic)[:160]
-            raw_img = await ai_bot.generate_image(prompt, width=1080, height=1920)
+            raw_img = None
+            for _try in range(2):  # صورة واحدة تفشل ما توقفش الطلب كله
+                try:
+                    raw_img = await ai_bot.generate_image(prompt, width=1080, height=1920)
+                except Exception as exc:  # noqa: BLE001
+                    log("video image %d try %d failed: %s" % (idx + 1, _try + 1, type(exc).__name__))
+                    raw_img = None
+                if raw_img:
+                    break
+                await asyncio.sleep(2)
             if not raw_img:
                 continue
             data = raw_img if isinstance(raw_img, (bytes, bytearray)) else bytes(raw_img)
