@@ -3046,6 +3046,11 @@ def brief_intent(text: str):
         return "image"
     if any(w in low for w in ("صوت", "فويس", "تعليق صوتي")):
         return "audio"
+    # ملفات: PDF/وورد/إكسل/بوربوينت — تتصنّف ملف مش موقع
+    if any(w in low for w in ("ملف", "مستند", "pdf", "وورد", "word", "docx", "إكسل", "اكسل",
+                              "excel", "xlsx", "شيت", "بوربوينت", "powerpoint", "pptx",
+                              "عرض تقديمي", "سيرة ذاتية", "cv")):
+        return "file"
     if any(w in low for w in ("تطبيق", "ابلكيشن", "أبليكيشن")):
         return "app"
     if any(w in low for w in ("موقع", "لاندنج", "صفحة هبوط")):
@@ -3347,36 +3352,70 @@ def is_video_status_question(text: str) -> bool:
 
 
 async def brief_start(bot, message: Message, text: str) -> bool:
-    """يبدأ تدفّق الأسئلة بدل التنفيذ الفوري. بيرجّع True لو مسك الرسالة."""
+    """مفيش أسئلة: أي طلب واضح بيتنفّذ فورًا بالافتراضات، والافتراض بيتبعت في سطر واحد."""
     intent = brief_intent(text)
     if not intent:
         return False
     lang = "ar" if looks_arabic(text) else "en"
-    brief = {"intent": intent, "values": {}, "lang": lang, "created": int(time.time())}
-    # لو الموضوع موجود في الرسالة نفسها: خزّنه فورًا وما تسألش عنه تاني
-    _topic = _topic_from(text)
-    if _topic:
-        brief["values"]["topic"] = _topic
-    await brief_put(message.from_user.id, brief)
-    if _topic and intent in ("video", "image", "app", "website", "text"):
-        brief["await_topic"] = False
-        await brief_put(message.from_user.id, brief)
-        await brief_ask(bot, message.chat.id, brief)
-        return True
-    if intent in ("video", "image", "app", "website", "text"):
-        brief["await_topic"] = True
-        await brief_put(message.from_user.id, brief)
-        text_specs = {"video": BRIEF_TEXT[lang]["specs"],
-                      "image": BRIEF_TEXT[lang]["specs_image"],
-                      "app": BRIEF_TEXT[lang]["specs_app"],
-                      "website": BRIEF_TEXT[lang]["specs_site"],
-                      "text": BRIEF_TEXT[lang]["specs_text"]}[intent]
-        await bot.send_message(message.chat.id, text_specs)
-        return True
-    brief["values"]["topic"] = text[:300]
-    await brief_put(message.from_user.id, brief)
-    await brief_ask(bot, message.chat.id, brief)
-    return True
+    topic = _topic_from(text) or text[:300]
+    values = {"topic": topic, "lang": lang}
+    fmt = "pdf"
+    low = (text or "").lower()
+    for word, f in (("وورد", "docx"), ("word", "docx"), ("docx", "docx"),
+                    ("اكسل", "xlsx"), ("إكسل", "xlsx"), ("excel", "xlsx"), ("xlsx", "xlsx"),
+                    ("شيت", "xlsx"), ("بوربوينت", "pptx"), ("powerpoint", "pptx"), ("pptx", "pptx")):
+        if word in low:
+            fmt = f
+            break
+    await brief_clear(message.from_user.id)
+    try:
+        if intent == "video":
+            # سطر الرفض الصريح لازم يوصل — مش سؤال ستايل
+            try:
+                from app import VIDEO_PAUSED_LINE  # noqa: PLC0415
+                line = VIDEO_PAUSED_LINE
+            except Exception:  # noqa: BLE001
+                line = "الفيديو مش جاهز عندي دلوقتي — بشتغل عليه وهقولك أول ما يظبط."
+            await bot.send_message(message.chat.id, line)
+            return True
+        if intent == "file":
+            import appbuild  # noqa: PLC0415
+            if not await points_gate_ids(bot, message.chat.id, message.from_user.id, "file", lang):
+                return True
+            made = await asyncio.to_thread(appbuild.make_file, topic, fmt)
+            if not made:
+                await bot.send_message(message.chat.id, "مش قادر أجهّز الملف دلوقتي — جرّب تاني بعد شوية.")
+                return True
+            payload, name = made
+            await bot.send_document(message.chat.id,
+                                    InputFile(io.BytesIO(payload), name),
+                                    visible_file_name=name)
+            await bot.send_message(message.chat.id, "عملته عربي وجاهز للاستخدام — قولي لو عايز تعديل.")
+            return True
+        if intent == "image":
+            if not await points_gate_ids(bot, message.chat.id, message.from_user.id, "image", lang):
+                return True
+            await bot.send_chat_action(chat_id=message.chat.id, action="upload_photo")
+            raw = await generate_image(topic)
+            if raw:
+                await bot.send_photo(message.chat.id, photo=raw, caption=topic[:200])
+                await bot.send_message(message.chat.id, "عملتها بالمقاس الافتراضي — قولي لو عايز مقاس أو ستايل تاني.")
+            else:
+                await bot.send_message(message.chat.id,
+                                       IMAGE_FAILED_AR if lang != "en" else IMAGE_FAILED_EN)
+                image_retry_later(bot, message.chat.id, topic, lang)
+            return True
+        if intent in ("app", "website"):
+            import appbuild  # noqa: PLC0415
+            await appbuild.flow_go(bot, message.chat.id, message.from_user.id, intent,
+                                   values, points_gate_ids)
+            return True
+        if intent == "text":
+            # مسار النص العادي هو اللي بيرد — مش بنسأل ولا بنعطّله
+            return False
+    except Exception:  # noqa: BLE001
+        logger.exception("instant request failed")
+    return False
 
 
 async def brief_on_text(bot, message: Message) -> bool:
