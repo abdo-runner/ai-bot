@@ -1835,7 +1835,7 @@ def site_image(slug: str, name: str) -> str:
         _loop = (_app._holder or {}).get("loop")
         if _loop is not None:
             _b64 = _aio.run_coroutine_threadsafe(
-                _ai.KeyValue.get("builtimg:%s:%s" % (slug, safe)), _loop).result(timeout=30)
+                _ai.KeyValue.fetch("builtimg:%s:%s" % (slug, safe)), _loop).result(timeout=30)
             if isinstance(_b64, str) and len(_b64) > 2000:
                 import base64 as _b64mod  # noqa: PLC0415
                 with open(out, "wb") as fh:
@@ -1851,13 +1851,14 @@ def site_image(slug: str, name: str) -> str:
     meta = rec.get("meta") or {}
     prompt = str(meta.get("img_prompt") or "").strip()
     if not prompt:
-        prompt = "professional photo, warm light, realistic"
+        # مفيش وصف من الموديل: نستخدم سياق النشاط بس، وممنوع وصف عام يجيب شخص
+        prompt = ""
     if safe != "hero":
         prompt = prompt + ", close up of one product"
     # سياق إنجليزي ثابت من نوع المشروع عشان الصورة تبقى ليها علاقة دايمًا
-    scene = ARCH_SCENE.get(str(meta.get("archetype") or ""), "")
-    if scene:
-        prompt = scene + ", " + prompt
+    scene = ARCH_SCENE.get(str(meta.get("archetype") or ""),
+                           "small local business in Egypt, natural light, realistic photo")
+    prompt = (scene + (", " + prompt if prompt else "")).strip(", ")
     _note("site image prompt (%s/%s): %s" % (slug, safe, prompt[:120]))
     try:
         import asyncio  # noqa: PLC0415
