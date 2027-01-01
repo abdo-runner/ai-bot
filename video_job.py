@@ -53,8 +53,10 @@ def _upload(path: str, job: str) -> str:
 def _gemini_image(prompt: str, out_path: str) -> bool:
     """صورة من Gemini image models بنفس مفتاح جوجل الموجود في الـsecrets."""
     key = os.environ.get("GOOGLE_API_KEY", "").strip()
-    if not key or not prompt:
+    if not prompt:
         return False
+    if not key:
+        return _pollinations_image(prompt, out_path)
     for model in ("gemini-2.5-flash-image", "gemini-3-pro-image-preview"):
         try:
             payload = {"contents": [{"parts": [{"text": prompt}]}],
