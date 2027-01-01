@@ -1840,7 +1840,8 @@ def preview_png(slug: str) -> str:
     hero = _plain((re.search(r"<h1[^>]*>(.*?)</h1>", page, re.S) or [None, ""])[1]) or title
     acc = (re.search(r"--acc:\s*(#[0-9a-fA-F]{3,8})", page) or [None, "#4f46e5"])[1]
     subs = [_plain(x) for x in re.findall(r"<h3[^>]*>(.*?)</h3>", page, re.S)][:3]
-    prices = [_plain(x) for x in re.findall(r'font-size:22px[^>]*>(.*?)</p>', page, re.S)][:3]
+    prices = [x for x in (_plain(v) for v in re.findall(r'font-size:22px[^>]*>(.*?)</p>', page, re.S))
+              if x and len(x) <= 24][:3]
     subs = subs[:3]
     try:
         from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415
@@ -1879,6 +1880,7 @@ def preview_png(slug: str) -> str:
     img = Image.new("RGB", (W, H), (12, 15, 30))
     accent = col(acc)
     hero_path = site_image(slug, "hero")  # صورة حقيقية للموقع لو موجودة
+    _note("preview hero for %s: %s" % (slug, "yes" if hero_path else "none"))
     if hero_path:
         try:
             from PIL import Image as _Img  # noqa: PLC0415
