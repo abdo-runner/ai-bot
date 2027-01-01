@@ -1,14 +1,14 @@
-"""gunicorn.conf.py — إعدادات gunicorn + بروب تشخيصي مؤقت (monkey-patch مقصود).
+"""gunicorn.conf.py — إعدادات gunicorn + طبقة patch مؤقتة (monkey-patch مقصود).
 
 ليه الملف ده موجود:
-  عشان نسجّل راوت تشخيصي (/api/selftest/gateprobe) من غير ما نعدّل ملفات كبيرة
-  (app.py ≈ 296 كيلو، ai_bot_final2.py ≈ 343 كيلو) من ويب إيديتور جيتهاب.
+  عشان نضيف حاجات من غير ما نعدّل ملفات كبيرة (app.py ≈ 296 كيلو،
+  ai_bot_final2.py ≈ 343 كيلو) من ويب إيديتور جيتهاب — التعديل على ملفات
+  بالحجم ده مش ممكن لصقها، ومفيش تحكم في مؤشر الكتابة جوه المحرر.
 
-إيه اللي بيعمله:
-  بيستبدل flask.Flask.__init__ بنسخة بتسجّل الراوت على أي تطبيق Flask بيتعمل في
-  العملية. جيكورن بيقرا الملف ده في الـmaster قبل ما يعمل fork للـworker،
-  والـworker بيستورد app بعد كده، فالباتش موجود قبل إنشاء التطبيق نفسه.
-  (اتأكدنا عمليًا: الراوت ظهر بعد الديبلوي وبيرد 200.)
+إزاي بيشتغل:
+  جيكورن بيقرا الملف ده في الـmaster قبل الـfork، والـworker بيستورد app بعد
+  كده — فالباتش بيتحط قبل إنشاء التطبيق. (اتأكدنا عمليًا: الراوت ظهر بعد
+  الديبلوي وبيرد 200 من غير أي تعديل في app.py.)
 
 إيه اللي مش موجود فيه:
   مفيش أي إعداد gunicorn هنا. كل الإعدادات من startCommand في render.yaml،
@@ -16,9 +16,19 @@
 
 امتى بيتشال:
   أول ما يبقى عندنا طريق شحن عادي (توكن بيكتب على الريبو)، الملف ده بيتحذف
-  ومعاه الراوت. البروب mock بالكامل: مفيش نداء تليجرام ولا قاعدة بيانات،
-  ومحمي بمفتاح الخدمة WEB_API_KEY.
+  وكل البلوكات اللي تحت بتتشال معاه.
+
+البلوكات:
+  PATCH 1 — راوت /api/selftest/gateprobe (mock بالكامل، محمي بمفتاح الخدمة).
+  PATCH 2 — تسجيل مزوّد LLM7 (مجاني بلا مفتاح) في manager البوت بعد ما يحمّل.
 """
+
+
+# =====================================================================
+# --- PATCH 1: gate probe route ---
+# بروب بوابة الاشتراك: بيستبدل قناة الاشتراك و get_chat_member ببدائل،
+# مفيش أي نداء تليجرام ولا قاعدة بيانات. بيتشال لما الشحن العادي يرجع.
+# =====================================================================
 
 
 def _install_probe():
@@ -44,6 +54,7 @@ def _install_probe():
 def _add_route(app):
     import asyncio
     import os
+    import threading
     import time
 
     from flask import jsonify, request
@@ -52,6 +63,10 @@ def _add_route(app):
         return
 
     CHAN = [{"id": "-1001234567890", "title": "قناة فحص", "handle": "testchan"}]
+
+    def _key_ok():
+        expected = (os.environ.get("WEB_API_KEY") or "").strip()
+        return not expected or (request.args.get("key") or "").strip() == expected
 
     async def _case(ai, bot, status, member_flag, mode):
         orig_mjc = getattr(ai, "must_join_channels", None)
@@ -151,9 +166,7 @@ def _add_route(app):
         return rows
 
     def _view():
-        key = (request.args.get("key") or "").strip()
-        expected = (os.environ.get("WEB_API_KEY") or "").strip()
-        if expected and key != expected:
+        if not _key_ok():
             return jsonify(ok=False, error="key"), 401
         try:
             import app as A
@@ -179,7 +192,124 @@ def _add_route(app):
             return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, str(exc)[:120])), 502
         return jsonify(ok=True, **res)
 
+    def _state():
+        """حالة طبقة الـpatch: هل PATCH 2 اتطبّق، وهل llm7 مسجّل وجاهز."""
+        if not _key_ok():
+            return jsonify(ok=False, error="key"), 401
+        import sys
+        mod = sys.modules.get("ai_bot")
+        manager = getattr(mod, "manager", None) if mod else None
+        provider = None
+        try:
+            provider = manager.get("llm7") if manager else None
+        except Exception:  # noqa: BLE001
+            provider = None
+        cfg = {}
+        try:
+            import admin_panel  # noqa: PLC0415
+            cfg = (admin_panel._provider_config() or {}).get("llm7") or {}
+            known = [n for n, _l in getattr(admin_panel, "KNOWN_PROVIDERS", ())]
+        except Exception:  # noqa: BLE001
+            known = []
+        return jsonify(ok=True, bot_loaded=mod is not None,
+                       patched=bool(getattr(mod, "_llm7_patched", False)) if mod else False,
+                       in_manager=provider is not None,
+                       ready=bool(provider.ready()) if provider else False,
+                       model=getattr(provider, "model", "") if provider else "",
+                       config=cfg, admin_known_has_llm7="llm7" in known)
+
     app.add_url_rule("/api/selftest/gateprobe", "api_selftest_gateprobe", _view, methods=["GET"])
+    app.add_url_rule("/api/selftest/patchstate", "api_selftest_patchstate", _state, methods=["GET"])
+
+    # --- PATCH 2 بيتشغّل في الخلفية أول ما البوت يحمّل ---
+    def _wait_and_patch():
+        import sys
+        for _ in range(600):
+            try:
+                if _patch_llm7(sys.modules.get("ai_bot")):
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.5)
+
+    try:
+        threading.Thread(target=_wait_and_patch, daemon=True).start()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# =====================================================================
+# --- PATCH 2: llm7 provider ---
+# بيسجّل مزوّد LLM7 (مجاني بلا مفتاح) في manager البوت بعد ما البوت يحمّل،
+# وبيخليه مقفول افتراضيًا لحد ما الأدمن يفعّله من اللوحة.
+# السبب إنه هنا مش في ai_bot_final2.py: الملف ده كبير (343 كيلو) مش بيتعدّل
+# من ويب إيديتور. بيتشال لما الشحن العادي يرجع.
+# =====================================================================
+
+NEW_PROVIDERS = {"llm7"}
+
+
+def _patch_llm7(mod):
+    """idempotent: بيرجّع True لو الـpatch متطبّق (جديد أو من قبل)."""
+    if mod is None or getattr(mod, "_llm7_patched", False):
+        return bool(mod is not None and getattr(mod, "_llm7_patched", False))
+    base = getattr(mod, "ExtraProvider", None)
+    manager = getattr(mod, "manager", None)
+    extra = getattr(mod, "extra_providers", None)
+    if base is None or manager is None or extra is None:
+        return False
+
+    mod.NEW_PROVIDERS = set(NEW_PROVIDERS)
+
+    def provider_enabled(name):
+        item = (getattr(mod, "PROVIDER_CONFIG", {}) or {}).get(name) or {}
+        return bool(item.get("enabled", name not in NEW_PROVIDERS))
+
+    mod.provider_enabled = provider_enabled
+
+    class KeylessProvider(base):
+        """مزوّد بيشتغل من غير مفتاح — جاهزيته من إعدادات الأدمن مش من المفتاح."""
+
+        requires_key = False
+
+        def ready(self):
+            return provider_enabled(self.name)
+
+    KeylessProvider.__name__ = "KeylessProvider"
+    mod.KeylessProvider = KeylessProvider
+
+    llm7 = KeylessProvider("llm7", "LLM7 (مجاني بلا مفتاح)",
+                           "https://api.llm7.io/v1/chat/completions",
+                           "mistral-Nemo-Instruct-2407", "LLM7_API_KEY")
+    mod.llm7 = llm7
+
+    if not any(getattr(p, "name", "") == "llm7" for p in extra):
+        extra.append(llm7)
+    try:
+        manager.providers[llm7.name] = llm7
+    except Exception:  # noqa: BLE001
+        pass
+
+    # يظهر في اللوحة: KNOWN_PROVIDERS في admin_panel + إعداد مقفول افتراضيًا
+    try:
+        import admin_panel  # noqa: PLC0415
+        known = tuple(getattr(admin_panel, "KNOWN_PROVIDERS", ()))
+        if "llm7" not in [n for n, _l in known]:
+            admin_panel.KNOWN_PROVIDERS = known + (("llm7", "LLM7 (مجاني بلا مفتاح)"),)
+        cfg = admin_panel._provider_config() or {}
+        if "llm7" not in cfg:
+            cfg["llm7"] = {"enabled": False, "model": "", "priority": 100}
+            admin_panel._kv_put("config:providers", __import__("json").dumps(cfg, ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if hasattr(mod, "load_provider_config"):
+            mod.load_provider_config()
+    except Exception:  # noqa: BLE001
+        pass
+
+    mod._llm7_patched = True
+    return True
 
 
 try:
