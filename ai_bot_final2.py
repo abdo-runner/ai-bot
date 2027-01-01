@@ -1878,6 +1878,18 @@ async def safe_delete(bot, chat_id: int, message_id: int) -> None:
     except TELEGRAM_ERRORS:
         pass
 _TYPING: dict = {}
+_LAST_ACTION: dict = {}
+
+
+async def _typing_send(bot, chat_id: int, action: str, interval: float) -> None:
+    """أكشن واحد بس لو عدّى وقت كافٍ من آخر أكشن لنفس الشات — مفيش تكرار."""
+    key = (int(chat_id), str(action))
+    now = time.time()
+    if now - float(_LAST_ACTION.get(key) or 0) < max(1.0, interval * 0.8):
+        return
+    _LAST_ACTION[key] = now
+    with suppress(Exception):
+        await bot.send_chat_action(chat_id=chat_id, action=action)
 
 
 @asynccontextmanager
@@ -1895,8 +1907,7 @@ async def typing_indicator(bot, chat_id: int, action: str = "typing", interval: 
     else:
         async def loop() -> None:
             while True:
-                with suppress(Exception):
-                    await bot.send_chat_action(chat_id=chat_id, action=action)
+                await _typing_send(bot, chat_id, action, interval)
                 await asyncio.sleep(interval)
         entry = {"task": asyncio.create_task(loop()), "n": 1}
         _TYPING[key] = entry
@@ -1913,10 +1924,7 @@ async def typing_indicator(bot, chat_id: int, action: str = "typing", interval: 
 
 async def typing_ping(bot, chat_id: int, action: str = "typing") -> None:
     """أكشن كتابة واحد — بس لو مفيش ثريد شغال أصلًا للشات ده."""
-    if (int(chat_id), str(action)) in _TYPING:
-        return
-    with suppress(Exception):
-        await bot.send_chat_action(chat_id=chat_id, action=action)
+    await _typing_send(bot, chat_id, action, 4.5)
 SEP = ":"
 def pack(*parts: Any) -> str:
     """ Builds callback data, max 64 bytes for Telegram limit."""
