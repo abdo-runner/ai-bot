@@ -2793,6 +2793,16 @@ def _video_worker(job_id: str, topic: str, do_send: bool = False,
     def _fail(message: str, detail: str = "", user_text: str = "") -> None:
         """مسار واحد للفشل: الذاكرة + سجل الجوبات + الداتابيز + إبلاغ المستخدم."""
         job.update(status="error", error=message)
+        # النقطة بترجع للمستخدم لو الفيديو فشل بعد الخصم
+        try:
+            uid = job.get("uid")
+            if uid and not job.get("_refunded"):
+                import points_core as _pc  # noqa: PLC0415
+                if _pc.refund(uid, "video", "video-failed"):
+                    job["_refunded"] = True
+                    log("video refund ok uid=%s" % uid)
+        except Exception as exc:  # noqa: BLE001
+            log("video refund failed: %s" % type(exc).__name__)
         _log_job("video", topic, "failed", detail or message)
         if jobs_db is not None:
             try:

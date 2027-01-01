@@ -3371,6 +3371,9 @@ async def brief_start(bot, message: Message, text: str) -> bool:
     try:
         if intent == "video":
             # الفيديو برّه العملية: رد فوري بالوقت، والتجهيز والرندر في الخلفية/على Actions
+            # النقاط بتتخصم قبل ما الجوب يبدأ — والفشل بيرجّعها (app._fail)
+            if not await points_gate_ids(bot, message.chat.id, message.from_user.id, "video", lang):
+                return True
             secs = 30
             _m = re.search(r"(\d{1,3})\s*(?:ثانية|ثانيه|ثانيهs|ث|sec|s\b)", low)
             if _m:
@@ -3385,6 +3388,11 @@ async def brief_start(bot, message: Message, text: str) -> bool:
             except Exception:  # noqa: BLE001
                 logger.exception("video request failed")
             if not line:
+                try:
+                    await asyncio.to_thread(points_api().refund, message.from_user.id,
+                                            "video", "video-not-started")
+                except Exception:  # noqa: BLE001
+                    logger.warning("video refund failed")
                 line = "مش قادر أبدأ الفيديو دلوقتي — جرّب تاني بعد شوية."
             await bot.send_message(message.chat.id, line)
             return True
