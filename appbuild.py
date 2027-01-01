@@ -220,6 +220,15 @@ def register(app) -> None:
             if a < 0 or b <= a:
                 a, b = out.find("<html"), out.rfind("</html>")
             if a < 0 or b <= a:
+                # الموديل ساعات يرجّع من نص الـhead أو من الـbody — بنلمّ اللي رجع كله
+                for _tag in ("<head", "<meta", "<body", "<div", "<section"):
+                    a = out.find(_tag)
+                    if a >= 0:
+                        break
+                b = out.rfind("</html>")
+                if b <= a:
+                    b = len(out) - 1
+            if a < 0:
                 try:
                     import app as _app  # noqa: PLC0415
                     _app.log("edit model unusable: %r" % out[:120])
@@ -227,6 +236,11 @@ def register(app) -> None:
                     pass
                 return jsonify(ok=False, error="مش عارف أعدّل الطلب ده — جرّب صيغة أوضح"), 502
             html_new = out[a:b + 7]
+            if "</html>" not in html_new:
+                if "<body" not in html_new:
+                    html_new = "<html dir=\"rtl\"><body>" + html_new + "</body></html>"
+                else:
+                    html_new = "<html dir=\"rtl\">" + html_new + "</html>"
         meta = dict(rec.get("meta") or {})
         meta["at"] = int(time.time())
         meta["edited"] = True
@@ -1821,7 +1835,11 @@ def _plain(fragment: str) -> str:
 EDIT_COLORS = (("وردي", "#e0729b"), ("بمبي", "#e0729b"), ("أحمر", "#c0392b"), ("احمر", "#c0392b"),
                 ("أخضر", "#0d7d76"), ("اخضر", "#0d7d76"), ("أزرق", "#2563eb"), ("ازرق", "#2563eb"),
                 ("بنفسجي", "#7c3aed"), ("برتقالي", "#f0a04b"), ("ذهبي", "#c9962b"),
-                ("أسود", "#111827"), ("اسود", "#111827"), ("تركواز", "#0ea5a5"))
+                ("أسود", "#111827"), ("اسود", "#111827"), ("تركواز", "#0ea5a5"),
+                ("زيتوني", "#556b2f"), ("موف", "#8b5cf6"), ("كحلي", "#1e293b"),
+                ("سماوي", "#0ea5e9"), ("لبني", "#60a5fa"), ("بيج", "#c8a97e"),
+                ("رمادي", "#6b7280"), ("أصفر", "#d4a017"), ("اصفر", "#d4a017"),
+                ("بني", "#8b5a2b"), ("نبيتي", "#7b1e3b"))
 
 
 def _quick_edit(page: str, ask: str) -> str:
