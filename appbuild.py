@@ -182,6 +182,14 @@ def register(app) -> None:
         resp.headers["X-Robots-Tag"] = "noindex"
         return resp
 
+    @app.route("/a/<slug>/img/<name>.png", methods=["GET"])
+    def _appbuild_img(slug, name):
+        from flask import send_file  # noqa: PLC0415
+        path = site_image(slug, name)
+        if not path:
+            return jsonify(ok=False), 404
+        return send_file(path, mimetype="image/png", max_age=86400)
+
     @app.route("/a/<slug>/preview.png", methods=["GET"])
     def _appbuild_preview(slug):
         from flask import send_file  # noqa: PLC0415
@@ -1666,23 +1674,29 @@ def build_site(spec: dict) -> str:
     esc = _html.escape
     body = ('<header class="top"><div class="logo">%s</div><div><h1>%s</h1><p>%s</p></div></header>'
             '<main class="wrap">' % (esc(spec.get("icon") or "◆"), esc(t), esc(spec.get("sub") or hero_sub)))
-    body += ('<div class="hero"><h1>%s</h1><p>%s</p>'
+    body += ('<div class="hero"><img src="/a/%s/img/hero.png" alt="%s" '
+             'style="width:100%%;max-height:260px;object-fit:cover;border-radius:16px;margin-bottom:14px">'
+             '<h1>%s</h1><p>%s</p>'
              '<button class="btn" data-scroll="#contact" style="max-width:280px;margin:14px auto 0">%s</button></div>'
-             % (esc(hero), esc(hero_sub), esc(cta)))
+             % (str(spec.get("slug") or ""), esc(hero), esc(hero), esc(hero_sub), esc(cta)))
     if feats:
         body += ('<section style="padding-top:26px"><h2>%s</h2><div class="grid3">%s</div></section>'
                  % (esc("ليه احنا" if ar else "Why us"),
                     "".join('<div class="card"><h3>%s</h3><p class="mut">%s</p></div>'
                             % (esc(a), esc(b)) for a, b in feats[:3])))
     if items:
+        _slug = str(spec.get("slug") or "")
         body += ('<section style="padding-top:26px"><h2>%s</h2><div class="grid3">%s</div></section>'
                  % (esc("الأسعار" if ar else "Prices"),
-                    "".join('<div class="card"><h3>%s</h3>'
+                    "".join('<div class="card"><img src="/a/%s/img/%d.png" alt="%s" '
+                            'style="width:100%%;height:150px;object-fit:cover;border-radius:12px;margin-bottom:10px">'
+                            '<h3>%s</h3>'
                             '<p style="font-size:22px;font-weight:900;color:var(--acc);margin:6px 0">%s %s</p>'
                             '<p class="mut">%s</p></div>'
-                            % (esc(i.get("name") or ""), esc(_ar_num(i.get("price")) if ar else str(i.get("price") or "")),
+                            % (_slug, _i, esc(i.get("name") or ""),
+                               esc(i.get("name") or ""), esc(_ar_num(i.get("price")) if ar else str(i.get("price") or "")),
                                esc("ج.م" if ar else "EGP"), esc(i.get("desc") or ""))
-                            for i in items[:3])))
+                            for _i, i in enumerate(items[:3]))))
     if about:
         body += ('<section style="padding-top:26px"><h2>%s</h2><div class="card"><p class="mut">%s</p></div></section>'
                  % (esc("عننا" if ar else "About"), esc(about)))
@@ -1748,6 +1762,65 @@ def _quick_edit(page: str, ask: str) -> str:
     return out if changed else ""
 
 
+def site_image(slug: str, name: str) -> str:
+    """صورة الموقع نفسها: تدرّج بلون الموقع + اسم العنصر. بتتخزن وتتستخدم تاني."""
+    safe = re.sub(r"[^a-z0-9]", "", (name or "img").lower())[:24] or "img"
+    out = os.path.join("/tmp", "siteimg_%s_%s.png" % (re.sub(r"[^a-z0-9]", "", slug.lower())[:24], safe))
+    if os.path.exists(out):
+        return out
+    rec = fetch(slug)
+    if not rec or rec is KV_DOWN:
+        return ""
+    page = rec.get("html") or ""
+    acc = (re.search(r"--acc:\s*(#[0-9a-fA-F]{3,8})", page) or [None, "#4f46e5"])[1]
+    label = ""
+    if safe != "hero":
+        try:
+            idx = int(safe)
+            names = [_plain(x) for x in re.findall(r"<h3[^>]*>(.*?)</h3>", page, re.S)]
+            label = names[idx] if idx < len(names) else ""
+        except Exception:  # noqa: BLE001
+            label = ""
+    else:
+        label = _plain((re.search(r"<h1[^>]*>(.*?)</h1>", page, re.S) or [None, ""])[1])
+    try:
+        from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return ""
+    def col(hexv: str):
+        h = hexv.lstrip("#")
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        try:
+            return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+        except Exception:  # noqa: BLE001
+            return (79, 70, 229)
+    base = col(acc)
+    W, H = 900, 520
+    img = Image.new("RGB", (W, H), base)
+    d = ImageDraw.Draw(img)
+    for y in range(H):  # تدرّج هادي من اللون لمكان أغمق
+        t = y / H
+        d.line([(0, y), (W, y)], fill=tuple(max(0, int(base[i] * (1 - 0.55 * t))) for i in range(3)))
+    for i in range(6):  # دوائر ناعمة عشان الصورة تبان مصممة مش لون سادة
+        r = 90 + i * 55
+        d.ellipse([W - r - 60, -r + 40, W + r - 60, r + 40],
+                  outline=tuple(min(255, c + 40) for c in base), width=3)
+    font_path = ""
+    for cand in ("/tmp/NotoNaskhArabic.ttf", "/app/NotoNaskhArabic.ttf"):
+        if os.path.exists(cand):
+            font_path = cand
+            break
+    if label and font_path:
+        try:
+            f = ImageFont.truetype(font_path, 44 if safe == "hero" else 34)
+            d.text((W - 40, H - 90), label[:38], font=f, fill=(255, 255, 255), anchor="ra")
+        except Exception:  # noqa: BLE001
+            pass
+    img.save(out, "PNG")
+    return out
+
+
 def preview_png(slug: str) -> str:
     """صورة معاينة من بيانات الموقع نفسه: الاسم + اللون + الهيرو + أول ٣ أقسام."""
     rec = fetch(slug)
@@ -1760,6 +1833,8 @@ def preview_png(slug: str) -> str:
     hero = _plain((re.search(r"<h1[^>]*>(.*?)</h1>", page, re.S) or [None, ""])[1]) or title
     acc = (re.search(r"--acc:\s*(#[0-9a-fA-F]{3,8})", page) or [None, "#4f46e5"])[1]
     subs = [_plain(x) for x in re.findall(r"<h3[^>]*>(.*?)</h3>", page, re.S)][:3]
+    prices = [_plain(x) for x in re.findall(r'font-size:22px[^>]*>(.*?)</p>', page, re.S)][:3]
+    subs = subs[:3]
     try:
         from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415
     except Exception:  # noqa: BLE001
@@ -1792,7 +1867,8 @@ def preview_png(slug: str) -> str:
             return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
         except Exception:  # noqa: BLE001
             return (79, 70, 229)
-    W, H = 900, 1100
+    W = 900
+    H = 300 + 56 * len(subs) + 62 * len(prices) + 170
     img = Image.new("RGB", (W, H), (12, 15, 30))
     d = ImageDraw.Draw(img)
     accent = col(acc)
@@ -1817,8 +1893,13 @@ def preview_png(slug: str) -> str:
         d.ellipse([W - 62, y + 12, W - 46, y + 28], fill=accent)
         d.text((W - 80, y), shape(s)[:56], font=font(28), fill=(235, 237, 245), anchor="ra")
         y += 56
-    y += 20
-    d.text((W - 50, H - 70), shape("معاينة — " + str(slug)), font=font(22),
+    if prices:
+        y += 18
+        for pr in prices:
+            d.text((W - 80, y), shape(pr)[:56], font=font(26), fill=accent, anchor="ra")
+            y += 46
+    y += 16
+    d.text((W - 50, H - 56), shape("معاينة — " + str(slug)), font=font(22),
            fill=(120, 126, 150), anchor="ra")
     out = os.path.join("/tmp", "preview_%s.png" % re.sub(r"[^a-z0-9]", "", slug.lower())[:24])
     img.save(out, "PNG")
