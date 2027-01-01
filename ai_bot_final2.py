@@ -1935,8 +1935,22 @@ def pack(*parts: Any) -> str:
 def unpack(data: str) -> list[str]:
     return data.split(SEP)
 def inline(rows: Iterable[Iterable[tuple[str, str] | tuple[str, str, str]]]) -> InlineKeyboardMarkup | None:
-    # زراير اتشالت بطلب من صاحب البوت — البوت كلام بس
-    return None
+    """يبني كيبورد inline حقيقي. (القديم كان بيرجّع None بتعليق قديم مش ساري —
+    عبدو طلب كل حاجة تبقى زرار، فالأزرار رجعت.)"""
+    markup = InlineKeyboardMarkup()
+    for row in rows:
+        buttons = []
+        for text, data, *style in row:
+            want = style[0] if style else None
+            if want:
+                try:
+                    buttons.append(InlineKeyboardButton(text=text, callback_data=data, style=want))
+                    continue
+                except TypeError:
+                    pass
+            buttons.append(InlineKeyboardButton(text=text, callback_data=data))
+        markup.row(*buttons)
+    return markup
 
 
 def _inline_unused(rows: Iterable[Iterable[tuple[str, str] | tuple[str, str, str]]]) -> InlineKeyboardMarkup:
