@@ -4233,6 +4233,39 @@ def history_command(bot: AsyncTeleBot) -> None:
             await bot.answer_callback_query(call.id, t("history.empty"), show_alert=True)
             return
         await bot.answer_callback_query(call.id, t("history.sent"))
+def stop_command(bot: AsyncTeleBot) -> None:
+    """‏/stop: إلغاء أي شغل شغال أو مستني — مسموح دايمًا حتى لو مش مشترك في القناة."""
+
+    @bot.message_handler(commands=["stop"])
+    async def _(message: Message) -> None:
+        uid = int(message.from_user.id) if message.from_user else 0
+        stopped = []
+        try:
+            if _img_pending_take(uid) is not None:
+                stopped.append("صورة")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if await brief_get(uid):
+                await brief_clear(uid)
+                stopped.append("طلب")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            import app as _app  # noqa: PLC0415
+            for job_id, job in list(getattr(_app, "VIDEO_QUEUE", {}).items()):
+                if int(job.get("uid") or 0) == uid and job.get("status") in ("queued", "running"):
+                    job["_cancelled"] = True
+                    job["status"] = "error"
+                    job["error"] = "اتلغى بأمر /stop"
+                    stopped.append("فيديو")
+        except Exception:  # noqa: BLE001
+            pass
+        text = ("تمام، وقفت اللي كان شغال ✅" if stopped
+                else "مفيش حاجة شغالة دلوقتي — أنا جاهز لما تحب.")
+        await bot.send_message(message.chat.id, text)
+
+
 def reset_command(bot: AsyncTeleBot) -> None:
     @bot.message_handler(commands=["reset"])
     async def _(message: Message) -> None:
@@ -7202,20 +7235,29 @@ def must_join_save(chans: list) -> bool:
 
 
 async def _joined_all(bot, uid: int):
-    """(اشترك في الكل؟، القنوات الناقصة)"""
+    """(اشترك في الكل؟، القنوات الناقصة، هل الفحص نفسه فشل؟)
+
+    فشل الفحص (شبكة/تليجرام) مش معناه إنه مش مشترك — بنقول له «تعذر التحقق» بدل ما نقفل عليه.
+    """
     chans = must_join_channels()
     if not chans:
-        return True, []
+        return True, [], False
     missing = []
+    unknown = False
     for ch in chans:
         try:
             m = await bot.get_chat_member(ch["id"], uid)
             st = str(getattr(m, "status", "") or "")
-            if st not in ("member", "administrator", "creator"):
-                missing.append(ch)
-        except Exception:  # noqa: BLE001
+            member_flag = bool(getattr(m, "is_member", False))
+            if st in ("member", "administrator", "creator"):
+                continue
+            if st == "restricted" and member_flag:
+                continue
             missing.append(ch)
-    return (not missing), missing
+        except Exception:  # noqa: BLE001
+            unknown = True
+            missing.append(ch)
+    return (not missing), missing, unknown
 
 
 _JOIN_CACHE: dict = {}
@@ -7224,7 +7266,7 @@ _JOIN_CACHE: dict = {}
 async def _join_check_bg(bot, uid: int, ttl: int = 600) -> None:
     """فحص الاشتراك في الخلفية — النتيجة بتتكاش، ومبتعطّلش أي رد."""
     try:
-        ok, missing = await _joined_all(bot, uid)
+        ok, missing, _unknown = await _joined_all(bot, uid)
         if len(_JOIN_CACHE) > 500:
             _JOIN_CACHE.clear()
         _JOIN_CACHE[uid] = (time.time(), ok, missing)
@@ -7338,10 +7380,11 @@ def join_gate_handler(bot: AsyncTeleBot) -> None:
             await bot.answer_callback_query(call.id)
             return
         uid = int(call.from_user.id)
+        unknown = False
         try:
-            ok, missing = await _joined_all(bot, uid)
+            ok, missing, unknown = await _joined_all(bot, uid)
         except Exception:  # noqa: BLE001
-            ok, missing = False, must_join_channels()
+            ok, missing, unknown = False, must_join_channels(), True
         if ok:
             await bot.answer_callback_query(call.id, "تمام ✅")
             chat_id = call.message.chat.id if call.message else uid
@@ -7352,7 +7395,11 @@ def join_gate_handler(bot: AsyncTeleBot) -> None:
             except Exception:  # noqa: BLE001
                 pass
             return
-        await bot.answer_callback_query(call.id, "لسه مش مشترك في القناة", show_alert=True)
+        await bot.answer_callback_query(
+            call.id,
+            "تعذر التحقق من اشتراكك حاليًا — حاول بعد قليل." if unknown
+            else "لسه مش مشترك في القناة",
+            show_alert=True)
         if call.message:
             try:
                 await bot.edit_message_reply_markup(
@@ -7832,6 +7879,7 @@ def register(bot: AsyncTeleBot) -> None:
     settings_command(bot)
     session_command(bot)
     history_command(bot)
+    stop_command(bot)
     reset_command(bot)
     language_command(bot)
     image_command(bot)
