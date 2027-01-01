@@ -1070,6 +1070,30 @@ def guess_intent(topic: str) -> str:
     return ""
 
 
+_BIZ_WORDS = ("كوافير", "حلاق", "مطعم", "كافيه", "كافي", "قهوة", "مشويات", "كشري", "حلويات",
+              "محل", "متجر", "بوتيك", "صيدلية", "عيادة", "معرض", "جيم", "مغسلة", "ورشة")
+_BIZ_FUNCTION = {"كوافير": "حجز مواعيد", "حلاق": "حجز مواعيد", "مطعم": "منيو وأسعار",
+                 "كافيه": "منيو وأسعار", "كافي": "منيو وأسعار", "قهوة": "منيو وأسعار",
+                 "مشويات": "منيو وأسعار", "كشري": "منيو وأسعار", "حلويات": "منيو وأسعار",
+                 "محل": "منتجات وأسعار", "متجر": "منتجات وأسعار", "بوتيك": "منتجات وأسعار",
+                 "صيدلية": "منتجات وأسعار", "عيادة": "حجز مواعيد", "معرض": "منتجات وأسعار",
+                 "جيم": "حجز مواعيد", "مغسلة": "حجز مواعيد", "ورشة": "حجز مواعيد"}
+
+
+def fix_title(spec: dict) -> dict:
+    """الاسم لازم يوصّف النشاط اللي المستخدم قاله — لو الموديل اخترع هوية مخالفة نستخدم اسم محايد."""
+    topic = (spec.get("topic") or "").lower()
+    biz = next((w for w in _BIZ_WORDS if w in topic), "")
+    if not biz:
+        return spec
+    title = str(spec.get("title") or "")
+    if biz in title:
+        return spec
+    spec["title"] = "%s — %s" % (biz, _BIZ_FUNCTION.get(biz, "موقع"))
+    _note("title fixed to match topic: %r" % spec["title"])
+    return spec
+
+
 def make_file(topic: str, fmt: str = "pdf"):
     """ملف جاهز (PDF/Word/Excel/PPT) من وصف الطلب — بيرجع (bytes, name) أو None."""
     if _fm is None or not (topic or "").strip():
@@ -2333,11 +2357,18 @@ async def flow_go(bot, chat_id: int, uid: int, intent: str, values: dict,
         await bot.send_chat_action(chat_id=chat_id, action="typing")
     except Exception:  # noqa: BLE001
         pass
+    _t_enrich = time.time()
     try:
         spec = await enrich(spec)
     except Exception:  # noqa: BLE001
         pass
+    _enrich_ms = int((time.time() - _t_enrich) * 1000)
+    spec = fix_title(spec)
+    _note("flow timing: enrich=%dms" % _enrich_ms)
+    _t_build = time.time()
     html_text, meta = build(spec)
+    _build_ms = int((time.time() - _t_build) * 1000)
+    _note("flow timing: build=%dms" % _build_ms)
     # بوابة جودة في مسار البوت كمان: محاولة تانية لو المخرج ضعيف
     _issues = quality_issues(spec, html_text)
     if _issues:
@@ -2355,10 +2386,13 @@ async def flow_go(bot, chat_id: int, uid: int, intent: str, values: dict,
         except Exception as _exc:  # noqa: BLE001
             _note("flow retry failed: %s" % type(_exc).__name__)
     stored = False
+    _t_store = time.time()
     try:
         stored = await publish(spec["slug"], html_text, meta)
     except Exception:  # noqa: BLE001
         stored = False
+    _note("flow timing: store=%dms total=%dms" % (int((time.time() - _t_store) * 1000),
+                                                  int((time.time() - _t_enrich) * 1000)))
     url = "%s/a/%s" % (base_url(), spec["slug"])
     label = ("افتح الموقع" if intent == "website" else "افتح التطبيق") if lang != "en" else (
         "Open the site" if intent == "website" else "Open the app")
