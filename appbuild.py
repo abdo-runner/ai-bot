@@ -1070,6 +1070,18 @@ def guess_intent(topic: str) -> str:
     return ""
 
 
+def make_file(topic: str, fmt: str = "pdf"):
+    """ملف جاهز (PDF/Word/Excel/PPT) من وصف الطلب — بيرجع (bytes, name) أو None."""
+    if _fm is None or not (topic or "").strip():
+        return None
+    fmt = fmt if fmt in ("pdf", "docx", "xlsx", "pptx") else "pdf"
+    try:
+        return _fm.make(fmt, file_spec_from_topic(topic, fmt))
+    except Exception as exc:  # noqa: BLE001
+        _note("make_file failed: %s: %s" % (type(exc).__name__, str(exc)[:120]))
+        return None
+
+
 def make_spec(intent: str, values: dict, topic: str, ui_lang: str = "ar") -> dict:
     lang = (values.get("lang") or ("en" if ui_lang == "en" else "ar")).lower()
     if lang not in ("ar", "en", "both"):
