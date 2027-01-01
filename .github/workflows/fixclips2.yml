@@ -1,0 +1,57 @@
+name: fixclips2
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "unused"
+        required: false
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: server sends motion clips
+        run: |
+          python3 - <<'PATCHEOF'
+          import io
+
+          p = "app.py"
+          s = io.open(p, encoding="utf-8").read()
+
+          old_manifest = '                   style=job.get("style"), scenes=job.get("scenes") or [], images=[])'
+          new_manifest = ('                   style=job.get("style"), scenes=job.get("scenes") or [], images=[],\n'
+                          '                   clips=job.get("clips") or [])')
+          assert old_manifest in s, "manifest anchor missing"
+          s = s.replace(old_manifest, new_manifest, 1)
+
+          anchor = "    job = VIDEO_QUEUE.get(job_id) or {}\n"
+          assert anchor in s, "job anchor missing"
+          clips_block = (
+              "    # كليبات متحركة حقيقية من BigModel — المشاهد بتتولّد على السيرفر والـrunner بيركّب بس\n"
+              "    clips = []\n"
+              "    try:\n"
+              "        import videobig  # noqa: PLC0415\n"
+              "        plan = await asyncio.to_thread(videobig.plan_urls, topic, seconds, style or \"\", None, True, \"\")\n"
+              "        if plan.get(\"ok\"):\n"
+              "            clips = list(plan.get(\"clips\") or [])\n"
+              "            log(\"video clips: %d/%d in %ss\" % (len(clips), plan.get(\"shots\") or 0, plan.get(\"elapsed\")))\n"
+              "        else:\n"
+              "            log(\"video clips failed: %s\" % str(plan.get(\"error\"))[:120])\n"
+              "    except Exception as exc:  # noqa: BLE001\n"
+              "        log(\"video clips error: %s: %s\" % (type(exc).__name__, str(exc)[:140]))\n")
+          s = s.replace(anchor, clips_block + anchor, 1)
+
+          old_update = '                "chat_id": chat_id, "uid": uid})'
+          new_update = '                "clips": clips,\n                "chat_id": chat_id, "uid": uid})'
+          assert old_update in s, "update anchor missing"
+          s = s.replace(old_update, new_update, 1)
+          io.open(p, "w", encoding="utf-8").write(s)
+          print("patched")
+          PATCHEOF
+          python3 -m py_compile app.py && echo COMPILE_OK
+          git config user.name "zakai-bot"
+          git config user.email "bot@zakai.local"
+          git commit -am "video: server generates six motion clips and exposes them in the manifest" || echo nothing
+          git push
