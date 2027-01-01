@@ -2284,9 +2284,9 @@ def build(spec: dict) -> tuple[str, dict]:
 START_AR = "تمام — ببني «%s» دلوقتي. دقيقة واحدة وابعتهولك."
 START_EN = "On it — building “%s” now. Give me a minute and I'll send it."
 DONE_AR = ("✅ *%s* جاهز وشغّال.\n\nافتحه من هنا:\n%s\n\n"
-           "بيتحفظ لوحده على جهازك، ويفتح على الموبايل والكمبيوتر زي أي موقع.")
+           "البيانات بتتحفظ على السيرفر — تفتحه من أي جهاز وتلاقي نفس الحاجات.")
 DONE_EN = ("✅ *%s* is ready and working.\n\nOpen it here:\n%s\n\n"
-           "It saves on your device and opens on phone and desktop like any site.")
+           "Data is saved on the server — open it from any device and it's all there.")
 EDIT_AR = "لو عايز تعدّل حاجة — الشكل أو الشاشات أو المحتوى — قوللي وأنا أعدّله على طول."
 EDIT_EN = "Want anything changed — look, screens or content? Say the word and I'll update it."
 
