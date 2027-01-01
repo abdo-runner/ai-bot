@@ -4968,6 +4968,77 @@ def api_selftest_cb():
                    events=_sim_read(0))
 
 
+@app.get("/api/selftest/sayvoice")
+@require_api_key
+def api_selftest_sayvoice():
+    """يبعت فويس حقيقي بصوت البوت الحالي (Fish) — ?chat=&text=&style=&model="""
+    import io as _io
+    import urllib.request as _ur
+    bot = _holder.get("bot")
+    loop = _holder.get("loop")
+    ai = _holder.get("ai")
+    if bot is None or loop is None or ai is None:
+        return jsonify(ok=False, error="not ready"), 503
+    text = (request.args.get("text") or "").strip()
+    if not text:
+        return jsonify(ok=False, error="اكتب text"), 400
+    try:
+        chat_id = int(request.args.get("chat") or 0)
+    except Exception:  # noqa: BLE001
+        chat_id = 0
+    style = (request.args.get("style") or "").strip()
+    model = (request.args.get("model") or "s2.1-pro-free").strip()
+    voice = getattr(ai, "FEMALE_VOICE_DEFAULT", "")
+    key = ""
+    try:
+        key = ai._fish_tts_key()
+    except Exception:  # noqa: BLE001
+        key = ""
+    if not key:
+        return jsonify(ok=False, error="مفتاح Fish مش موجود"), 503
+    body = {"text": text, "format": "mp3", "language": "ar", "normalize": True}
+    if voice:
+        body["reference_id"] = voice
+    if style:
+        body["style"] = style
+    info = {"ok": False, "voice": voice, "model": model, "style": style,
+            "text_len": len(text), "http": 0, "bytes": 0, "method": ""}
+    audio = b""
+    for attempt in ([body, {k: v for k, v in body.items() if k != "style"}] if style else [body]):
+        req = _ur.Request("https://api.fish.audio/v1/tts",
+                          data=json.dumps(attempt).encode(),
+                          headers={"Authorization": "Bearer " + key,
+                                   "Content-Type": "application/json",
+                                   "model": model})
+        try:
+            with _ur.urlopen(req, timeout=120) as resp:
+                blob = resp.read()
+                info["http"] = resp.status
+        except Exception as exc:  # noqa: BLE001
+            info["http"] = getattr(exc, "code", 0) or 0
+            info["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:160])
+            continue
+        if len(blob) > 2000:
+            audio = blob
+            info["method"] = "fish+style" if "style" in attempt else "fish"
+            break
+    info["bytes"] = len(audio)
+    if not audio:
+        return jsonify(**info), 502
+    if chat_id:
+        try:
+            from telebot.types import InputFile  # noqa: PLC0415
+            msg = _bot_call(bot.send_voice, chat_id,
+                            InputFile(_io.BytesIO(audio), "zakai.mp3"))
+            info["message_id"] = getattr(msg, "message_id", None)
+            info["chat_id"] = chat_id
+        except Exception as exc:  # noqa: BLE001
+            info["send_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:160])
+            return jsonify(**info), 502
+    info["ok"] = True
+    return jsonify(**info)
+
+
 @app.get("/api/selftest/say/events")
 @require_api_key
 def api_selftest_say_events():
