@@ -25,6 +25,7 @@ import json
 import re
 import secrets
 import urllib.parse
+import urllib.error
 import urllib.request
 import hmac
 import signal
@@ -5069,6 +5070,40 @@ def api_selftest_dispatch():
                             "name": getattr((h or {}).get("function"), "__name__", "")})
     return jsonify(ok=True, total_handlers=len(getattr(bot, "message_handlers", []) or []),
                    matches=matches)
+
+
+@app.get("/api/selftest/dispatch")
+@require_api_key
+def api_selftest_dispatch():
+    """هل التوكن بيشتغل للـdispatch؟ بيرجّع كود GitHub الحرفي."""
+    wf = (request.args.get("wf") or "render.yml").strip()
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    repo = os.environ.get("GITHUB_REPO", "").strip()
+    branch = os.environ.get("GITHUB_BRANCH", "main").strip() or "main"
+    if not token or not repo:
+        return jsonify(ok=False, code=0, error="missing env",
+                       has_token=bool(token), has_repo=bool(repo), repo=repo)
+    url = "https://api.github.com/repos/%s/actions/workflows/%s/dispatches" % (repo, wf)
+    body = json.dumps({"ref": branch, "inputs": {"job_id": "selftest-%d" % int(time.time())}}).encode()
+    req = urllib.request.Request(url, data=body, headers={
+        "Accept": "application/vnd.github+json",
+        "Authorization": "Bearer " + token,
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Content-Type": "application/json",
+        "User-Agent": "ai-bot-selftest",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            return jsonify(ok=True, code=resp.status, repo=repo, workflow=wf, branch=branch)
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode()[:300]
+        except Exception:  # noqa: BLE001
+            pass
+        return jsonify(ok=False, code=exc.code, repo=repo, workflow=wf, branch=branch, error=detail)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, code=0, repo=repo, workflow=wf, error="%s: %s" % (type(exc).__name__, str(exc)[:200]))
 
 
 @app.get("/api/selftest/probe")
