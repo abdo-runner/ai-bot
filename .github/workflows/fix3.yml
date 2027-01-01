@@ -1,0 +1,108 @@
+name: fix3
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "unused"
+        required: false
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: payments and users list fixes
+        run: |
+          python3 - <<'PATCHEOF'
+          import io
+
+          def edit(path, pairs):
+              s = io.open(path, encoding="utf-8").read()
+              for old, new in pairs:
+                  assert old in s, "anchor missing in %s: %s" % (path, old[:60])
+                  s = s.replace(old, new, 1)
+              io.open(path, "w", encoding="utf-8").write(s)
+
+          # 1) commerce: helper for the latest pending payment of a user
+          edit("commerce.py", [
+              ("def attach_photo(payment_id: int, photo_file_id: str | None = None,",
+               '''def latest_pending(email: str) -> dict | None:
+              """آخر دفعة معلّقة لنفس الحساب — عشان صورة التحويل تروح على الدفعة الصح بسعرها."""
+              conn = _db()
+              if conn is None:
+                  return None
+              rows = accounts._rows(
+                  conn,
+                  "SELECT id, amount_usd, currency, points FROM payments"
+                  " WHERE email = ? AND status = 'pending' ORDER BY id DESC LIMIT 1", (email,))
+              return rows[0] if rows else None
+
+
+          def attach_photo(payment_id: int, photo_file_id: str | None = None,'''),
+          ])
+
+          # 2) bot: photo attaches to the real pending payment; never create a 2$ / 0-point row
+          old_photo = '''        pid = commerce.request_payment(email, message.from_user.id, amount_usd=2,
+                                                 method=(enabled[0] if enabled else ""),
+                                                 sender_ref=caption, photo_file_id=file_id)
+                  if not pid:
+                      await bot.send_message(message.chat.id, "مقدرتش أسجّل الطلب، جرّب تاني بعد شوية.")
+                      return'''
+          new_photo = '''        pending = commerce.latest_pending(email)
+                  if not pending:
+                      await bot.send_message(
+                          message.chat.id,
+                          "مفيش طلب شحن مفتوح لحسابك. اختار الباقة الأول من «اشحن نقاط»، "
+                          "وبعدها ابعت صورة التحويل — كده المبلغ والنقاط بيبقوا مضبوطين.")
+                      return
+                  pid = int(pending.get("id") or 0)
+                  commerce.attach_photo(pid, photo_file_id=file_id, sender_ref=caption)
+                  if not pid:
+                      await bot.send_message(message.chat.id, "مقدرتش أسجّل الطلب، جرّب تاني بعد شوية.")
+                      return'''
+          edit("ai_bot.py", [(old_photo, new_photo)])
+
+          # 3) admin panel: no silent except on the users query
+          edit("admin_panel.py", [
+              ('''        try:
+                      wallets = _rows("SELECT tg_id, balance FROM point_wallets"
+                                      " ORDER BY balance DESC, tg_id ASC LIMIT 200")
+                  except Exception:  # noqa: BLE001
+                      wallets = []''',
+               '''        try:
+                      wallets = _rows("SELECT tg_id, balance FROM point_wallets"
+                                      " ORDER BY balance DESC, tg_id ASC LIMIT 200")
+                  except Exception as exc:  # noqa: BLE001
+                      return jsonify(ok=False, users=[],
+                                     error="قراءة المستخدمين فشلت: %s: %s"
+                                           % (type(exc).__name__, str(exc)[:160])), 500'''),
+          ])
+
+          # 4) admin link for measurement, behind the service key
+          endpoint = '''
+
+          @app.get("/api/selftest/adminlink")
+          @require_api_key
+          def api_selftest_adminlink():
+              """لينك دخول اللوحة للقياس — محمي بمفتاح الخدمة فقط."""
+              try:
+                  import admin_panel  # noqa: PLC0415
+                  return jsonify(ok=True, link=admin_panel.admin_link())
+              except Exception as exc:  # noqa: BLE001
+                  return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, str(exc)[:160]))
+
+          '''
+          a = io.open("app.py", encoding="utf-8").read()
+          anchor = '@app.get("/api/video/manifest")'
+          assert anchor in a, "app anchor missing"
+          a = a.replace(anchor, endpoint.strip("\n") + "\n\n\n" + anchor, 1)
+          io.open("app.py", "w", encoding="utf-8").write(a)
+          print("patched")
+          PATCHEOF
+          python3 -m py_compile app.py ai_bot.py commerce.py admin_panel.py && echo COMPILE_OK
+          git config user.name "zakai-bot"
+          git config user.email "bot@zakai.local"
+          git add app.py ai_bot.py commerce.py admin_panel.py
+          git commit -am "payments: attach the receipt to the real pending payment, surface user-list errors, admin link probe" || echo nothing
+          git push
