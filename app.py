@@ -5187,7 +5187,9 @@ async def video_prepare(job_id: str, topic: str, seconds: int, style: str,
                 "اكتب ٦ مشاهد لفيديو رأسي %d ثانية عن: %s\n"
                 "الستايل المطلوب: %s\n"
                 'رجّع JSON بس: {"scenes":[{"text":"سطر عربي قصير (٥ كلمات)","img":"english photo prompt, 10 words"}]}\n'
-                "قواعد: كل مشهد مختلف بصريًا، نص عربي فصيح قصير، ممنوع أي شرح خارج JSON."
+                "قواعد صارمة: كل مشهد لازم يكون لقطة ملموسة فيها عنصر من الموضوع نفسه (مكوّن أو فعل أو لحظة)، "
+                "والـimg يوصف بالإنجليزي: (الموضوع + الفعل + حركة الكاميرا) في ١٢–١٨ كلمة، "
+                "وكل مشهد مختلف بصريًا عن التاني، ونص عربي فصيح قصير، وممنوع أي شرح خارج JSON."
                 % (seconds, topic, style or "سينمائي واقعي"))
             reply = await asyncio.wait_for(mgr.chat([{"role": "user", "content": prompt}], cap=900),
                                           timeout=45)
@@ -5218,7 +5220,10 @@ async def video_prepare(job_id: str, topic: str, seconds: int, style: str,
     clips = []
     try:
         import videobig  # noqa: PLC0415
-        plan = await asyncio.to_thread(videobig.plan_urls, topic, seconds, style or "", None, True, "")
+        _prompts = [str((sc or {}).get("img") or "").strip() for sc in scenes]
+        _prompts = [x for x in _prompts if x]
+        plan = await asyncio.to_thread(videobig.plan_urls, topic, seconds, style or "",
+                                       None, True, "", _prompts, "1080x1920")
         if plan.get("ok"):
             clips = list(plan.get("clips") or [])
             log("video clips: %d/%d in %ss" % (len(clips), plan.get("shots") or 0, plan.get("elapsed")))

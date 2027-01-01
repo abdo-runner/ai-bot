@@ -54,9 +54,9 @@ def _req(method: str, path: str, body: dict | None = None, timeout: int = 90) ->
         return 0, {"error": f"{type(exc).__name__}: {exc}"}
 
 
-def _submit(prompt: str) -> str:
+def _submit(prompt: str, size: str = "") -> str:
     body = {"model": MODEL, "prompt": prompt, "quality": "speed",
-            "with_audio": False, "size": SIZE, "fps": FPS}
+            "with_audio": False, "size": (size or SIZE), "fps": FPS}
     for attempt in range(4):
         status, res = _req("POST", "/videos/generations", body)
         if status == 200:
@@ -339,7 +339,8 @@ def _plan(topic: str, count: int, style: str, say,
     return prompts, captions, title
 
 def plan_urls(topic: str, seconds: int = 10, style: str = "", say=None,
-              translate: bool = True, scene_en: str = "") -> dict:
+              translate: bool = True, scene_en: str = "", prompts=None,
+              size: str = "") -> dict:
     """بيسجّل لقطات مختلفة على المزوّد بالتوازي، بيرجّع روابط + الوقت المتوقع.
 
     - لقطة لكل ٥ ثواني (٣٠ ث = ٦ لقطات).
@@ -353,6 +354,12 @@ def plan_urls(topic: str, seconds: int = 10, style: str = "", say=None,
     count = max(1, min(8, int(round(seconds / SHOT_SECONDS))))
     prompts, captions, title = _plan(topic, count, style, say, translate=translate,
                                      scene_en=scene_en)
+    given = [str(x).strip() for x in (prompts or []) if str(x).strip()]
+    if given:
+        count = max(1, min(8, len(given)))
+        prompts = [g[:400] for g in given[:count]]
+        captions = (captions + [topic] * count)[:count]
+        logger.info("big prompts from the bot scenes: %d", len(prompts))
     started = time.time()
     logger.info("big plan: %d shots for %ds", len(prompts), seconds)
 
@@ -364,7 +371,7 @@ def plan_urls(topic: str, seconds: int = 10, style: str = "", say=None,
         with lock:
             for attempt in range(2):
                 try:
-                    task_id = _submit(prompt if attempt == 0 else _vary(prompt))
+                    task_id = _submit(prompt if attempt == 0 else _vary(prompt), size)
                     with submit_lock:
                         tasks.append(task_id)
                     logger.info("big submit ok task=%s (%d)", task_id, len(tasks))
