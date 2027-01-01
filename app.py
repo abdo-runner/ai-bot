@@ -4615,11 +4615,19 @@ def _is_sim_chat(chat) -> bool:
 
 def _make_sim_wrapper(name: str, orig):
     async def wrapper(*args, **kwargs):
+        # لما الغلاف يتحط على الكلاس أو على النسخة، أول وسيط هو self — بنشيله
+        a = list(args)
+        self_arg = None
+        if a and not isinstance(a[0], (int, str)) and hasattr(a[0], "token"):
+            self_arg = a.pop(0)
+        args = tuple(a)
         chat = kwargs.get("chat_id")
         if chat is None and args:
             # edit_message_text(text, chat_id, message_id) — الشات هو الوسيط التاني مش الأول
             chat = args[1] if (name == "edit_message_text" and len(args) > 1) else args[0]
         if not _is_sim_chat(chat):
+            if self_arg is not None:
+                return await orig(self_arg, *args, **kwargs)
             return await orig(*args, **kwargs)
         rec = {"at": _now_ms(), "kind": name}
         if name in ("send_message", "edit_message_text"):
