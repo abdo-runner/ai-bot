@@ -30,18 +30,22 @@ POINTS_KEYS = ("cost_image", "cost_video", "cost_file", "cost_app", "cost_channe
                "cost_channel_daily_bonus", "daily", "welcome", "daily_cap", "referral_points",
                "free_video_day", "trial_hours", "low_at", "cap_video_day", "cap_app_day")
 
-SYSTEM_PROMPT = """أنت مساعد بيعدّل بوت تليجرام اسمه «ذكية». بتفهم طلب المدير بالعربي وترجّعه JSON بس.
+SYSTEM_PROMPT = """أنت مساعد بيعدّل بوت تليجرام اسمه «ذكية». بتفهم طلب المدير بالعربي وترجّع ٥ سطور بس، كل سطر "اسم: قيمة".
 
 المسموح بس:
-1) kind="text": تغيير نص بيظهر للمستخدم. key = مفتاح النص (زي start.welcome أو help.title)، value = النص الجديد كامل.
-2) kind="points": تغيير رقم من أرقام النقاط/التكلفة. key = واحد من: %s. value = رقم صحيح.
-3) kind="answer": لو الطلب مش واضح أو محتاج كود. question = سؤال واحد قصير، أو توضيح إن ده محتاج كود ووصفه.
-4) kind="code": لو التغيير محتاج تعديل كود فعلي. summary = إيه اللي هيتغير، impact = أثره على المستخدم.
+- text: تغيير نص بيظهر للمستخدم. key = مفتاح النص (زي start.welcome)، value = النص الجديد كامل.
+- points: تغيير رقم من أرقام النقاط/التكلفة. key = واحد من: %s. value = رقم صحيح.
+- code: لو التغيير محتاج تعديل كود. summary = إيه اللي هيتغير، impact = أثره على المستخدم.
+- answer: لو الطلب مش واضح. question = سؤال واحد قصير.
 
-أرجع JSON واحد فقط بالمفاتيح: kind, key, value, summary, impact, question.
-اكتب الأرقام إنجليزي (1,2,3) مش عربي، وممنوع أي كلام خارج الـJSON.
-ممنوع أي حاجة عن التوكنات أو مفاتيح الدفع أو كلمات السر.
-لو الطلب مش واضح: kind="answer" واسأل سؤال واحد بس.
+الشكل بالظبط (٥ سطور، مفيش أي كلام تاني):
+kind: text
+key: start.welcome
+value: أهلا بيك في ذكية
+summary: تغيير رسالة الترحيب
+impact: كل مستخدم جديد هيشوف النص الجديد
+
+الأرقام إنجليزي (1,2,3). لو مش متأكد استخدم kind: answer واسأل سؤال واحد.
 """ % ", ".join(POINTS_KEYS)
 
 
@@ -71,8 +75,33 @@ def _norm(value):
     return value
 
 
+def _parse_lines(raw: str) -> dict:
+    """بيقرا صيغة السطور "اسم: قيمة" اللي بنطلبها من الموديل."""
+    out = {}
+    for line in (raw or "").splitlines():
+        line = line.strip().lstrip("-*• ").strip()
+        if not line or ":" not in line:
+            continue
+        name, _, value = line.partition(":")
+        name = name.strip().lower()
+        if name in ("kind", "key", "value", "summary", "impact", "question"):
+            out[name] = value.strip()
+    if not out.get("kind"):
+        return {}
+    kind = str(out.get("kind") or "").strip().lower()
+    if kind not in ("text", "points", "code", "answer"):
+        return {}
+    return {"kind": kind, "key": str(out.get("key") or "").strip()[:120],
+            "value": _norm(out.get("value")), "summary": str(out.get("summary") or "")[:600],
+            "impact": str(out.get("impact") or "")[:600],
+            "question": str(out.get("question") or "")[:400]}
+
+
 def _parse(raw: str) -> dict:
-    """بيستخرج JSON من رد الموديل، وبيرجع خطة آمنة لو مش عارف."""
+    """بيقرا رد الموديل: سطور أولًا، وبعدها JSON لو الشكل مختلف."""
+    lined = _parse_lines(raw)
+    if lined:
+        return lined
     text = (raw or "").strip()
     start = text.find("{")
     end = text.rfind("}")
@@ -81,8 +110,8 @@ def _parse(raw: str) -> dict:
     try:
         data = json.loads(text[start:end + 1])
     except Exception:  # noqa: BLE001
-        return {"kind": "answer", "question": "مش فاهم الطلب كافية — اكتبه بصيغة أوضح؟"}
-    kind = str(data.get("kind") or "answer").strip()
+        return {"kind": "answer", "question": "مش فاهم الطلب كفاية — اكتبه بصيغة أوضح؟"}
+    kind = str(data.get("kind") or "answer").strip().lower()
     plan = {"kind": kind,
             "key": str(data.get("key") or "").strip()[:120],
             "value": _norm(data.get("value")),
@@ -164,7 +193,8 @@ def plan(request: str, ask) -> dict:
                         "مقترح", data.get("question") or ""))
         rows = accounts._rows(conn, "SELECT id FROM botedit_log ORDER BY id DESC LIMIT 1")
         plan_id = int(rows[0]["id"]) if rows else 0
-    return {"ok": True, "id": plan_id, "kind": kind, "key": data.get("key") or "",
+    return {"ok": True, "raw": (raw or "")[:400], "id": plan_id, "kind": kind,
+            "key": data.get("key") or "",
             "before": before, "after": data.get("value"),
             "summary": data.get("summary") or "", "impact": data.get("impact") or "",
             "question": data.get("question") or "",
