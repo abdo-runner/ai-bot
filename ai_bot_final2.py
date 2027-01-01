@@ -6680,9 +6680,21 @@ def card_text(row: dict, who: str = "", photo_note: str = "") -> str:
     method = _CARD_LABELS.get(row.get("method") or "", row.get("method") or "—")
     ref = (row.get("sender_ref") or "").strip() or "—"
     amount = row.get("currency") or ""
+    points = int(row.get("points") or 0)
+    package = ""
+    try:
+        import points_core as _pts  # noqa: PLC0415
+        for item in _pts.topup_options():
+            if int(item.get("points") or 0) == points:
+                package = str(item.get("name") or "")
+                break
+    except Exception:  # noqa: BLE001
+        package = ""
+    points_line = ("🎯 %s نقطة" % points) + ((" — باقة " + package) if package else "")
     body = (f"طلب دفع #{row.get('id')}\n"
             f"👤 {who or '—'}\n"
             f"💵 {float(row.get('amount_usd') or 0):g} {amount}\n"
+            f"{points_line}\n"
             f"🏦 {method}\n"
             f"🔖 المُحوِّل: {ref}\n\n"
             "مفيش أي حاجة بتتفتح غير لما تدوس قبول.")
