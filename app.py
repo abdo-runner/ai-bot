@@ -1075,10 +1075,14 @@ def _show_site_fast_path(bot, ai, msg: dict) -> bool:
     except Exception:  # noqa: BLE001
         slug = ""
     if not slug:
-        asyncio.run_coroutine_threadsafe(
-            bot.send_message(chat.get("id"), "لسه مبنيتش حاجة — قوللي عايز إيه وأنا أعمله."),
-            loop).result(timeout=30)
+        try:
+            asyncio.run_coroutine_threadsafe(
+                bot.send_message(chat.get("id"), "لسه مبنيتش حاجة — قوللي عايز إيه وأنا أعمله."),
+                loop).result(timeout=30)
+        except Exception as _exc:  # noqa: BLE001
+            app.logger.error("show preview: no-slug send failed: %s", type(_exc).__name__)
         return True
+    app.logger.info("show preview: uid=%s slug=%r", uid, slug)
     path = ""
     try:
         import appbuild as _ab  # noqa: PLC0415
@@ -1086,9 +1090,12 @@ def _show_site_fast_path(bot, ai, msg: dict) -> bool:
     except Exception as exc:  # noqa: BLE001
         app.logger.error("show preview failed: %s: %s", type(exc).__name__, str(exc)[:120])
     if not path:
-        asyncio.run_coroutine_threadsafe(
-            bot.send_message(chat.get("id"), "مش قادر أطلع صورته دلوقتي — جرّب تاني بعد شوية."),
-            loop).result(timeout=30)
+        try:
+            asyncio.run_coroutine_threadsafe(
+                bot.send_message(chat.get("id"), "مش قادر أطلع صورته دلوقتي — جرّب تاني بعد شوية."),
+                loop).result(timeout=30)
+        except Exception as _exc:  # noqa: BLE001
+            app.logger.error("show preview: fail-note send failed: %s", type(_exc).__name__)
         return True
     try:
         from telebot.types import InputFile  # noqa: PLC0415
