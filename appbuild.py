@@ -1827,6 +1827,24 @@ def site_image(slug: str, name: str) -> str:
                        % (re.sub(r"[^a-z0-9]", "", slug.lower())[:24], safe))
     if os.path.exists(out) and os.path.getsize(out) > 5000:
         return out
+    # مش موجودة على الديسك (ريستارت)؟ نجيبها من القاعدة
+    try:
+        import asyncio as _aio  # noqa: PLC0415
+        import app as _app  # noqa: PLC0415
+        import ai_bot as _ai  # noqa: PLC0415
+        _loop = (_app._holder or {}).get("loop")
+        if _loop is not None:
+            _b64 = _aio.run_coroutine_threadsafe(
+                _ai.KeyValue.get("builtimg:%s:%s" % (slug, safe)), _loop).result(timeout=30)
+            if isinstance(_b64, str) and len(_b64) > 2000:
+                import base64 as _b64mod  # noqa: PLC0415
+                with open(out, "wb") as fh:
+                    fh.write(_b64mod.b64decode(_b64))
+                if os.path.getsize(out) > 5000:
+                    _note("site image from KV: %s/%s" % (slug, safe))
+                    return out
+    except Exception as _exc:  # noqa: BLE001
+        _note("site image KV read failed %s/%s: %s" % (slug, safe, type(_exc).__name__))
     rec = fetch(slug)
     if not rec or rec is KV_DOWN:
         return ""
@@ -1855,6 +1873,31 @@ def site_image(slug: str, name: str) -> str:
             return ""
         with open(out, "wb") as fh:
             fh.write(raw)
+        # نسخة صغيرة في القاعدة عشان الصورة تفضل بعد أي ريستارت
+        try:
+            from PIL import Image as _I2  # noqa: PLC0415
+            import io as _io  # noqa: PLC0415
+            import base64 as _b64mod  # noqa: PLC0415
+            im = _I2.open(out).convert("RGB")
+            im.thumbnail((768, 768))
+            buf = _io.BytesIO()
+            im.save(buf, "JPEG", quality=82, optimize=True)
+            data = buf.getvalue()
+            if 5000 < len(data) < 400000:
+                with open(out, "wb") as fh:
+                    fh.write(data)
+                import asyncio as _aio  # noqa: PLC0415
+                import app as _app  # noqa: PLC0415
+                import ai_bot as _ai  # noqa: PLC0415
+                _loop = (_app._holder or {}).get("loop")
+                if _loop is not None:
+                    _aio.run_coroutine_threadsafe(
+                        _ai.KeyValue.put("builtimg:%s:%s" % (slug, safe),
+                                         _b64mod.b64encode(data).decode()),
+                        _loop).result(timeout=30)
+                    _note("site image stored in KV: %s/%s %d bytes" % (slug, safe, len(data)))
+        except Exception as _exc:  # noqa: BLE001
+            _note("site image KV write failed: %s: %s" % (type(_exc).__name__, str(_exc)[:100]))
         return out
     except Exception as exc:  # noqa: BLE001
         _note("site image failed %s/%s: %s: %s" % (slug, safe, type(exc).__name__, str(exc)[:120]))
