@@ -1,0 +1,112 @@
+name: fixi2v
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "unused"
+        required: false
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: image to video probe
+        run: |
+          python3 - <<'PATCHEOF'
+          import io
+
+          def edit(path, pairs):
+              s = io.open(path, encoding="utf-8").read()
+              for old, new in pairs:
+                  assert old in s, "anchor missing in %s: %s" % (path, old[:50])
+                  s = s.replace(old, new, 1)
+              io.open(path, "w", encoding="utf-8").write(s)
+
+          edit("videobig.py", [
+              ("def _submit(prompt: str, size: str = \"\") -> str:",
+               "def _submit(prompt: str, size: str = \"\", image_url: str = \"\") -> str:"),
+              ("            \"with_audio\": False, \"size\": (size or SIZE), \"fps\": FPS}",
+               "            \"with_audio\": False, \"size\": (size or SIZE), \"fps\": FPS}\n    if image_url:\n        body[\"image_url\"] = image_url"),
+              ("def shot(prompt: str, out: str, deadline_seconds: float = 420) -> str:",
+               "def shot(prompt: str, out: str, deadline_seconds: float = 420, image_url: str = \"\") -> str:"),
+              ("        task_id = _submit(prompt)\n        logger.info(\"big submit ok task=%s\", task_id)",
+               "        task_id = _submit(prompt, \"\", image_url)\n        logger.info(\"big submit ok task=%s image=%s\", task_id, bool(image_url))"),
+          ])
+
+          endpoint = """
+
+          I2V = {}
+
+
+          @app.get("/api/selftest/i2v")
+          @require_api_key
+          def api_selftest_i2v():
+              prompt = (request.args.get("prompt") or
+                        "a white ceramic cup of dark coffee on a wooden table, morning light").strip()
+              motion = (request.args.get("motion") or "steam rising slowly, camera slowly pushes in").strip()
+              if I2V.get("running"):
+                  return jsonify(ok=False, error="busy", state=dict(I2V))
+              I2V.clear()
+              I2V.update({"running": True, "started": int(time.time()), "prompt": prompt, "motion": motion})
+
+              def work():
+                  try:
+                      import videobig  # noqa: PLC0415
+                      import ai_bot  # noqa: PLC0415
+                      ai = _holder.get("ai")
+                      loop = _holder.get("loop")
+                      if ai is None or loop is None:
+                          raise RuntimeError("bot not ready")
+                      t0 = time.time()
+                      raw = asyncio.run_coroutine_threadsafe(
+                          ai_bot.generate_image(prompt, width=1080, height=1920), loop).result(timeout=150)
+                      data = raw if isinstance(raw, (bytes, bytearray)) else bytes(raw)
+                      img_path = os.path.join(tempfile.gettempdir(), "i2v_first.jpg")
+                      with open(img_path, "wb") as fh:
+                          fh.write(data)
+                      VIDEO_IMG_FILES[("i2v", 0)] = img_path
+                      I2V["image_bytes"] = len(data)
+                      I2V["image_seconds"] = round(time.time() - t0, 1)
+                      base = (os.environ.get("PUBLIC_URL") or "https://ai-bot-xxif.onrender.com").rstrip("/")
+                      img_url = "%s/api/video/img/i2v/0.jpg" % base
+                      I2V["image_url"] = img_url
+                      t1 = time.time()
+                      out = os.path.join(tempfile.gettempdir(), "i2v_clip.mp4")
+                      path = videobig.shot(motion, out, deadline_seconds=300, image_url=img_url)
+                      VIDEO_FILES["i2v"] = path
+                      I2V["clip_bytes"] = os.path.getsize(path)
+                      I2V["clip_seconds"] = round(time.time() - t1, 1)
+                      I2V["clip_url"] = "/api/video/file/i2v.mp4"
+                      I2V["ok"] = True
+                  except Exception as exc:  # noqa: BLE001
+                      I2V["ok"] = False
+                      I2V["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:220])
+                  finally:
+                      I2V["running"] = False
+
+              threading.Thread(target=work, daemon=True).start()
+              return jsonify(ok=True, started=True, state=dict(I2V))
+
+
+          @app.get("/api/selftest/i2v/status")
+          @require_api_key
+          def api_selftest_i2v_status():
+              return jsonify(state=dict(I2V))
+
+          """
+
+          a = io.open("app.py", encoding="utf-8").read()
+          anchor = '@app.get("/api/video/manifest")'
+          assert anchor in a, "manifest anchor missing"
+          a = a.replace(anchor, endpoint.strip("\n") + "\n\n\n" + anchor, 1)
+          io.open("app.py", "w", encoding="utf-8").write(a)
+          print("patched")
+          PATCHEOF
+          python3 -m py_compile videobig.py app.py && echo COMPILE_OK
+          git config user.name "zakai-bot"
+          git config user.email "bot@zakai.local"
+          git add videobig.py app.py
+          git commit -am "video: image-to-video probe endpoint on bigmodel" || echo nothing
+          git push
