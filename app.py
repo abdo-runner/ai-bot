@@ -5126,12 +5126,9 @@ def api_video_manifest():
     job = VIDEO_QUEUE.get((request.args.get("id") or "").strip())
     if not job:
         return jsonify(ok=False, error="no such job"), 404
-    base = (os.environ.get("PUBLIC_URL") or "https://ai-bot-xxif.onrender.com").rstrip("/")
-    job_id = request.args.get("id")
+    # الـrunner بيولّد الصور بنفسه: السيرفر بيبعت نص بس (مفيش صور ولا بايتات)
     return jsonify(ok=True, topic=job.get("topic"), seconds=job.get("seconds"),
-                   style=job.get("style"), scenes=job.get("scenes") or [],
-                   images=["%s/api/video/img/%s/%d.jpg" % (base, job_id, i)
-                           for i in range(len(job.get("scenes") or []))])
+                   style=job.get("style"), scenes=job.get("scenes") or [], images=[])
 
 
 @app.post("/api/video/upload")
@@ -5221,33 +5218,7 @@ async def video_prepare(job_id: str, topic: str, seconds: int, style: str,
                 "scenes": [{"text": sc.get("text") or ""} for sc in scenes],
                 "chat_id": chat_id, "uid": uid})
     VIDEO_QUEUE[job_id] = job
-    # صور المشاهد: بنستخدم مولّد الصور الموجود وب نخزنها في القاعدة
-    try:
-        ai = _holder.get("ai")
-        loop = _holder.get("loop")
-        for idx, sc in enumerate(scenes):
-            prompt = str(sc.get("img") or topic)[:160]
-            raw_img = None
-            for _try in range(2):  # صورة واحدة تفشل ما توقفش الطلب كله
-                try:
-                    raw_img = await ai_bot.generate_image(prompt, width=1080, height=1920)
-                except Exception as exc:  # noqa: BLE001
-                    log("video image %d try %d failed: %s" % (idx + 1, _try + 1, type(exc).__name__))
-                    raw_img = None
-                if raw_img:
-                    break
-                await asyncio.sleep(2)
-            if not raw_img:
-                continue
-            data = raw_img if isinstance(raw_img, (bytes, bytearray)) else bytes(raw_img)
-            # على الديسك مش في القاعدة: الصور كبيرة (٦٠٠ كيلو) والقاعدة بتبطّأ/تقطع
-            path = os.path.join(tempfile.gettempdir(), "vimg_%s_%d.jpg" % (job_id, idx))
-            with open(path, "wb") as fh:
-                fh.write(data)
-            VIDEO_IMG_FILES[(job_id, idx)] = path
-            log("video image %d/%d: %d bytes" % (idx + 1, len(scenes), len(data)))
-    except Exception as exc:  # noqa: BLE001
-        log("video images failed: %s: %s" % (type(exc).__name__, str(exc)[:120]))
+    # الصور بتتولد على الـrunner — السيرفر بيبعت نص المشاهد بس
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     repo = os.environ.get("GITHUB_REPO", "").strip()
     branch = os.environ.get("GITHUB_BRANCH", "main").strip() or "main"
