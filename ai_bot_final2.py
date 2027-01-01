@@ -8907,12 +8907,18 @@ def extra_features(bot: AsyncTeleBot) -> None:
     @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("rc:"))
     async def _rc(call: CallbackQuery) -> None:
         logger.info("EXTRA-CB %s uid=%s", (call.data or ""), getattr(call.from_user, "id", 0))
+        try:
+            from urllib.parse import unquote as _unq  # noqa: PLC0415
+            _data = _unq(call.data or "")
+        except Exception:  # noqa: BLE001
+            _data = call.data or ""
         if call.from_user is None:
             await bot.answer_callback_query(call.id)
             return
         user = await get_user(call.from_user)
         uid = int(call.from_user.id)
-        action = (call.data or "")[3:]
+        _data = locals().get("_data") or (call.data or "")
+        action = _data[3:]
         last_q = (await ChatSetting.fetch(uid, "rc:prompt") or "").strip()
         last_a = (await ChatSetting.fetch(uid, "rc:answer") or "").strip()
         if action == "menu":
@@ -8980,12 +8986,22 @@ def extra_features(bot: AsyncTeleBot) -> None:
     @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("vc:"))
     async def _vc(call: CallbackQuery) -> None:
         logger.info("EXTRA-CB %s uid=%s", (call.data or ""), getattr(call.from_user, "id", 0))
+        try:
+            from urllib.parse import unquote as _unq  # noqa: PLC0415
+            _data = _unq(call.data or "")
+        except Exception:  # noqa: BLE001
+            _data = call.data or ""
+        try:
+            await ChatSetting.put(int(call.from_user.id), "voice:dbg", "top|%s" % _data)
+        except Exception:  # noqa: BLE001
+            pass
         if call.from_user is None:
             await bot.answer_callback_query(call.id)
             return
         uid = int(call.from_user.id)
         user = await get_user(call.from_user)
-        action = (call.data or "")[3:]
+        _data = locals().get("_data") or (call.data or "")
+        action = _data[3:]
         if action == "close":
             await bot.answer_callback_query(call.id)
             await _edit_kw(bot, "تم.", chat_id=call.message.chat.id,
@@ -9066,10 +9082,16 @@ def extra_features(bot: AsyncTeleBot) -> None:
     @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("tw:"))
     async def _tw(call: CallbackQuery) -> None:
         logger.info("EXTRA-CB %s uid=%s", (call.data or ""), getattr(call.from_user, "id", 0))
+        try:
+            from urllib.parse import unquote as _unq  # noqa: PLC0415
+            _data = _unq(call.data or "")
+        except Exception:  # noqa: BLE001
+            _data = call.data or ""
         if call.from_user is None or not is_unlimited(int(call.from_user.id)):
             await bot.answer_callback_query(call.id, "ده لصاحب البوت بس", show_alert=True)
             return
-        action = (call.data or "")[3:]
+        _data = locals().get("_data") or (call.data or "")
+        action = _data[3:]
         raw = await KeyValue.fetch("tweaks:active") or "[]"
         try:
             ids = json.loads(raw)
@@ -9159,13 +9181,19 @@ def extra_features(bot: AsyncTeleBot) -> None:
     @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("tk:"))
     async def _tk(call: CallbackQuery) -> None:
         logger.info("EXTRA-CB %s uid=%s", (call.data or ""), getattr(call.from_user, "id", 0))
+        try:
+            from urllib.parse import unquote as _unq  # noqa: PLC0415
+            _data = _unq(call.data or "")
+        except Exception:  # noqa: BLE001
+            _data = call.data or ""
         if call.from_user is None:
             await bot.answer_callback_query(call.id)
             return
         if not is_unlimited(int(call.from_user.id)):
             await bot.answer_callback_query(call.id, "ده لصاحب البوت بس", show_alert=True)
             return
-        action = (call.data or "")[3:]
+        _data = locals().get("_data") or (call.data or "")
+        action = _data[3:]
         if action == "list":
             items = await _tickets_load()
             open_count = len([i for i in items if i.get("status") == "open"])
