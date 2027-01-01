@@ -241,6 +241,13 @@ def register(app) -> None:
                     html_new = "<html dir=\"rtl\"><body>" + html_new + "</body></html>"
                 else:
                     html_new = "<html dir=\"rtl\">" + html_new + "</html>"
+        # حماية: ممنوع نستبدل صفحة كاملة بجزء أصغر — الصفحة الشغالة تفضل زي ما هي
+        _old_len = len(rec.get("html") or "")
+        _new_len = len(html_new or "")
+        if (not html_new or _new_len < max(1200, int(_old_len * 0.55))
+                or not re.search(r"<h[12][\s>]", html_new)):
+            _note("edit rejected: shrank %d -> %d" % (_old_len, _new_len))
+            return jsonify(ok=False, error="مش عارف أعدّل الطلب ده — جرّب صيغة أوضح"), 502
         meta = dict(rec.get("meta") or {})
         meta["at"] = int(time.time())
         meta["edited"] = True
