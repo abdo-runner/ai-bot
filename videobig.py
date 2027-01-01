@@ -55,7 +55,8 @@ def _req(method: str, path: str, body: dict | None = None, timeout: int = 90) ->
 
 
 def _submit(prompt: str, size: str = "") -> str:
-    body = {"model": MODEL, "prompt": prompt, "quality": "speed",
+    body = {"model": MODEL, "prompt": prompt,
+            "quality": os.environ.get("BM_QUALITY", "quality"),
             "with_audio": False, "size": (size or SIZE), "fps": FPS}
     for attempt in range(4):
         status, res = _req("POST", "/videos/generations", body)

@@ -4973,8 +4973,10 @@ def api_selftest_bigmodel():
         started = time.time()
         try:
             path = videobig.shot(prompt, os.path.join(work, "t0.mp4"), deadline_seconds=300)
+            VIDEO_FILES["bmtest"] = path
             out["shot"] = {"file": os.path.basename(path), "bytes": os.path.getsize(path),
-                           "seconds": round(time.time() - started, 1)}
+                           "seconds": round(time.time() - started, 1),
+                           "url": "/api/video/file/bmtest.mp4"}
         except Exception as exc:  # noqa: BLE001
             out["shot_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:300])
             out["shot_seconds"] = round(time.time() - started, 1)
