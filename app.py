@@ -1078,7 +1078,14 @@ def _edit_fast_path(bot, ai, msg: dict) -> bool:
     except Exception:  # noqa: BLE001
         slug = ""
     if not slug:
-        return False
+        try:
+            asyncio.run_coroutine_threadsafe(
+                bot.send_message(chat.get("id"),
+                                 "لسه مبنيتش حاجة أعدّلها — قوللي عايز إيه وأنا أعمله."),
+                loop).result(timeout=30)
+        except Exception as _exc:  # noqa: BLE001
+            app.logger.error("edit fast path: no-slug send failed: %s", type(_exc).__name__)
+        return True
     try:
         import appbuild as _ab  # noqa: PLC0415
         ok, note, size = _ab.apply_edit(str(slug), text)
