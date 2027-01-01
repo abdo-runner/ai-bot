@@ -1,0 +1,38 @@
+name: fixvideo
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "unused"
+        required: false
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: patch scene prompts
+        run: |
+          python3 - <<'PY'
+          import io
+          a = io.open("app.py", encoding="utf-8").read()
+          old = '"scenes": [{"text": sc.get("text") or ""} for sc in scenes],'
+          new = '"scenes": [{"text": sc.get("text") or "", "img": sc.get("img") or ""} for sc in scenes],'
+          assert old in a, "app pattern missing"
+          a = a.replace(old, new, 1)
+          io.open("app.py", "w", encoding="utf-8").write(a)
+
+          v = io.open("video_job.py", encoding="utf-8").read()
+          oldv = 'prompts = [str((sc or {}).get("img") or "").strip() for sc in (manifest.get("scenes") or [])]'
+          newv = 'prompts = [str((sc or {}).get("img") or (sc or {}).get("text") or "").strip() for sc in (manifest.get("scenes") or [])]'
+          assert oldv in v, "video_job pattern missing"
+          v = v.replace(oldv, newv, 1)
+          v = v.replace('if prompts and not manifest.get("images"):', 'if any(prompts) and not manifest.get("images"):', 1)
+          io.open("video_job.py", "w", encoding="utf-8").write(v)
+          print("patched")
+          PY
+          git config user.name "zakai-bot"
+          git config user.email "bot@zakai.local"
+          git commit -am "video: send scene image prompts to the runner and fall back to scene text" || echo nothing
+          git push
