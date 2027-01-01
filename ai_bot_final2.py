@@ -4254,7 +4254,8 @@ def stop_command(bot: AsyncTeleBot) -> None:
         try:
             import app as _app  # noqa: PLC0415
             for job_id, job in list(getattr(_app, "VIDEO_QUEUE", {}).items()):
-                if int(job.get("uid") or 0) == uid and job.get("status") in ("queued", "running"):
+                if int(job.get("uid") or 0) == uid and job.get("status") not in (
+                        "done", "ready", "error", "finished"):
                     job["_cancelled"] = True
                     job["status"] = "error"
                     job["error"] = "اتلغى بأمر /stop"

@@ -4780,6 +4780,30 @@ def api_selftest_say():
                    chat_id=uid, installed=SIM["installed"], events=_sim_read(0))
 
 
+@app.get("/api/selftest/mustjoin")
+@require_api_key
+def api_selftest_mustjoin():
+    """ضبط قنوات الاشتراك الإجباري للفحص: ?set=-100123:اسم  أو ?clear=1"""
+    bot = _holder.get("bot")
+    if bot is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    ai = _holder.get("ai")
+    if request.args.get("clear"):
+        ok = ai.must_join_save([])
+        return jsonify(ok=bool(ok), channels=[])
+    raw = (request.args.get("set") or "").strip()
+    chans = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        cid, _, title = part.partition(":")
+        chans.append({"id": cid.strip(), "title": title.strip() or cid.strip(),
+                      "handle": ""})
+    ok = ai.must_join_save(chans) if chans else False
+    return jsonify(ok=bool(ok), channels=ai.must_join_channels())
+
+
 @app.get("/api/selftest/adminchats")
 @require_api_key
 def api_selftest_adminchats():
