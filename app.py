@@ -5204,6 +5204,9 @@ async def video_prepare(job_id: str, topic: str, seconds: int, style: str,
                     scenes = [{"text": a, "img": b} for a, b in pairs][:6]
     except Exception as exc:  # noqa: BLE001
         log("video scenes failed: %s: %s" % (type(exc).__name__, str(exc)[:120]))
+    log("video scenes: %d first_text=%s first_img=%s" % (
+        len(scenes), ((scenes[0].get("text") or "")[:40] if scenes else ""),
+        ((scenes[0].get("img") or "")[:70] if scenes else "")))
     if len(scenes) < 6:
         # مشاهد مختلفة بالقالب — مش نفس اللقطة ٦ مرات
         base_txt = (topic or "فيديو").strip()
