@@ -1,0 +1,132 @@
+name: fixclips
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "unused"
+        required: false
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: add clips receiver
+        run: |
+          cat > video_clips.py <<'MODEOF'
+          """تركيب فيديو من كليبات متحركة: تنزيل + concat من غير إعادة ترميز."""
+          import json
+          import os
+          import subprocess
+          import urllib.request
+
+
+          def _log(*parts):
+              print(*parts, flush=True)
+
+
+          def _download(url: str, path: str) -> int:
+              req = urllib.request.Request(url, headers={"User-Agent": "zakai-video/1.0"})
+              with urllib.request.urlopen(req, timeout=300) as resp, open(path, "wb") as fh:
+                  while True:
+                      chunk = resp.read(1 << 16)
+                      if not chunk:
+                          break
+                      fh.write(chunk)
+              return os.path.getsize(path)
+
+
+          def _probe(path: str):
+              out = subprocess.run(
+                  ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                   "stream=codec_name,width,height", "-of", "json", path],
+                  capture_output=True, text=True)
+              try:
+                  return json.loads(out.stdout)["streams"][0]
+              except Exception:
+                  return None
+
+
+          def _duration(path: str) -> str:
+              return subprocess.run(
+                  ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                  capture_output=True, text=True).stdout.strip()
+
+
+          def build(clips, out_path: str = "/tmp/zakai_video.mp4"):
+              os.makedirs("/tmp/clips", exist_ok=True)
+              paths = []
+              for i, url in enumerate(clips):
+                  p = "/tmp/clips/c%d.mp4" % i
+                  try:
+                      size = _download(url, p)
+                  except Exception as exc:  # noqa: BLE001
+                      _log("clip %d download failed:" % (i + 1), type(exc).__name__, str(exc)[:120])
+                      return None
+                  info = _probe(p)
+                  if not info:
+                      _log("clip %d is not a video:" % (i + 1), size, "bytes")
+                      return None
+                  _log("clip %d:" % (i + 1), size, "bytes", info.get("codec_name"),
+                       info.get("width"), "x", info.get("height"), _duration(p), "s")
+                  paths.append((p, info))
+              if not paths:
+                  return None
+              first = paths[0][1]
+              key = (first.get("codec_name"), first.get("width"), first.get("height"))
+              for p, info in paths[1:]:
+                  if (info.get("codec_name"), info.get("width"), info.get("height")) != key:
+                      _log("clip mismatch:", p, info)
+                      return None
+              lst = "/tmp/clips/list.txt"
+              with open(lst, "w") as fh:
+                  for p, _ in paths:
+                      fh.write("file '%s'\n" % p)
+              res = subprocess.run(
+                  ["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst,
+                   "-c", "copy", "-movflags", "+faststart", out_path],
+                  capture_output=True, text=True)
+              if res.returncode != 0:
+                  _log("concat failed:", (res.stderr or "")[:200])
+                  return None
+              if not os.path.exists(out_path) or os.path.getsize(out_path) < 50000:
+                  _log("concat output too small")
+                  return None
+              _log("concat ok:", os.path.getsize(out_path), "bytes", _duration(out_path), "s",
+                   len(paths), "clips")
+              return out_path
+          MODEOF
+
+          python3 - <<'PATCHEOF'
+          import io
+          p = "video_job.py"
+          s = io.open(p, encoding="utf-8").read()
+          if "video_clips" in s:
+              print("already patched")
+              raise SystemExit(0)
+          anchor = "    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))"
+          block = (
+              "    clips = manifest.get(\"clips\") or []\n"
+              "    if clips:\n"
+              "        import video_clips  # noqa: PLC0415\n"
+              "        out = video_clips.build(clips)\n"
+              "        if not out:\n"
+              "            return 1\n"
+              "        try:\n"
+              "            log(\"upload:\", _upload(out, JOB))\n"
+              "        except Exception as exc:  # noqa: BLE001\n"
+              "            log(\"upload failed:\", type(exc).__name__, str(exc)[:160])\n"
+              "            return 1\n"
+              "        return 0\n")
+          assert anchor in s, "anchor missing"
+          s = s.replace(anchor, block + anchor, 1)
+          io.open(p, "w", encoding="utf-8").write(s)
+          print("patched")
+          PATCHEOF
+          python3 -m py_compile video_clips.py video_job.py && echo COMPILE_OK
+          git config user.name "zakai-bot"
+          git config user.email "bot@zakai.local"
+          git add video_clips.py video_job.py
+          git commit -am "video: concat ready-made motion clips without re-encoding" || echo nothing
+          git push
