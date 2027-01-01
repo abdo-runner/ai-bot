@@ -313,3 +313,43 @@ def undo(plan_id: int) -> dict:
     accounts._exec(conn, "UPDATE botedit_log SET status = 'اتلغى', note = ? WHERE id = ?",
                    ("رجعت القيمة القديمة", int(plan_id)))
     return {"ok": True, "key": key, "restored": before}
+
+
+def manual_plan(kind: str, key: str, value) -> dict:
+    """خطة يدوية من نماذج جاهزة في اللوحة — من غير أي موديل، فمضمونة."""
+    kind = str(kind or "").strip()
+    key = str(key or "").strip()[:120]
+    if kind not in ("text", "points"):
+        return {"ok": False, "error": "النوع لازم text أو points"}
+    if not key:
+        return {"ok": False, "error": "المفتاح ناقص"}
+    if _blocked(key + " " + str(value)):
+        return {"ok": False, "error": "التغيير ده بيلمس بيانات حساسة — ممنوع"}
+    if kind == "points":
+        if key not in POINTS_KEYS:
+            return {"ok": False, "error": "المفتاح مش من أرقام النقاط: " + key}
+        try:
+            value = int(float(_norm(str(value)).replace(",", ".")))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "القيمة لازم رقم صحيح"}
+    before = _current_value(kind, key)
+    conn = _db()
+    plan_id = 0
+    if conn is not None:
+        accounts._exec(conn,
+                       "INSERT INTO botedit_log (at, request, kind, target, before_value,"
+                       " after_value, summary, impact, status, note)"
+                       " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                       (_now(), "نموذج جاهز: %s = %s" % (key, value), kind, key,
+                        "" if before is None else str(before), str(value),
+                        "تعديل يدوي من اللوحة", "", "مقترح", ""))
+        rows = accounts._rows(conn, "SELECT id FROM botedit_log ORDER BY id DESC LIMIT 1")
+        plan_id = int(rows[0]["id"]) if rows else 0
+    return {"ok": True, "id": plan_id, "kind": kind, "key": key,
+            "before": before, "after": value, "can_apply": True,
+            "needs_confirm": kind == "points", "needs_deploy": False,
+            "summary": "تعديل يدوي", "impact": "", "question": ""}
+
+
+def points_keys() -> list:
+    return list(POINTS_KEYS)

@@ -497,7 +497,15 @@ img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px s
 <div id="castList"></div></section>
 
 <section id="edit"><h2>تعديل البوت بالكلام</h2>
-<div class="card mut">اكتب طلبك بالعربي (زي «غيّر رسالة الترحيب» أو «خلي سعر الصورة ٢ نقطة»). هجهّز تغيير مقترح وأعرضه قبل/بعد — مفيش أي تطبيق غير لما تدوس «طبّق».</div>
+<div class="card"><h2>نماذج جاهزة (مضمونة)</h2>
+<div class="row"><select id="manKind" onchange="manPaint()" style="flex:0 0 200px">
+ <option value="text">تغيير نص</option><option value="points">تغيير رقم نقاط</option></select>
+ <input id="manKey" placeholder="المفتاح (زي start.welcome أو cost_image)" style="flex:1">
+ <input id="manVal" placeholder="القيمة الجديدة" style="flex:1">
+ <button class="act pri" onclick="manPlan()">اعرض قبل/بعد</button></div>
+<div class="mut" style="margin-top:6px">مفاتيح النقاط المتاحة: <span id="manKeys">—</span></div>
+<div id="manBox"></div><pre id="manOut">—</pre></div>
+<div class="card mut">أو اكتب طلبك بالعربي (زي «غيّر رسالة الترحيب» أو «خلي سعر الصورة ٢ نقطة»). هجهّز تغيير مقترح وأعرضه قبل/بعد — مفيش أي تطبيق غير لما تدوس «طبّق».</div>
 <div class="card"><textarea id="beReq" placeholder="اكتب طلبك هنا…"></textarea>
 <div class="row" style="margin-top:10px"><button class="act pri" onclick="bePlan()">اقترح التغيير</button>
 <button class="act" onclick="beHistory()">تاريخ التعديلات</button></div>
@@ -591,12 +599,29 @@ async function savePoints(){try{const body={};
 }catch(e){document.getElementById('ptOut').textContent=e.message}}
 
 let BE_PLAN=null;
+async function manKeys(){try{const d=await api('/admin/api/botedit/keys');
+ document.getElementById('manKeys').textContent=(d.points_keys||[]).join(' · ');
+}catch(e){}}
+async function manPlan(){const kind=document.getElementById('manKind').value;
+ const key=(document.getElementById('manKey').value||'').trim();
+ const value=document.getElementById('manVal').value;
+ if(!key){document.getElementById('manOut').textContent='اكتب المفتاح';return}
+ try{const d=await api('/admin/api/botedit/manual',{method:'POST',
+  body:JSON.stringify({kind:kind,key:key,value:value})});
+  BE_PLAN=d;let html='<div class="card"><h2>الاقتراح #'+d.id+'</h2>'+_beDiff(d.before,d.after)+
+   '<div class="row" style="margin-top:8px"><button class="act ok" onclick="beApply('+d.id+','+(d.needs_confirm?'true':'false')+')">طبّق</button>'+
+   (d.needs_confirm?'<span class="pill warn">تغيير في أسعار النقاط — تأكيد منفصل</span>':'')+'</div></div>';
+  document.getElementById('manBox').innerHTML=html;
+  document.getElementById('manOut').textContent='جاهز للمراجعة';
+ }catch(e){document.getElementById('manOut').textContent=e.message}}
+function manPaint(){const k=document.getElementById('manKind').value;
+ document.getElementById('manKey').placeholder=(k==='points')?'cost_image':'start.welcome'}
 function _beDiff(before,after){return '<div class="row" style="gap:10px;margin:6px 0">'+
  '<div style="flex:1;background:#2a1418;border:1px solid #4a2028;border-radius:10px;padding:10px">'+
  '<div class="mut">قبل</div><div>'+esc(before==null?'(مفيش — جديد)':before)+'</div></div>'+
  '<div style="flex:1;background:#12251d;border:1px solid #1f4a37;border-radius:10px;padding:10px">'+
  '<div class="mut">بعد</div><div>'+esc(after==null?'(يتشال)':after)+'</div></div></div>'}
-async function loadEdit(){beHistory()}
+async function loadEdit(){beHistory();manKeys()}
 async function bePlan(){const q=(document.getElementById('beReq').value||'').trim();
  if(!q){document.getElementById('beOut').textContent='اكتب طلبك الأول';return}
  document.getElementById('beOut').textContent='بفهم الطلب وأجهّز الاقتراح…';BE_PLAN=null;
@@ -934,6 +959,8 @@ def register(app) -> None:
         payload = request.get_json(silent=True) or {}
         request_text = str(payload.get("request") or "")[:800]
 
+        errors: list = []
+
         def ask(messages):
             # موديل لغوي عادي بس — مش مسار البوت الكامل (اللي بيروح لبحث/أخبار)
             def factory(ai):
@@ -941,20 +968,40 @@ def register(app) -> None:
                     for name in ("gemini", "gemini2", "openrouter"):
                         provider = getattr(ai, name, None)
                         if provider is None:
+                            errors.append(name + ":مش موجود")
                             continue
                         try:
                             res = await provider.chat(messages)
-                        except Exception:  # noqa: BLE001
+                        except Exception as exc:  # noqa: BLE001
+                            errors.append("%s: %s" % (name, type(exc).__name__))
                             continue
                         text = getattr(res, "text", "") or ""
                         if text.strip():
                             return text
+                        errors.append(name + ": رد فاضي")
                     return ""
                 return go()
             return _run(factory, timeout=60)
 
         out = botedit.plan(request_text, ask)
+        if not (out.get("raw") or "").strip() and errors:
+            out["raw"] = " | ".join(errors)[:400]
         log_action("botedit_plan", request_text[:120])
+        return jsonify(**out), (200 if out.get("ok") else 400)
+
+    @app.get("/admin/api/botedit/keys")
+    @require_admin
+    def admin_botedit_keys():
+        import botedit  # noqa: PLC0415
+        return jsonify(ok=True, points_keys=botedit.points_keys())
+
+    @app.post("/admin/api/botedit/manual")
+    @require_admin
+    def admin_botedit_manual():
+        import botedit  # noqa: PLC0415
+        payload = request.get_json(silent=True) or {}
+        out = botedit.manual_plan(payload.get("kind"), payload.get("key"), payload.get("value"))
+        log_action("botedit_manual", str(payload.get("key"))[:80])
         return jsonify(**out), (200 if out.get("ok") else 400)
 
     @app.post("/admin/api/botedit/apply")
