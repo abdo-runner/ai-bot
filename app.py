@@ -45,6 +45,7 @@ import onboard_boot  # noqa: E402  (يسجّل صفحات الأونبوردنج
 import appbuild  # noqa: E402  — صفحات التطبيقات المولّدة /a/<slug>
 import videomake  # noqa: E402  — ملفات الفيديو /v/<name>
 
+from werkzeug.exceptions import HTTPException  # noqa: E402
 from flask import (Flask, abort, jsonify, request, send_file, redirect, session,
                    render_template_string, Response)
 
@@ -5070,6 +5071,181 @@ def api_selftest_dispatch():
                             "name": getattr((h or {}).get("function"), "__name__", "")})
     return jsonify(ok=True, total_handlers=len(getattr(bot, "message_handlers", []) or []),
                    matches=matches)
+
+
+# ------------------------------------------------------------------ video jobs
+VIDEO_QUEUE: dict = {}
+
+
+def _video_key_ok() -> bool:
+    if not API_KEY:
+        return True
+    supplied = (request.args.get("key") or request.headers.get("X-API-Key") or "").strip()
+    return supplied == API_KEY
+
+
+@app.get("/api/video/img/<job>/<int:idx>.jpg")
+def api_video_img(job: str, idx: int):
+    """صورة مشهد للـrunner — متخزنة في القاعدة وقت تجهيز الطلب."""
+    try:
+        import asyncio  # noqa: PLC0415
+        import base64  # noqa: PLC0415
+        ai = _holder.get("ai")
+        loop = _holder.get("loop")
+        if ai is None or loop is None:
+            abort(503)
+        raw = asyncio.run_coroutine_threadsafe(
+            ai.KeyValue.fetch("videoimg:%s:%d" % (job, idx)), loop).result(timeout=20)
+        if not raw:
+            abort(404)
+        data = base64.b64decode(raw if isinstance(raw, str) else raw.decode())
+        return Response(data, mimetype="image/jpeg")
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001
+        log("video img failed: %s" % type(sys.exc_info()[1]).__name__)
+        abort(404)
+
+
+@app.get("/api/video/manifest")
+def api_video_manifest():
+    if not _video_key_ok():
+        abort(401)
+    job = VIDEO_QUEUE.get((request.args.get("id") or "").strip())
+    if not job:
+        return jsonify(ok=False, error="no such job"), 404
+    base = (os.environ.get("PUBLIC_URL") or "https://ai-bot-xxif.onrender.com").rstrip("/")
+    job_id = request.args.get("id")
+    return jsonify(ok=True, topic=job.get("topic"), seconds=job.get("seconds"),
+                   style=job.get("style"), scenes=job.get("scenes") or [],
+                   images=["%s/api/video/img/%s/%d.jpg" % (base, job_id, i)
+                           for i in range(len(job.get("scenes") or []))])
+
+
+@app.post("/api/video/upload")
+def api_video_upload():
+    if not _video_key_ok():
+        abort(401)
+    job_id = (request.form.get("job") or "").strip()
+    job = VIDEO_QUEUE.get(job_id)
+    if not job:
+        return jsonify(ok=False, error="no such job"), 404
+    blob = b""
+    for _name in request.files:
+        blob = request.files[_name].read()
+        if blob:
+            break
+    if len(blob) < 20000:
+        VIDEO_QUEUE.pop(job_id, None)
+        return jsonify(ok=False, error="empty video"), 400
+    path = os.path.join(tempfile.gettempdir(), "zakai_video_%s.mp4" % job_id)
+    with open(path, "wb") as fh:
+        fh.write(blob)
+    log("video received: %s %d bytes" % (job_id, len(blob)))
+    chat_id = job.get("chat_id")
+    ok = False
+    try:
+        import asyncio  # noqa: PLC0415
+        from telebot.types import InputFile  # noqa: PLC0415
+        loop = _holder.get("loop")
+        bot = _holder.get("bot")
+        if loop is not None and bot is not None and chat_id:
+            fut = asyncio.run_coroutine_threadsafe(
+                bot.send_video(chat_id, InputFile(path, "zakai.mp4"),
+                               caption=("فيديوك جاهز — %d ثانية. عايز تعديل؟ قوللي."
+                                        % int(job.get("seconds") or 0)),
+                               duration=int(job.get("seconds") or 0), width=1080, height=1920),
+                loop)
+            fut.result(timeout=120)
+            ok = True
+    except Exception as exc:  # noqa: BLE001
+        log("video send failed: %s: %s" % (type(exc).__name__, str(exc)[:140]))
+    VIDEO_QUEUE.pop(job_id, None)
+    return jsonify(ok=True, sent=ok, bytes=len(blob))
+
+
+async def video_prepare(job_id: str, topic: str, seconds: int, style: str,
+                        chat_id: int, uid: int) -> None:
+    """تجهيز مشاهد + صور الطلب (في الخلفية) وبعدها dispatch لـActions — مفيش رندر هنا."""
+    import ai_bot  # noqa: PLC0415
+    mgr = getattr(ai_bot, "manager", None)
+    scenes = []
+    try:
+        if mgr is not None:
+            prompt = (
+                "اكتب ٦ مشاهد لفيديو رأسي %d ثانية عن: %s\n"
+                "الستايل المطلوب: %s\n"
+                'رجّع JSON بس: {"scenes":[{"text":"سطر عربي قصير (٥ كلمات)","img":"english photo prompt, 10 words"}]}\n'
+                "قواعد: كل مشهد مختلف بصريًا، نص عربي فصيح قصير، ممنوع أي شرح خارج JSON."
+                % (seconds, topic, style or "سينمائي واقعي"))
+            reply = await asyncio.wait_for(mgr.chat([{"role": "user", "content": prompt}], cap=900),
+                                          timeout=45)
+            raw = (getattr(reply, "text", "") or "").strip()
+            start, end = raw.find("{"), raw.rfind("}")
+            if start >= 0 and end > start:
+                scenes = (json.loads(raw[start:end + 1]).get("scenes") or [])[:6]
+    except Exception as exc:  # noqa: BLE001
+        log("video scenes failed: %s: %s" % (type(exc).__name__, str(exc)[:120]))
+    if len(scenes) < 6:
+        base_txt = (topic or "فيديو").strip()
+        scenes = [{"text": base_txt[:40], "img": "%s, cinematic photo" % base_txt} for _ in range(6)]
+    job = VIDEO_QUEUE.get(job_id) or {}
+    job.update({"topic": topic, "seconds": seconds, "style": style,
+                "scenes": [{"text": sc.get("text") or ""} for sc in scenes],
+                "chat_id": chat_id, "uid": uid})
+    VIDEO_QUEUE[job_id] = job
+    # صور المشاهد: بنستخدم مولّد الصور الموجود وب نخزنها في القاعدة
+    try:
+        import base64  # noqa: PLC0415
+        ai = _holder.get("ai")
+        loop = _holder.get("loop")
+        for idx, sc in enumerate(scenes):
+            prompt = str(sc.get("img") or topic)[:160]
+            raw_img = await ai_bot.generate_image(prompt, width=1080, height=1920)
+            if not raw_img:
+                continue
+            data = raw_img if isinstance(raw_img, (bytes, bytearray)) else bytes(raw_img)
+            if ai is not None and loop is not None:
+                asyncio.run_coroutine_threadsafe(
+                    ai.KeyValue.put("videoimg:%s:%d" % (job_id, idx),
+                                    base64.b64encode(data).decode()), loop).result(timeout=30)
+            log("video image %d/%d: %d bytes" % (idx + 1, len(scenes), len(data)))
+    except Exception as exc:  # noqa: BLE001
+        log("video images failed: %s: %s" % (type(exc).__name__, str(exc)[:120]))
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    repo = os.environ.get("GITHUB_REPO", "").strip()
+    branch = os.environ.get("GITHUB_BRANCH", "main").strip() or "main"
+    if not token or not repo:
+        log("video dispatch skipped: missing GITHUB_TOKEN/GITHUB_REPO")
+        return
+    url = "https://api.github.com/repos/%s/actions/workflows/video.yml/dispatches" % repo
+    body = json.dumps({"ref": branch, "inputs": {"job": job_id}}).encode()
+    req = urllib.request.Request(url, data=body, headers={
+        "Accept": "application/vnd.github+json",
+        "Authorization": "Bearer " + token,
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Content-Type": "application/json",
+        "User-Agent": "ai-bot-video",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            log("video dispatch ok: %s job=%s" % (resp.status, job_id))
+    except Exception as exc:  # noqa: BLE001
+        log("video dispatch failed: %s: %s" % (type(exc).__name__, str(exc)[:160]))
+
+
+def video_request(chat_id: int, uid: int, topic: str, seconds: int = 30,
+                  style: str = "") -> str:
+    """بيسجّل الطلب فورًا وبيرجع نص الانتظار — التجهيز والرندر برّه العملية."""
+    job_id = "%d%s" % (int(time.time()), secrets.token_hex(3))
+    VIDEO_QUEUE[job_id] = {"topic": topic, "seconds": seconds, "style": style,
+                           "chat_id": chat_id, "uid": uid, "scenes": []}
+    loop = _holder.get("loop")
+    if loop is not None:
+        asyncio.run_coroutine_threadsafe(
+            video_prepare(job_id, topic, seconds, style, chat_id, uid), loop)
+    minutes = max(2, int(seconds / 30 * 4))
+    return "بجهزه — حوالي %d دقايق وهبعتهولك هنا." % minutes
 
 
 @app.get("/api/selftest/ghdispatch")
