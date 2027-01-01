@@ -154,7 +154,11 @@ def main() -> int:
     clips = manifest.get("clips") or []
     if clips:
         import video_clips  # noqa: PLC0415
-        out = video_clips.build(clips)
+        try:
+            _crop = float(manifest.get("crop_pct") or 0.10)
+        except Exception:  # noqa: BLE001
+            _crop = 0.10
+        out = video_clips.build(clips, crop_pct=_crop)
         if not out:
             return 1
         try:

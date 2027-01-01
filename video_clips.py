@@ -1,4 +1,4 @@
-"""تركيب فيديو من كليبات متحركة: تنزيل + concat من غير إعادة ترميز."""
+"""تركيب فيديو من كليبات متحركة: تنزيل + قص العلامة + توحيد المقاس + concat."""
 import json
 import os
 import subprocess
@@ -37,7 +37,13 @@ def _duration(path: str) -> str:
         capture_output=True, text=True).stdout.strip()
 
 
-def build(clips, out_path: str = "/tmp/zakai_video.mp4"):
+def _even(v: float) -> int:
+    v = int(round(v))
+    return v - (v % 2)
+
+
+def build(clips, out_path: str = "/tmp/zakai_video.mp4", crop_pct: float = 0.0):
+    """ينزّل الكليبات، يقص شريط العلامة من تحت، يوحّد المقاس، ويركّبهم."""
     os.makedirs("/tmp/clips", exist_ok=True)
     paths = []
     for i, url in enumerate(clips):
@@ -53,18 +59,41 @@ def build(clips, out_path: str = "/tmp/zakai_video.mp4"):
             return None
         _log("clip %d:" % (i + 1), size, "bytes", info.get("codec_name"),
              info.get("width"), "x", info.get("height"), _duration(p), "s")
-        paths.append((p, info))
+        paths.append(p)
     if not paths:
         return None
-    first = paths[0][1]
-    key = (first.get("codec_name"), first.get("width"), first.get("height"))
-    for p, info in paths[1:]:
-        if (info.get("codec_name"), info.get("width"), info.get("height")) != key:
-            _log("clip mismatch:", p, info)
+
+    base = _probe(paths[0]) or {}
+    w = int(base.get("width") or 0)
+    h = int(base.get("height") or 0)
+    if not w or not h:
+        _log("first clip has no video stream")
+        return None
+    cut = int(h * max(0.0, min(0.25, float(crop_pct or 0.0))))
+    tw, th = _even(w), _even(h - cut)
+    _log("target:", tw, "x", th, "crop_bottom:", cut, "px")
+
+    norm = []
+    for i, p in enumerate(paths):
+        n = "/tmp/clips/n%d.mp4" % i
+        res = subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", p,
+             "-vf", "crop=%d:%d:0:0,scale=%d:%d" % (tw, th, tw, th),
+             "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+             "-pix_fmt", "yuv420p", "-r", "30", n],
+            capture_output=True, text=True)
+        if res.returncode != 0:
+            _log("normalize failed clip %d:" % (i + 1), (res.stderr or "")[:200])
             return None
+        info = _probe(n)
+        if not info or int(info.get("width") or 0) != tw or int(info.get("height") or 0) != th:
+            _log("normalize mismatch clip %d:" % (i + 1), info)
+            return None
+        norm.append(n)
+
     lst = "/tmp/clips/list.txt"
     with open(lst, "w") as fh:
-        for p, _ in paths:
+        for p in norm:
             fh.write("file '%s'\n" % p)
     res = subprocess.run(
         ["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst,
@@ -77,5 +106,5 @@ def build(clips, out_path: str = "/tmp/zakai_video.mp4"):
         _log("concat output too small")
         return None
     _log("concat ok:", os.path.getsize(out_path), "bytes", _duration(out_path), "s",
-         len(paths), "clips")
+         len(norm), "clips", tw, "x", th)
     return out_path
