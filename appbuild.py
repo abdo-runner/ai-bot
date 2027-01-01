@@ -188,7 +188,7 @@ def register(app) -> None:
         path = site_image(slug, name)
         if not path:
             return jsonify(ok=False), 404
-        return send_file(path, mimetype="image/png", max_age=86400)
+        return send_file(path, mimetype="image/jpeg", max_age=86400)
 
     @app.route("/a/<slug>/preview.png", methods=["GET"])
     def _appbuild_preview(slug):
@@ -277,6 +277,11 @@ def register(app) -> None:
             _note("build: store failed for %s" % spec["slug"])
             return jsonify(ok=False, slug=spec["slug"],
                            error="مش قادر أحفظ الصفحة دلوقتي"), 503
+        try:  # صورة الهيرو تتولّد مع البناء عشان الصفحة تفتح بسرعة
+            if str((spec.get("content") or {}).get("img") or "").strip():
+                site_image(spec["slug"], "hero")
+        except Exception:  # noqa: BLE001
+            pass
         return jsonify(ok=True, url="/a/" + spec["slug"], slug=spec["slug"],
                        title=spec["title"])
 
@@ -982,7 +987,8 @@ _COPY_PROMPT = """اكتب محتوى عربي حقيقي لتطبيق/موقع�
  "hero":"عنوان كبير للصفحة الأولى","hero_sub":"سطر تحته",
  "features":[{"0":"عنوان ميزة","1":"سطر شرح"}],
  "items":[{"name":"اسم","price":500,"desc":"سطر"}],
- "about":"سطرين عن النشاط","cta":"نص الزرار"}
+ "about":"سطرين عن النشاط","cta":"نص الزرار",
+ "img":"short English photo description of this business, 8 words max"}
 القواعد الصارمة:
 - استخدم أي اسم أو سعر أو مدينة أو رقم مذكور في الوصف بالحرف، من غير تغيير.
 - seed من ٣ لـ٤ صفوف واقعية بنفس أسماء وأرقام الوصف.
@@ -1057,6 +1063,8 @@ async def enrich(spec: dict) -> dict:
         if rows:
             spec["seed"] = rows
         content = spec.get("content") or {}
+        if isinstance(data.get("img"), str) and 6 <= len(data["img"].strip()) <= 160:
+            content["img"] = data["img"].strip()
         for key, limit in (("hero", 90), ("hero_sub", 140), ("about", 260), ("cta", 24)):
             val = data.get(key)
             if (isinstance(val, str) and 2 <= len(val.strip()) <= limit
@@ -1763,62 +1771,39 @@ def _quick_edit(page: str, ask: str) -> str:
 
 
 def site_image(slug: str, name: str) -> str:
-    """صورة الموقع نفسها: تدرّج بلون الموقع + اسم العنصر. بتتخزن وتتستخدم تاني."""
+    """صورة حقيقية للموقع من مولّد الصور: وصف إنجليزي من المحتوى، وتتخزن بعد أول توليد."""
     safe = re.sub(r"[^a-z0-9]", "", (name or "img").lower())[:24] or "img"
-    out = os.path.join("/tmp", "siteimg_%s_%s.png" % (re.sub(r"[^a-z0-9]", "", slug.lower())[:24], safe))
-    if os.path.exists(out):
+    out = os.path.join("/tmp", "siteimg_%s_%s.jpg"
+                       % (re.sub(r"[^a-z0-9]", "", slug.lower())[:24], safe))
+    if os.path.exists(out) and os.path.getsize(out) > 5000:
         return out
     rec = fetch(slug)
     if not rec or rec is KV_DOWN:
         return ""
-    page = rec.get("html") or ""
-    acc = (re.search(r"--acc:\s*(#[0-9a-fA-F]{3,8})", page) or [None, "#4f46e5"])[1]
-    label = ""
+    meta = rec.get("meta") or {}
+    prompt = str(meta.get("img_prompt") or "").strip()
+    if not prompt:
+        prompt = "professional photo, warm light, realistic"
     if safe != "hero":
-        try:
-            idx = int(safe)
-            names = [_plain(x) for x in re.findall(r"<h3[^>]*>(.*?)</h3>", page, re.S)]
-            label = names[idx] if idx < len(names) else ""
-        except Exception:  # noqa: BLE001
-            label = ""
-    else:
-        label = _plain((re.search(r"<h1[^>]*>(.*?)</h1>", page, re.S) or [None, ""])[1])
+        prompt = prompt + ", close up of one product"
     try:
-        from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415
-    except Exception:  # noqa: BLE001
+        import asyncio  # noqa: PLC0415
+        import app as _app  # noqa: PLC0415
+        loop = (_app._holder or {}).get("loop")
+        ai = (_app._holder or {}).get("ai")
+        if loop is None or ai is None:
+            return ""
+        raw = asyncio.run_coroutine_threadsafe(
+            ai.generate_image(prompt), loop).result(timeout=120)
+        if not raw or len(raw) < 5000:
+            _note("site image empty for %s/%s" % (slug, safe))
+            return ""
+        with open(out, "wb") as fh:
+            fh.write(raw)
+        return out
+    except Exception as exc:  # noqa: BLE001
+        _note("site image failed %s/%s: %s: %s" % (slug, safe, type(exc).__name__, str(exc)[:120]))
         return ""
-    def col(hexv: str):
-        h = hexv.lstrip("#")
-        if len(h) == 3:
-            h = "".join(c * 2 for c in h)
-        try:
-            return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
-        except Exception:  # noqa: BLE001
-            return (79, 70, 229)
-    base = col(acc)
-    W, H = 900, 520
-    img = Image.new("RGB", (W, H), base)
-    d = ImageDraw.Draw(img)
-    for y in range(H):  # تدرّج هادي من اللون لمكان أغمق
-        t = y / H
-        d.line([(0, y), (W, y)], fill=tuple(max(0, int(base[i] * (1 - 0.55 * t))) for i in range(3)))
-    for i in range(6):  # دوائر ناعمة عشان الصورة تبان مصممة مش لون سادة
-        r = 90 + i * 55
-        d.ellipse([W - r - 60, -r + 40, W + r - 60, r + 40],
-                  outline=tuple(min(255, c + 40) for c in base), width=3)
-    font_path = ""
-    for cand in ("/tmp/NotoNaskhArabic.ttf", "/app/NotoNaskhArabic.ttf"):
-        if os.path.exists(cand):
-            font_path = cand
-            break
-    if label and font_path:
-        try:
-            f = ImageFont.truetype(font_path, 44 if safe == "hero" else 34)
-            d.text((W - 40, H - 90), label[:38], font=f, fill=(255, 255, 255), anchor="ra")
-        except Exception:  # noqa: BLE001
-            pass
-    img.save(out, "PNG")
-    return out
 
 
 def preview_png(slug: str) -> str:
@@ -1940,6 +1925,7 @@ def build(spec: dict) -> tuple[str, dict]:
         html_text = build_app(spec)
     meta = {"slug": spec["slug"], "title": spec["title"], "intent": spec["intent"],
             "archetype": spec["archetype"], "file_name": spec["file_name"],
+            "img_prompt": str((spec.get("content") or {}).get("img") or ""),
             "at": int(time.time()), "size": len(html_text)}
     return html_text, meta
 
