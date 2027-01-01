@@ -4650,6 +4650,18 @@ def _make_sim_wrapper(name: str, orig):
                 txt = args[1]
             rec["text"] = str(txt)[:1500]
             rec["len"] = len(str(txt or ""))
+            mk = kwargs.get("reply_markup")
+            if mk is not None:
+                rows = []
+                for row in (getattr(mk, "keyboard", None) or []):
+                    line = []
+                    for btn in row:
+                        line.append({"t": getattr(btn, "text", ""),
+                                     "cb": getattr(btn, "callback_data", None),
+                                     "url": getattr(btn, "url", None),
+                                     "style": getattr(btn, "style", None)})
+                    rows.append(line)
+                rec["markup"] = rows
         elif name in ("send_photo", "send_video", "send_document", "send_animation",
                       "send_audio", "send_voice"):
             key = name.split("_", 1)[1]
@@ -5037,6 +5049,32 @@ def api_selftest_sayvoice():
             return jsonify(**info), 502
     info["ok"] = True
     return jsonify(**info)
+
+
+@app.get("/api/selftest/voicegate")
+@require_api_key
+def api_selftest_voicegate():
+    """يفحص بوابة الصوت على الشات الوهمي: ?uid=&answer= — بيرجّع اللي كان هيتبعت فعلًا."""
+    bot = _holder.get("bot")
+    loop = _holder.get("loop")
+    ai = _holder.get("ai")
+    if bot is None or loop is None or ai is None:
+        return jsonify(ok=False, error="not ready"), 503
+    try:
+        uid = int(request.args.get("uid") or SIM_CHAT_ID)
+    except Exception:  # noqa: BLE001
+        uid = SIM_CHAT_ID
+    answer = (request.args.get("answer") or "تمام، وصلت.").strip()
+    _install_sim_capture(bot)
+    _sim_clear()
+    try:
+        gated = asyncio.run_coroutine_threadsafe(
+            ai.voice_points_gate(bot, SIM_CHAT_ID, uid, answer, "أهلاً يا عبدو"), loop).result(timeout=20)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, str(exc)[:160])), 502
+    events = _sim_read(0)
+    return jsonify(ok=True, uid=uid, gated=bool(gated), events=events,
+                   balance=ai.points_api().balance(uid))
 
 
 @app.get("/api/selftest/say/events")

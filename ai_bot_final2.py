@@ -4641,6 +4641,28 @@ def voice_gate_markup(uid: int, lang: str = "ar"):
     kb.row(*row)
     return kb
 
+async def voice_points_gate(bot, chat_id: int, uid: int, answer: str, text: str = "",
+                            from_user: Any = None) -> bool:
+    """True = اتبعتت رسالة «محتاج نقاط» (مفيش صوت). False = كمّل صوت عادي.
+
+    المالك/الأدمن بيتخطى البوابة. الرسالة نفسها مجانية — مفيش أي خصم.
+    """
+    if is_unlimited(uid):
+        return False
+    try:
+        bal = int(points_api().balance(uid))
+    except Exception:  # noqa: BLE001
+        bal = 1  # قاعدة البيانات وقعت؟ منقفلش على المستخدم
+    if bal > 0:
+        return False
+    lang = "en" if detect_locale(from_user, text).startswith("en") else "ar"
+    if answer:
+        await bot.send_message(chat_id, answer)
+    await bot.send_message(chat_id, points_text(VOICE_GATE_TEXT, VOICE_GATE_TEXT_EN, lang),
+                           reply_markup=voice_gate_markup(uid, lang))
+    return True
+
+
 
 async def points_tick(tg_id: int) -> int:
     """بيرجع عدد النقاط اليومية اللي نزلت النهاردة (٠ لو مفيش)."""
@@ -6559,20 +6581,9 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         await ChatMessage.create(user_id=user.id, chat_id=message.chat.id,
                                  session_id=session.id, role="assistant", content=answer)
         # بوابة الصوت: من غير نقاط مفيش صوت — والرسالة دي مجانية (مفيش خصم)
-        _vuid = int(message.from_user.id)
-        if not is_unlimited(_vuid):
-            try:
-                _vbal = int(points_api().balance(_vuid))
-            except Exception:  # noqa: BLE001
-                _vbal = 1  # قاعدة البيانات وقعت؟ منقفلش على المستخدم
-            if _vbal <= 0:
-                _vlang = "en" if detect_locale(message.from_user, text).startswith("en") else "ar"
-                await bot.send_message(message.chat.id, answer)
-                await bot.send_message(
-                    message.chat.id,
-                    points_text(VOICE_GATE_TEXT, VOICE_GATE_TEXT_EN, _vlang),
-                    reply_markup=voice_gate_markup(_vuid, _vlang))
-                return
+        if await voice_points_gate(bot, message.chat.id, int(message.from_user.id),
+                                   answer, text, message.from_user):
+            return
         saved = await ChatSetting.fetch(user.id, VOICE_KEY)
         gender = "female"
         await ChatSetting.put(user.id, GENDER_KEY, "female")
