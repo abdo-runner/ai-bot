@@ -33,3 +33,10 @@ jobs:
           VIDEO_JOB: ${{ inputs.job }}
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
         run: python video_job.py
+      - name: keep the file
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zakai-video
+          path: /tmp/zakai_video.mp4
+          if-no-files-found: warn
