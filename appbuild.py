@@ -215,7 +215,7 @@ def register(app) -> None:
                   % (ask, rec["html"][:12000]))
         html_new = _quick_edit(rec.get("html") or "", ask)
         if not html_new:
-            out = (_model_sync(prompt, timeout=70) or "").strip()
+            out = (_model_sync(prompt, timeout=70, cap=2600) or "").strip()
             a, b = out.find("<!doctype"), out.rfind("</html>")
             if a < 0 or b <= a:
                 a, b = out.find("<html"), out.rfind("</html>")
@@ -565,7 +565,7 @@ def _note(msg: str) -> None:
         pass
 
 
-def _model_sync(prompt: str, timeout: int = 60) -> str:
+def _model_sync(prompt: str, timeout: int = 60, cap: int | None = None) -> str:
     """نداء موديل من داخل thread الـFlask عبر loop البوت — بيرجع نص فاضي لو مش متاح."""
     try:
         import asyncio  # noqa: PLC0415
@@ -578,7 +578,7 @@ def _model_sync(prompt: str, timeout: int = 60) -> str:
         if mgr is None:
             return ""
         fut = asyncio.run_coroutine_threadsafe(
-            mgr.chat([{"role": "user", "content": prompt}]), loop)
+            mgr.chat([{"role": "user", "content": prompt}], cap=cap), loop)
         reply = fut.result(timeout=timeout)
         text = getattr(reply, "text", "") or ""
         if not text.strip():
@@ -689,7 +689,7 @@ def apply_edit(slug: str, ask: str) -> tuple[bool, str, int]:
         prompt = ("ده كود صفحة HTML شغالة. عدّلها حسب الطلب، وارجع HTML كامل بس "
                   "من غير أي شرح ومن غير ```:\n\nالطلب: %s\n\nالكود:\n%s"
                   % (ask, (rec.get("html") or "")[:12000]))
-        out = (_model_sync(prompt, timeout=70) or "").strip()
+        out = (_model_sync(prompt, timeout=70, cap=2600) or "").strip()
         a, b = out.find("<!doctype"), out.rfind("</html>")
         if a < 0 or b <= a:
             a, b = out.find("<html"), out.rfind("</html>")
