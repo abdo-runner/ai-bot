@@ -1,0 +1,36 @@
+name: fixpay2
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "unused"
+        required: false
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: allow a photo url in the probe
+        run: |
+          python3 - <<'PATCHEOF'
+          import io
+          a = io.open("app.py", encoding="utf-8").read()
+          old = '''    text = "دفعة تجريبية للفحص: #%s · %s$ · %s نقطة" % (row.get("id"), row.get("amount_usd"),
+                                                                 row.get("points"))
+              photo = row.get("photo_file_id") or ""'''
+          new = '''    text = "دفعة تجريبية للفحص: #%s · %s$ · %s نقطة" % (row.get("id"), row.get("amount_usd"),
+                                                                 row.get("points"))
+              photo = row.get("photo_file_id") or (request.args.get("photo") or "")'''
+          assert old in a, "text anchor missing"
+          a = a.replace(old, new, 1)
+          io.open("app.py", "w", encoding="utf-8").write(a)
+          print("patched")
+          PATCHEOF
+          python3 -m py_compile app.py && echo COMPILE_OK
+          git config user.name "zakai-bot"
+          git config user.email "bot@zakai.local"
+          git add app.py
+          git commit -am "admin: probe can send a photo url to the admin" || echo nothing
+          git push
