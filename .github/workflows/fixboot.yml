@@ -1,6 +1,10 @@
 name: fixboot
 on:
   workflow_dispatch:
+    inputs:
+      job_id:
+        description: "unused, kept so the dispatcher input matches"
+        required: false
 permissions:
   contents: write
 jobs:
@@ -11,7 +15,7 @@ jobs:
       - name: rename duplicate endpoint
         run: |
           python3 - <<'PY'
-          import io, re
+          import io
           p = "app.py"
           s = io.open(p, encoding="utf-8").read()
           needle = "def api_video_file(job: str):"
