@@ -31,4 +31,5 @@ jobs:
           APP_URL: ${{ secrets.APP_URL }}
           APP_KEY: ${{ secrets.ZAKAI_KEY }}
           VIDEO_JOB: ${{ inputs.job }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
         run: python video_job.py
