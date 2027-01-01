@@ -271,6 +271,12 @@ def register(app) -> None:
         else:
             intent = guess_intent(topic) or "website"
             _note("studio intent inferred: %s (%r)" % (intent, topic[:60]))
+        # نوع النشاط يغلب: «تطبيق لمطعم» = موقع مطعم، و«موقع حجز» = تطبيق حجز
+        if intent in ("app", "website"):
+            _g = guess_intent(topic)
+            if _g and _g != intent:
+                _note("studio intent corrected: %s -> %s (%r)" % (intent, _g, topic[:60]))
+                intent = _g
         values = data.get("values") or {}
         if not topic:
             return jsonify(ok=False, error="اكتب الطلب الأول")
