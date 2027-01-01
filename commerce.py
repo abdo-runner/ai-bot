@@ -11,9 +11,6 @@ _TABLES = {"ok": False}
 
 METHODS = ("vodafone_cash", "binance", "paypal")
 
-# إشعار الأدمن بيتسجّل هنا وقت تشغيل البوت، والفحص بينده نفس الدالة بالظبط
-CARD_SENDERS: dict = {}
-
 METHOD_LABELS = {
     "vodafone_cash": "فودافون كاش",
     "binance": "بينانس",

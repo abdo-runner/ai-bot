@@ -5304,11 +5304,8 @@ def api_selftest_paycard():
     started = time.time()
     try:
         # نفس دالة الإشعار الحقيقية بالظبط: صورة + كل التفاصيل + أزرار التأكيد
-        sender = commerce.CARD_SENDERS.get("payment")
-        if sender is None:
-            raise RuntimeError("card sender not registered yet")
         res = asyncio.run_coroutine_threadsafe(
-            sender(int(pid), photo_override=photo), loop).result(timeout=60)
+            ai_bot.admin_card(bot, int(pid), admin_id, photo), loop).result(timeout=60)
         out["card"] = res
         out["sent"] = bool(res.get("ok"))
         out["message_id"] = res.get("message_id")
