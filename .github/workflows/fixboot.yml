@@ -1,0 +1,28 @@
+name: fixboot
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: rename duplicate endpoint
+        run: |
+          python3 - <<'PY'
+          import io, re
+          p = "app.py"
+          s = io.open(p, encoding="utf-8").read()
+          needle = "def api_video_file(job: str):"
+          if needle not in s:
+              print("already fixed")
+              raise SystemExit(0)
+          s = s.replace(needle, "def video_mp4_api_video_file(job: str):", 1)
+          io.open(p, "w", encoding="utf-8").write(s)
+          print("renamed")
+          PY
+          git config user.name "zakai-bot"
+          git config user.email "bot@zakai.local"
+          git commit -am "fix: rename duplicate api_video_file endpoint so flask boots" || echo nothing
+          git push
