@@ -265,6 +265,21 @@ def register(app) -> None:
                     spec = _aio.run_coroutine_threadsafe(enrich(spec), _loop).result(timeout=40)
             except Exception as exc:  # noqa: BLE001
                 _note("studio enrich failed: %s: %s" % (type(exc).__name__, str(exc)[:140]))
+        # وصف الصورة بالإنجليزي: من الموديل، ولو مجاش نطلبه لوحده (مفيش صورة عامة غلط)
+        try:
+            if not str((spec.get("content") or {}).get("img") or "").strip():
+                _topic = (spec.get("topic") or spec.get("title") or "").strip()
+                if _topic:
+                    _en = _model_sync(
+                        "Translate this business into a SHORT English photo prompt "
+                        "(place + product, max 12 words, no people). Reply with the prompt only.\n"
+                        + _topic, timeout=25)
+                    _en = " ".join((_en or "").split())[:140]
+                    if 8 <= len(_en) <= 140 and "http" not in _en:
+                        spec.setdefault("content", {})["img"] = _en
+                        _note("studio img prompt from model: %r" % _en)
+        except Exception as _exc:  # noqa: BLE001
+            _note("studio img prompt failed: %s" % type(_exc).__name__)
         html_text, meta = build(spec)
         # الحفظ لازم ينجح ويتأكد قبل أي وعد بلينك: مفيش url لو الصفحة مش متخزنة
         stored = False
