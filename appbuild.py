@@ -281,6 +281,26 @@ def register(app) -> None:
         except Exception as _exc:  # noqa: BLE001
             _note("studio img prompt failed: %s" % type(_exc).__name__)
         html_text, meta = build(spec)
+        # فحص جودة: لو المخرج ضعيف (مفيش أسعار/عنوان عام/صورة واحدة) محاولة تانية
+        _issues = quality_issues(spec, html_text)
+        if _issues:
+            _note("studio quality attempt1: %s" % ",".join(_issues))
+            try:
+                import asyncio as _aio2  # noqa: PLC0415
+                import app as _app2  # noqa: PLC0415
+                _loop2 = (_app2._holder or {}).get("loop")
+                if _loop2 is not None:
+                    _spec2 = dict(spec)
+                    _spec2.pop("content", None)
+                    _spec2 = _aio2.run_coroutine_threadsafe(enrich(_spec2), _loop2).result(timeout=40)
+                    _html2, _meta2 = build(_spec2)
+                    if len(quality_issues(_spec2, _html2)) < len(_issues):
+                        spec, html_text, meta = _spec2, _html2, _meta2
+                        _issues = quality_issues(spec, html_text)
+                        _note("studio quality attempt2: %s" % (",".join(_issues) or "ok"))
+            except Exception as _exc:  # noqa: BLE001
+                _note("studio retry failed: %s" % type(_exc).__name__)
+
         # الحفظ لازم ينجح ويتأكد قبل أي وعد بلينك: مفيش url لو الصفحة مش متخزنة
         stored = False
         for _try in range(3):
@@ -298,7 +318,7 @@ def register(app) -> None:
         except Exception:  # noqa: BLE001
             pass
         return jsonify(ok=True, url="/a/" + spec["slug"], slug=spec["slug"],
-                       title=spec["title"])
+                       title=spec["title"], quality=_issues)
 
     @app.route("/a/<slug>/zip", methods=["GET"])
     def _appbuild_zip(slug):
@@ -1918,6 +1938,26 @@ def site_image(slug: str, name: str) -> str:
     except Exception as exc:  # noqa: BLE001
         _note("site image failed %s/%s: %s: %s" % (slug, safe, type(exc).__name__, str(exc)[:120]))
         return ""
+
+
+GENERIC_HEADINGS = ("ليه احنا", "من نحن", "خدماتنا", "عننا", "معلومات عنا", "Why us", "About us")
+
+
+def quality_issues(spec: dict, html_text: str) -> list[str]:
+    """فحص جودة قبل أي «جاهز»: عناصر بأسعار، عنوان قسم بيخص النشاط، وصور كفاية."""
+    issues = []
+    content = spec.get("content") or {}
+    if not content.get("items"):
+        issues.append("no_items")
+    heads = [x.strip() for x in re.findall(r"<h2[^>]*>(.*?)</h2>", html_text or "", re.S)]
+    plain = [re.sub(r"<[^>]+>", "", h).strip() for h in heads]
+    if any(h in GENERIC_HEADINGS for h in plain):
+        issues.append("generic_heading")
+    if len(re.findall(r"<img", html_text or "")) < 2:
+        issues.append("few_images")
+    if not str(content.get("why") or "").strip():
+        issues.append("no_why")
+    return issues
 
 
 def preview_png(slug: str) -> str:
