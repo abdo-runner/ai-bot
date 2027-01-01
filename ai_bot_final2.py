@@ -3370,12 +3370,22 @@ async def brief_start(bot, message: Message, text: str) -> bool:
     await brief_clear(message.from_user.id)
     try:
         if intent == "video":
-            # سطر الرفض الصريح لازم يوصل — مش سؤال ستايل
+            # الفيديو برّه العملية: رد فوري بالوقت، والتجهيز والرندر في الخلفية/على Actions
+            secs = 30
+            _m = re.search(r"(\d{1,3})\s*(?:ثانية|ثانيه|ثانيهs|ث|sec|s\b)", low)
+            if _m:
+                try:
+                    secs = max(8, min(90, int(_m.group(1))))
+                except Exception:  # noqa: BLE001
+                    secs = 30
+            line = ""
             try:
-                from app import VIDEO_PAUSED_LINE  # noqa: PLC0415
-                line = VIDEO_PAUSED_LINE
+                import app as _app  # noqa: PLC0415
+                line = _app.video_request(message.chat.id, message.from_user.id, topic, secs, "")
             except Exception:  # noqa: BLE001
-                line = "الفيديو مش جاهز عندي دلوقتي — بشتغل عليه وهقولك أول ما يظبط."
+                logger.exception("video request failed")
+            if not line:
+                line = "مش قادر أبدأ الفيديو دلوقتي — جرّب تاني بعد شوية."
             await bot.send_message(message.chat.id, line)
             return True
         if intent == "file":
