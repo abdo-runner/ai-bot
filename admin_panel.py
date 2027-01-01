@@ -537,7 +537,7 @@ function load(t){
   .then(()=>{if(n.textContent==='بيحمّل…')n.style.display='none'});
 }
 const PT_LABELS={welcome:"رصيد الترحيب",daily:"الرصيد اليومي",trial_hours:"ساعات مجانية بعد التسجيل",cost_image:"تكلفة الصورة",cost_video:"تكلفة الفيديو",cost_file:"تكلفة الملف/المستند",cost_app:"تكلفة تطبيق أو موقع كامل",cost_channel_month:"تكلفة إدارة قناة (شهر)",cost_channel_daily_bonus:"تكلفة زيادة حد القناة اليومي",daily_cap:"الحد اليومي الشامل (نقاط)",cap_channel_day:"أقصى قنوات جديدة في اليوم",cap_app_day:"أقصى تطبيقات/مواقع في اليوم",cap_video_day:"أقصى فيديوهات في اليوم",cap_channel_daily_day:"أقصى زيادة لحد القناة في اليوم",low_at:"تحذير إن الرصيد قرّب يخلص عند",referral_points:"نقاط الإحالة (للمُحيل)",channel_extra_refs:"إحالات تفتح قناة زيادة",channel_extra_points:"نقاط تفتح قناة زيادة",channel_daily_refs:"إحالات تزوّد حد القناة اليومي",channel_daily_points:"نقاط تزوّد حد القناة اليومي"};
-let PT={},PT_NEW={};
+let PT={},PT_NEW={};const PT_STEP={};
 function _ptDiff(k){const old=Number(PT[k]||0),v=Number(PT_NEW[k]||0);
  return (v!==old)?('<span class="pill warn">'+esc(old)+' ← '+esc(v)+'</span>'):'<span class="mut">زي ما هو</span>'}
 function _ptPaint(){const box=document.getElementById('ptForm');
@@ -623,7 +623,7 @@ async function decide(id,action){if(!confirm((action==='approve'?'تأكيد':'�
  alert(d.message||'تم');loadPayments()}catch(e){alert(e.message)}}
 
 async function loadUsers(){try{const d=await api('/admin/api/users');
- const rows=(d.users||[]).map(u=>'<tr><td>'+esc(u.email)+'</td><td><span class="pill '+(u.plan==='extra'?'ok':'')+'">'+esc(u.plan)+'</span></td><td>'+u.channels+'</td><td>'+u.referrals+'</td><td>'+u.videos+'</td><td>'+u.per_day+'</td><td>'+esc(u.created||'')+
+ const rows=(d.users||[]).map(u=>'<tr><td>'+esc(u.email)+'</td><td><span class="pill '+(u.plan==='extra'?'ok':'')+'">'+esc(u.plan)+'</span></td><td>'+u.channels+'</td><td>'+u.referrals+'</td><td>'+u.videos+'</td><td>'+esc(u.per_day==null?'—':u.per_day)+'</td><td>'+esc(u.created||'')+
  '</td><td>'+(u.plan==='extra'?'<button class="act" onclick="userAct(\\''+u.email+'\\',\\'reset\\')">إرجاع مجاني</button>':'<button class="act ok" onclick="userAct(\\''+u.email+'\\',\\'unlock\\')">فتح قناة تانية</button>')+'</td><td><button class="act bad" onclick="delUser(\\''+u.email+'\\')">مسح</button>'+
  '</td></tr>').join('');
  document.querySelector('#userList').innerHTML=(d.users||[]).length?('<table><tr><th>الحساب</th><th>الخطة</th><th>قنوات</th><th>إحالات</th><th>فيديوهات</th><th>فيديو/يوم</th><th>بدأ</th><th></th></tr>'+rows+'</table>'):'<div class="mut">مفيش مستخدمين لسه — أول ما حد يبعت رسالة للبوت هيتسجل هنا.</div>'}catch(e){document.querySelector('#userList').textContent=e.message}}

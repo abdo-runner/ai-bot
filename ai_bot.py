@@ -5339,6 +5339,94 @@ async def admin_card(bot, pid: int, admin_chat: int, photo_override: str = "",
     return out
 
 
+def card_text(row: dict, who: str = "", photo_note: str = "") -> str:
+    """نص إشعار الدفع الكامل — دالة على مستوى الموديول عشان الفحص يناديها زي البوت بالظبط."""
+    method = commerce.METHOD_LABELS.get(row.get("method") or "", row.get("method") or "—")
+    points = int(row.get("points") or 0)
+    package = ""
+    try:
+        import points_core as _pts  # noqa: PLC0415
+        for item in _pts.topup_options():
+            if int(item.get("points") or 0) == points:
+                package = str(item.get("name") or "")
+                break
+    except Exception:  # noqa: BLE001
+        package = ""
+    created = str(row.get("created") or "")
+    try:
+        created = created.replace("T", " ").replace("Z", " UTC")[:16]
+    except Exception:  # noqa: BLE001
+        pass
+    lines = ["💰 طلب شحن جديد #%s" % (row.get("id") or "—")]
+    if photo_note:
+        lines.append(photo_note)
+    lines += [
+        "👤 اللي دفع: %s" % (who or row.get("sender_ref") or row.get("email") or "—"),
+        "🆔 تليجرام: %s" % (row.get("tg_id") or "—"),
+        "💵 المبلغ: $%g" % float(row.get("amount_usd") or 0),
+        "🪙 النقاط: %s نقطة%s" % (points, (" (" + package + ")") if package else ""),
+        "💳 الطريقة: %s" % method,
+        "✍️ رقم/اسم المُحوِّل: %s" % (row.get("sender_ref") or "—"),
+        "🕒 الوقت: %s" % (created or "—"),
+        "",
+        "مفيش أي حاجة بتتفتح غير لما تدوس تأكيد.",
+    ]
+    return "\n".join(lines)
+
+
+def card_keyboard(pid: int):
+    from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup  # noqa: PLC0415
+    kb = InlineKeyboardMarkup()
+    kb.row(InlineKeyboardButton("✅ تأكيد #%s" % pid, callback_data=f"pay:ok:{pid}"),
+           InlineKeyboardButton("❌ رفض #%s" % pid, callback_data=f"pay:no:{pid}"))
+    return kb
+
+
+async def admin_card(bot, pid: int, admin_chat: int, photo_override: str = "",
+                     with_photo: bool = True) -> dict:
+    """إشعار الأدمن: صورة الإيصال + كل التفاصيل + أزرار التأكيد. لو الصورة وقعت، النص الكامل بيتبعت."""
+    out = {"ok": False, "photo_sent": False}
+    if not admin_chat:
+        out["error"] = "no admin id"
+        return out
+    row = commerce.payment(pid) or {}
+    if not row:
+        out["error"] = "no such payment"
+        return out
+    who = ""
+    tg = str(row.get("tg_id") or "")
+    if tg.lstrip("-").isdigit():
+        try:
+            chat = await bot.get_chat(int(tg))
+            name = " ".join(x for x in [getattr(chat, "first_name", "") or "",
+                                        getattr(chat, "last_name", "") or ""] if x).strip()
+            uname = getattr(chat, "username", "") or ""
+            who = (name + (" @" + uname if uname else "")).strip()
+        except Exception:  # noqa: BLE001
+            who = ""
+    photo = photo_override or row.get("photo_file_id") or ""
+    note = ""
+    if with_photo and photo:
+        try:
+            msg = await bot.send_photo(admin_chat, photo, caption=card_text(row, who)[:1000],
+                                       reply_markup=card_keyboard(pid))
+            out.update(ok=True, photo_sent=True, message_id=getattr(msg, "message_id", None))
+            return out
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("payment card photo to admin failed")
+            note = "⚠️ الصورة مش وصلت (%s) — التفاصيل كاملة تحت." % type(exc).__name__
+    elif with_photo:
+        note = "⚠️ الدفعة دي ملهاش صورة إيصال — التفاصيل كاملة تحت."
+    try:
+        msg = await bot.send_message(admin_chat, card_text(row, who, note),
+                                     reply_markup=card_keyboard(pid))
+        out.update(ok=True, message_id=getattr(msg, "message_id", None), note=note)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("payment card to admin failed")
+        out["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:160])
+    return out
+
+
 def payment_handlers(bot: AsyncTeleBot) -> None:
     """دفع القناة التانية: صورة التحويل + رقم المُحوِّل، وقرار الأدمن بأزرار.
 
