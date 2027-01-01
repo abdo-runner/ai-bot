@@ -2062,6 +2062,22 @@ async def flow_go(bot, chat_id: int, uid: int, intent: str, values: dict,
                                    % (spec["title"], url), reply_markup=kb,
                                    disable_web_page_preview=False)
             await bot.send_message(chat_id, EDIT_EN if lang == "en" else EDIT_AR)
+            try:  # صورة المعاينة مع الرسالة — يشوف شكله فورًا
+                await bot.send_chat_action(chat_id=chat_id, action="upload_photo")
+                _prev = preview_png(spec["slug"])
+                if _prev:
+                    from telebot.types import InputFile as _IF  # noqa: PLC0415
+                    await bot.send_photo(chat_id, _IF(_prev),
+                                         caption=("ده شكله دلوقتي — قوللي تعدّل إيه وأنا أعدّله على نفس اللينك."
+                                                  if lang != "en" else
+                                                  "Here's how it looks — tell me what to change."))
+            except Exception as exc:  # noqa: BLE001
+                _note("preview photo failed: %s: %s" % (type(exc).__name__, str(exc)[:120]))
+            try:  # آخر حاجة اتبنت للمستخدم — عشان «ورّيني شكله» بعدين
+                import ai_bot as _ai  # noqa: PLC0415
+                await _ai.ChatSetting.put(uid, "build:last_slug", spec["slug"])
+            except Exception:  # noqa: BLE001
+                pass
             if intent != "website":
                 try:
                     asyncio.create_task(_send_apk(bot, chat_id, spec, html_text, lang))
