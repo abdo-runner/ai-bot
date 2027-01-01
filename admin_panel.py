@@ -627,6 +627,8 @@ async function decide(id,action){if(!confirm((action==='approve'?'تأكيد':'�
  try{const d=await api('/admin/api/payment',{method:'POST',body:JSON.stringify({id,action})});
  alert(d.message||'تم');loadPayments()}catch(e){alert(e.message)}}
 
+async function delWallet(tg){if(!confirm('مسح محفظة '+tg+' وكل نقاطها؟'))return;
+ try{await api('/admin/api/wallet/delete',{method:'POST',body:JSON.stringify({tg_id:tg})});loadUsers()}catch(e){alert(e.message)}}
 async function loadUsers(){try{const d=await api('/admin/api/users');
  const rows=(d.users||[]).map(u=>'<tr><td>'+esc(u.email)+'</td><td><span class="pill '+(u.plan==='extra'?'ok':'')+'">'+esc(u.plan)+'</span></td><td>'+u.channels+'</td><td>'+u.referrals+'</td><td>'+u.videos+'</td><td>'+esc(u.per_day==null?'—':u.per_day)+'</td><td>'+esc(u.created||'')+
  '</td><td>'+(u.plan==='extra'?'<button class="act" onclick="userAct(\\''+u.email+'\\',\\'reset\\')">إرجاع مجاني</button>':'<button class="act ok" onclick="userAct(\\''+u.email+'\\',\\'unlock\\')">فتح قناة تانية</button>')+'</td><td><button class="act bad" onclick="delUser(\\''+u.email+'\\')">مسح</button>'+
@@ -937,6 +939,20 @@ def register(app) -> None:
                                                             row.get("method") or "")
             out.append(row)
         return jsonify(ok=True, payments=out)
+
+    @app.post("/admin/api/wallet/delete")
+    @require_admin
+    def admin_wallet_delete():
+        payload = request.get_json(silent=True) or {}
+        tg = str(payload.get("tg_id") or "").strip()
+        if not tg:
+            return jsonify(ok=False, error="tg_id ناقص"), 400
+        for table in ("point_ledger", "point_daily", "point_kind_daily", "point_flags",
+                      "point_channels", "point_wallets"):
+            _exec("DELETE FROM " + table + " WHERE tg_id = ?", (tg,))
+        _exec("DELETE FROM payments WHERE tg_id = ?", (tg,))
+        log_action("wallet_delete", tg)
+        return jsonify(ok=True, deleted=tg)
 
     @app.post("/admin/api/payment/delete")
     @require_admin
