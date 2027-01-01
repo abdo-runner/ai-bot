@@ -292,7 +292,9 @@ def register(app) -> None:
                 if _loop2 is not None:
                     _spec2 = dict(spec)
                     _spec2.pop("content", None)
-                    _spec2 = _aio2.run_coroutine_threadsafe(enrich(_spec2), _loop2).result(timeout=40)
+                    _hint = "عناصر items بأسعار حقيقية من الوصف، عنوان why يخص النشاط، وimg إنجليزي قصير"
+                    _spec2 = _aio2.run_coroutine_threadsafe(
+                        enrich(_spec2, hint=_hint), _loop2).result(timeout=40)
                     _html2, _meta2 = build(_spec2)
                     if len(quality_issues(_spec2, _html2)) < len(_issues):
                         spec, html_text, meta = _spec2, _html2, _meta2
@@ -1074,7 +1076,7 @@ _COPY_PROMPT = """اكتب محتوى عربي حقيقي لتطبيق/موقع�
 الحقول: %s"""
 
 
-async def enrich(spec: dict) -> dict:
+async def enrich(spec: dict, hint: str = "") -> dict:
     """محتوى من الموديل لو رجع صح؛ غير كده الافتراضي بيفضل زي ما هو."""
     if spec.get("base") != "ar":
         return spec
@@ -1086,8 +1088,10 @@ async def enrich(spec: dict) -> dict:
         import asyncio  # noqa: PLC0415
         fields = ", ".join(f["ar"] for f in spec["fields"])
         prompt = _COPY_PROMPT % (spec["topic"] or spec["title"], fields)
+        if hint:
+            prompt += "\nمطلوب بالظبط: " + hint
         reply = await asyncio.wait_for(
-            mgr.chat([{"role": "user", "content": prompt}]), timeout=25)
+            mgr.chat([{"role": "user", "content": prompt}], cap=1400), timeout=25)
         text = (getattr(reply, "text", "") or getattr(reply, "content", "") or "")
         _note("enrich reply len=%d head=%r" % (len(text), text[:80]))
         raw = (text or "").strip()
