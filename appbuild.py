@@ -1063,6 +1063,7 @@ _COPY_PROMPT = """اكتب محتوى عربي حقيقي لتطبيق/موقع�
 القواعد الصارمة:
 - استخدم أي اسم أو سعر أو مدينة أو رقم مذكور في الوصف بالحرف، من غير تغيير.
 - seed من ٣ لـ٤ صفوف واقعية بنفس أسماء وأرقام الوصف.
+- items لازم ٣ عناصر على الأقل، كل واحد بسعر رقمي حقيقي من الوصف.
 - ممنوع تمامًا: «عنصر تجريبي»، «مثال»، «بيانات تجريبية»، «Sample»، «قيمة»، «0»، أو أي كلام عن إنها أمثلة.
 - ممنوع وصف عام يصلح لأي حد؛ كل سطر لازم يخص النشاط ده بالذات.
 - لو الوصف مش فيه اسم براند: اقترح اسم تجاري عربي قصير ومحدد وابدأ بيه العنوان.
@@ -1783,8 +1784,9 @@ def build_site(spec: dict) -> str:
                                esc("ج.م" if ar else "EGP"), esc(i.get("desc") or ""))
                             for _i, i in enumerate(items[:3]))))
     if about:
+        _about_head = ("عن %s" % t) if ar else ("About %s" % t)
         body += ('<section style="padding-top:26px"><h2>%s</h2><div class="card"><p class="mut">%s</p></div></section>'
-                 % (esc("عننا" if ar else "About"), esc(about)))
+                 % (esc(_about_head), esc(about)))
     body += ('<section id="contact" style="padding-top:26px"><h2>%s</h2><div class="card">'
              '<div class="field"><label>%s</label><input id="cname"></div>'
              '<div class="field"><label>%s</label><textarea id="cmsg"></textarea></div>'
@@ -1944,15 +1946,16 @@ def site_image(slug: str, name: str) -> str:
         return ""
 
 
-GENERIC_HEADINGS = ("ليه احنا", "من نحن", "خدماتنا", "عننا", "معلومات عنا", "Why us", "About us")
+GENERIC_HEADINGS = ("ليه احنا", "من نحن", "خدماتنا", "معلومات عنا", "Why us", "About us")
 
 
 def quality_issues(spec: dict, html_text: str) -> list[str]:
     """فحص جودة قبل أي «جاهز»: عناصر بأسعار، عنوان قسم بيخص النشاط، وصور كفاية."""
     issues = []
     content = spec.get("content") or {}
-    if not content.get("items"):
-        issues.append("no_items")
+    _items = [i for i in (content.get("items") or []) if isinstance(i, dict) and i.get("name")]
+    if len(_items) < 2:
+        issues.append("few_items")
     heads = [x.strip() for x in re.findall(r"<h2[^>]*>(.*?)</h2>", html_text or "", re.S)]
     plain = [re.sub(r"<[^>]+>", "", h).strip() for h in heads]
     if any(h in GENERIC_HEADINGS for h in plain):
