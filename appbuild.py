@@ -1004,11 +1004,19 @@ async def enrich(spec: dict) -> dict:
             mgr.chat([{"role": "user", "content": prompt}]), timeout=25)
         text = (getattr(reply, "text", "") or getattr(reply, "content", "") or "")
         _note("enrich reply len=%d head=%r" % (len(text), text[:80]))
-        start, end = text.find("{"), text.rfind("}")
+        raw = (text or "").strip()
+        if raw.startswith("```"):
+            raw = re.sub(r"^```[a-zA-Z]*\s*", "", raw)
+            raw = re.sub(r"\s*```\s*$", "", raw)
+        start, end = raw.find("{"), raw.rfind("}")
         if start < 0 or end <= start:
-            _note("enrich: no json in reply: %r" % (text or "")[:120])
+            _note("enrich: no json in reply: %r" % raw[:120])
             return spec
-        data = json.loads(text[start:end + 1])
+        try:
+            data = json.loads(raw[start:end + 1])
+        except Exception as exc:  # noqa: BLE001
+            _note("enrich json error: %s: %r" % (type(exc).__name__, raw[start:start + 100]))
+            return spec
         if (isinstance(data.get("title"), str) and 2 <= len(data["title"]) <= 60
                 and not _generic_copy(data["title"])):
             spec["title"] = data["title"].strip()
