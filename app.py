@@ -4780,6 +4780,62 @@ def api_selftest_say():
                    chat_id=uid, installed=SIM["installed"], events=_sim_read(0))
 
 
+@app.get("/api/selftest/gatecheck")
+@require_api_key
+def api_selftest_gatecheck():
+    """فحص منطق بوابة الاشتراك بردود تليجرام وهمية: ?status=member&member=1&mode=error&twice=1"""
+    bot = _holder.get("bot")
+    loop = _holder.get("loop")
+    ai = _holder.get("ai")
+    if bot is None or loop is None or ai is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    status = (request.args.get("status") or "member").strip()
+    member_flag = (request.args.get("member") or "") in ("1", "true", "yes")
+    mode = (request.args.get("mode") or "").strip()
+    twice = bool(request.args.get("twice"))
+
+    async def go():
+        ai.must_join_save([{"id": "-1001234567890", "title": "قناة فحص", "handle": "testchan"}])
+        orig = bot.get_chat_member
+        calls = {"n": 0}
+
+        class FakeMember:
+            pass
+
+        async def fake(chat_id, user_id, *args, **kwargs):
+            calls["n"] += 1
+            if mode == "error":
+                raise RuntimeError("simulated network failure")
+            m = FakeMember()
+            m.status = status
+            m.is_member = member_flag
+            return m
+
+        bot.get_chat_member = fake
+        try:
+            ok, missing, unknown = await ai._joined_all(bot, 999000111)
+            out = {"ok_join": ok, "missing": len(missing), "unknown": unknown, "calls": calls["n"]}
+            if twice:
+                calls["n"] = 0
+                fast1 = await ai._joined_all_fast(bot, 999000111)
+                await asyncio.sleep(1.5)
+                calls["n"] = 0
+                fast2 = await ai._joined_all_fast(bot, 999000111)
+                out["fast_first"] = list(fast1[:2])
+                out["fast_second"] = list(fast2[:2])
+                out["calls_second"] = calls["n"]
+            return out
+        finally:
+            bot.get_chat_member = orig
+            ai.must_join_save([])
+
+    try:
+        res = asyncio.run_coroutine_threadsafe(go(), loop).result(timeout=60)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, str(exc)[:160])), 502
+    return jsonify(ok=True, status=status, member=member_flag, mode=mode, **res)
+
+
 @app.get("/api/selftest/mustjoin")
 @require_api_key
 def api_selftest_mustjoin():

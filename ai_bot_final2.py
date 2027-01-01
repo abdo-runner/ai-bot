@@ -4233,6 +4233,53 @@ def history_command(bot: AsyncTeleBot) -> None:
             await bot.answer_callback_query(call.id, t("history.empty"), show_alert=True)
             return
         await bot.answer_callback_query(call.id, t("history.sent"))
+def install_429_guard(bot) -> None:
+    """حماية من 429: استنى retry_after وأعد المحاولة مرة للنداءات المهمة، واتخطى الكمالية بهدوء."""
+    try:
+        from telebot.apihelper import ApiTelegramException  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        logger.warning("429 guard: ApiTelegramException مش موجود")
+        return
+    cosmetic = ("send_chat_action", "send_message_draft", "send_rich_message_draft",
+                "set_message_reaction")
+    important = ("send_message", "send_photo", "send_video", "send_document", "send_voice",
+                 "send_audio", "answer_callback_query", "edit_message_text",
+                 "edit_message_caption", "edit_message_reply_markup", "delete_message")
+
+    def wrap(name: str) -> None:
+        orig = getattr(bot, name, None)
+        if orig is None:
+            return
+
+        async def guarded(*args, **kwargs):
+            try:
+                return await orig(*args, **kwargs)
+            except ApiTelegramException as exc:
+                if getattr(exc, "error_code", None) != 429:
+                    raise
+                retry = 0
+                try:
+                    retry = int(((exc.result_json or {}).get("parameters") or {})
+                                .get("retry_after") or 0)
+                except Exception:  # noqa: BLE001
+                    retry = 0
+                if name in cosmetic:
+                    logger.warning("429 على نداء كمالي %s — اتخطى (retry_after=%s)", name, retry)
+                    return None
+                if 0 < retry <= 15:
+                    logger.warning("429 على %s — هستنى %s ثانية وأعيد مرة", name, retry)
+                    await asyncio.sleep(retry + 0.5)
+                    return await orig(*args, **kwargs)
+                logger.warning("429 على %s — retry_after=%s كبير، مش هعيد", name, retry)
+                raise
+
+        setattr(bot, name, guarded)
+
+    for _name in important + cosmetic:
+        wrap(_name)
+    logger.info("429 guard installed on %d methods", len(important) + len(cosmetic))
+
+
 def stop_command(bot: AsyncTeleBot) -> None:
     """‏/stop: إلغاء أي شغل شغال أو مستني — مسموح دايمًا حتى لو مش مشترك في القناة."""
 
@@ -7880,6 +7927,10 @@ def register(bot: AsyncTeleBot) -> None:
     settings_command(bot)
     session_command(bot)
     history_command(bot)
+    try:
+        install_429_guard(bot)
+    except Exception:  # noqa: BLE001
+        logger.exception('429 guard install failed')
     stop_command(bot)
     reset_command(bot)
     language_command(bot)
