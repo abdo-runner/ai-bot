@@ -5401,6 +5401,7 @@ def api_selftest_extra():
             res["att"] = "err"
         try:
             res["voice"] = await ai.ChatSetting.fetch(uid, "voice:tts") or ""
+            res["vdbg"] = await ai.ChatSetting.fetch(uid, "voice:dbg") or ""
             res["reciter"] = await ai.ChatSetting.fetch(uid, "voice:reciter") or ""
         except Exception:  # noqa: BLE001
             pass
