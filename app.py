@@ -455,6 +455,8 @@ def _boot() -> None:
 
         STATE["bot_id"] = getattr(bot, "bot_id", None)
         STATE["ready"] = True
+        # الإقلاع نجح: أي خطأ قديم من محاولة سابقة بيتشال عشان /healthz مايفضلش أحمر
+        _holder["error"] = None
         log(f"جاهز — bot_id={STATE['bot_id']}")
 
         async def _heartbeat() -> None:

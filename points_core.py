@@ -119,18 +119,24 @@ def config() -> dict:
                         except (TypeError, ValueError):
                             pass
                 tops = saved.get("topups")
-                if isinstance(tops, list) and tops:
+                # الباقات القديمة (ج.م، من غير اسم ومن غير سعر دولار) بتتبدّل بالجديدة مرة واحدة
+                legacy = bool(tops) and any(
+                    not isinstance(item, dict) or "name" not in item or "price_usd" not in item
+                    for item in (tops if isinstance(tops, list) else []))
+                if legacy:
+                    cfg["topups"] = json.loads(json.dumps(DEFAULT_POINTS["topups"]))
+                    accounts._exec(conn, "INSERT INTO key_values (key, value) VALUES (?,?)"
+                                         " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                                   (KV_KEY, json.dumps(cfg, ensure_ascii=False)))
+                elif isinstance(tops, list) and tops:
                     clean = []
                     for item in tops:
                         try:
                             clean.append({"name": str(item.get("name") or ("%d نقطة" % int(item["points"]))),
                                           "points": int(item["points"]),
-                                          "price_usd": float(item.get("price_usd")
-                                                             if item.get("price_usd") is not None
-                                                             else item.get("price") or 0)})
+                                          "price_usd": float(item.get("price_usd") or 0)})
                         except (KeyError, TypeError, ValueError):
                             continue
-                    # الباقات القديمة (ج.م) بتتبدّل بالباقات الجديدة بالدولار مرة واحدة
                     if clean and all(item.get("price_usd") for item in clean):
                         cfg["topups"] = clean
     return cfg
