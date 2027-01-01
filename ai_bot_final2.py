@@ -8437,6 +8437,13 @@ def _clean_out(text: str) -> str:
 # وأي عطل في الإضافات بيرجع بهدوء للمسار القديم بدل ما يوقف البوت.
 # =====================================================================================
 
+async def _edit_kw(bot, text, chat_id, message_id, reply_markup=None):
+    """تعديل رسالة بهدوء: لو الرسالة اتمسحت أو مفيش تغيير، مايوقعش الهاندلر."""
+    try:
+        await safe_edit(bot, chat_id, message_id, text, reply_markup=reply_markup)
+    except Exception:  # noqa: BLE001
+        logger.exception("extra edit failed")
+
 ATT_LIMIT_FALLBACK = 40
 TK_PENDING: set = set()          # مستخدمين مستنيين يكتبوا نص التذكرة
 TK_REPLY: dict = {}              # أدمن بيرد على تذكرة → رقم التذكرة
@@ -8899,6 +8906,7 @@ def extra_features(bot: AsyncTeleBot) -> None:
     # ---------- callbacks: كارت النتيجة ----------
     @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("rc:"))
     async def _rc(call: CallbackQuery) -> None:
+        logger.info("EXTRA-CB %s uid=%s", (call.data or ""), getattr(call.from_user, "id", 0))
         if call.from_user is None:
             await bot.answer_callback_query(call.id)
             return
@@ -8971,6 +8979,7 @@ def extra_features(bot: AsyncTeleBot) -> None:
     # ---------- callbacks: الصوت ----------
     @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("vc:"))
     async def _vc(call: CallbackQuery) -> None:
+        logger.info("EXTRA-CB %s uid=%s", (call.data or ""), getattr(call.from_user, "id", 0))
         if call.from_user is None:
             await bot.answer_callback_query(call.id)
             return
@@ -8979,14 +8988,14 @@ def extra_features(bot: AsyncTeleBot) -> None:
         action = (call.data or "")[3:]
         if action == "close":
             await bot.answer_callback_query(call.id)
-            await bot.edit_message_text("تم.", chat_id=call.message.chat.id,
+            await _edit_kw(bot, "تم.", chat_id=call.message.chat.id,
                                         message_id=call.message.message_id)
             return
         if action == "tts":
             rows = [[(name, "vc:settts:%d" % i, "primary")] for i, (name, _v) in enumerate(VOICE_CHOICES)]
             rows.append([("↩️ رجوع", "vc:home", "danger")])
             await bot.answer_callback_query(call.id)
-            await bot.edit_message_text("أصوات ذكية — اختار صوت الرد الصوتي:",
+            await _edit_kw(bot, "أصوات ذكية — اختار صوت الرد الصوتي:",
                                         chat_id=call.message.chat.id, message_id=call.message.message_id,
                                         reply_markup=inline(rows))
             return
@@ -8998,6 +9007,7 @@ def extra_features(bot: AsyncTeleBot) -> None:
                 await bot.answer_callback_query(call.id, "مش موجود", show_alert=True)
                 return
             await ChatSetting.put(uid, "voice:tts", val)
+            logger.info("EXTRA-CB voice-set uid=%s val=%s", uid, val)
             await bot.answer_callback_query(call.id, "الصوت بقى: %s" % name, show_alert=False)
             return
         if action == "rec":
@@ -9008,7 +9018,7 @@ def extra_features(bot: AsyncTeleBot) -> None:
             rows = [[(r["name"], "vc:setrec:%d" % i, "primary")] for i, r in enumerate(reciters[:8])]
             rows.append([("↩️ رجوع", "vc:home", "danger")])
             await bot.answer_callback_query(call.id)
-            await bot.edit_message_text("قرّاء mp3quran — اختار القارئ:",
+            await _edit_kw(bot, "قرّاء mp3quran — اختار القارئ:",
                                         chat_id=call.message.chat.id, message_id=call.message.message_id,
                                         reply_markup=inline(rows))
             return
@@ -9039,7 +9049,7 @@ def extra_features(bot: AsyncTeleBot) -> None:
             return
         if action == "home":
             await bot.answer_callback_query(call.id)
-            await bot.edit_message_text("اختار من اللستتين:", chat_id=call.message.chat.id,
+            await _edit_kw(bot, "اختار من اللستتين:", chat_id=call.message.chat.id,
                                         message_id=call.message.message_id,
                                         reply_markup=_voice_markup(user))
             return
@@ -9048,6 +9058,7 @@ def extra_features(bot: AsyncTeleBot) -> None:
     # ---------- callbacks: تعديل البوت ----------
     @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("tw:"))
     async def _tw(call: CallbackQuery) -> None:
+        logger.info("EXTRA-CB %s uid=%s", (call.data or ""), getattr(call.from_user, "id", 0))
         if call.from_user is None or not is_unlimited(int(call.from_user.id)):
             await bot.answer_callback_query(call.id, "ده لصاحب البوت بس", show_alert=True)
             return
@@ -9069,7 +9080,7 @@ def extra_features(bot: AsyncTeleBot) -> None:
             text = "%s — %s\n\n%s\n%s\n\n%s" % (name, applied, before, after,
                                                 "دوس طبّق عشان يتفعّل." if pid not in ids else "دوس شيل عشان يتوقف.")
             await bot.answer_callback_query(call.id)
-            await bot.edit_message_text(
+            await _edit_kw(bot, 
                 text, chat_id=call.message.chat.id, message_id=call.message.message_id,
                 reply_markup=inline([[("✅ طبّق" if pid not in ids else "✖️ شيل", "tw:apply:" + pid, "success"),
                                       ("↩️ رجوع", "tw:list", "danger")]]))
@@ -9087,8 +9098,9 @@ def extra_features(bot: AsyncTeleBot) -> None:
                 ids.append(pid)
                 await _tweak_log_add("on", preset[1])
             await _tweaks_save(ids)
+            logger.info("EXTRA-CB tweak-apply ids=%s", ids)
             await bot.answer_callback_query(call.id, "اتطبّق")
-            await bot.edit_message_text(
+            await _edit_kw(bot, 
                 "تعديل البوت — الفعّال دلوقتي: %s" % ("، ".join(
                     table[i][1] for i in ids if i in table) or "مفيش"),
                 chat_id=call.message.chat.id, message_id=call.message.message_id,
@@ -9109,7 +9121,7 @@ def extra_features(bot: AsyncTeleBot) -> None:
             await _tweaks_save(ids)
             await _tweak_log_add("undo", name)
             await bot.answer_callback_query(call.id, "اتلغى: %s" % name)
-            await bot.edit_message_text("تعديل البوت — الفعّال دلوقتي: %s" % ("، ".join(
+            await _edit_kw(bot, "تعديل البوت — الفعّال دلوقتي: %s" % ("، ".join(
                 table[i][1] for i in ids if i in table) or "مفيش"),
                 chat_id=call.message.chat.id, message_id=call.message.message_id,
                 reply_markup=_tweak_markup(ids))
@@ -9125,13 +9137,13 @@ def extra_features(bot: AsyncTeleBot) -> None:
                                    "شال " if e.get("action") == "off" else "تراجع عن ") + str(e.get("name")))
                      for e in log[:10]]
             await bot.answer_callback_query(call.id)
-            await bot.edit_message_text("📜 سجل تعديلات البوت:\n" + ("\n".join(lines) or "فاضي"),
+            await _edit_kw(bot, "📜 سجل تعديلات البوت:\n" + ("\n".join(lines) or "فاضي"),
                                         chat_id=call.message.chat.id, message_id=call.message.message_id,
                                         reply_markup=inline([[("↩️ رجوع", "tw:list", "danger")]]))
             return
         # tw:list
         await bot.answer_callback_query(call.id)
-        await bot.edit_message_text(
+        await _edit_kw(bot, 
             "تعديل البوت — الفعّال دلوقتي: %s" % ("، ".join(table[i][1] for i in ids if i in table) or "مفيش"),
             chat_id=call.message.chat.id, message_id=call.message.message_id,
             reply_markup=_tweak_markup(ids))
@@ -9139,6 +9151,7 @@ def extra_features(bot: AsyncTeleBot) -> None:
     # ---------- callbacks: التذاكر (أدمن) ----------
     @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("tk:"))
     async def _tk(call: CallbackQuery) -> None:
+        logger.info("EXTRA-CB %s uid=%s", (call.data or ""), getattr(call.from_user, "id", 0))
         if call.from_user is None:
             await bot.answer_callback_query(call.id)
             return
@@ -9150,7 +9163,7 @@ def extra_features(bot: AsyncTeleBot) -> None:
             items = await _tickets_load()
             open_count = len([i for i in items if i.get("status") == "open"])
             await bot.answer_callback_query(call.id)
-            await bot.edit_message_text("تذاكر مفتوحة: %d" % open_count,
+            await _edit_kw(bot, "تذاكر مفتوحة: %d" % open_count,
                                         chat_id=call.message.chat.id, message_id=call.message.message_id,
                                         reply_markup=_tickets_markup(items))
             return
@@ -9167,7 +9180,7 @@ def extra_features(bot: AsyncTeleBot) -> None:
             if item.get("replies"):
                 body += "\n\nالردود:\n" + "\n".join("- " + str(r.get("text")) for r in item["replies"])
             await bot.answer_callback_query(call.id)
-            await bot.edit_message_text(body, chat_id=call.message.chat.id,
+            await _edit_kw(bot, body, chat_id=call.message.chat.id,
                                         message_id=call.message.message_id,
                                         reply_markup=inline([
                                             [("✍️ رد", "tk:reply:%s" % tid, "primary"),
@@ -9185,7 +9198,7 @@ def extra_features(bot: AsyncTeleBot) -> None:
             await _ticket_update(int(tid), status="closed")
             await bot.answer_callback_query(call.id, "اتقفلت")
             items = await _tickets_load()
-            await bot.edit_message_text("تذاكر مفتوحة: %d" % len([i for i in items if i.get("status") == "open"]),
+            await _edit_kw(bot, "تذاكر مفتوحة: %d" % len([i for i in items if i.get("status") == "open"]),
                                         chat_id=call.message.chat.id, message_id=call.message.message_id,
                                         reply_markup=_tickets_markup(items))
             return
