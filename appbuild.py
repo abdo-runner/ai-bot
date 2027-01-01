@@ -637,6 +637,39 @@ def _store_sync(slug: str, html_text: str, meta: dict) -> bool:
         return False
 
 
+def apply_edit(slug: str, ask: str) -> tuple[bool, str, int]:
+    """يعدّل صفحة موجودة على نفس الـslug. بيرجع (نجح؟، رسالة، حجم)."""
+    rec = fetch(slug)
+    if rec is KV_DOWN:
+        return False, "لسه بجهز، جرّب بعد ثانية", 0
+    if not rec:
+        return False, "مفيش حاجة بالرابط ده", 0
+    ask = (ask or "").strip()[:400]
+    if not ask:
+        return False, "اكتب التعديل المطلوب", 0
+    html_new = _quick_edit(rec.get("html") or "", ask)
+    if not html_new:
+        prompt = ("ده كود صفحة HTML شغالة. عدّلها حسب الطلب، وارجع HTML كامل بس "
+                  "من غير أي شرح ومن غير ```:\n\nالطلب: %s\n\nالكود:\n%s"
+                  % (ask, (rec.get("html") or "")[:12000]))
+        out = (_model_sync(prompt, timeout=70) or "").strip()
+        a, b = out.find("<!doctype"), out.rfind("</html>")
+        if a < 0 or b <= a:
+            a, b = out.find("<html"), out.rfind("</html>")
+        if a < 0 or b <= a:
+            _note("edit model unusable: %r" % out[:120])
+            return False, "مش عارف أعدّل الطلب ده — جرّب صيغة أوضح", 0
+        html_new = out[a:b + 7]
+    meta = dict(rec.get("meta") or {})
+    meta["at"] = int(time.time())
+    meta["edited"] = True
+    if not _store_sync(slug, html_new, meta):
+        return False, "الحفظ فشل", 0
+    back = fetch(slug)
+    ok = bool(back) and back is not KV_DOWN and back.get("html") == html_new
+    return ok, ("اتعدّل" if ok else "الحفظ مش متأكد منه"), len(html_new)
+
+
 try:  # نفس أسلوب onboard_boot: مفيش تعديل في app.py غير سطر الاستيراد
     import flask as _flask  # noqa: PLC0415
 

@@ -1053,6 +1053,50 @@ def publish_mark():
     return jsonify(ok=True, item=rec)
 
 
+EDIT_VERBS = ("غير", "غيّر", "عدل", "عدّل", "خلي", "خلّي", "بدل", "بدّل", "زود", "زوّد")
+EDIT_OBJECTS = ("اللون", "لون", "العنوان", "عنوان", "الاسم", "اسم", "القسم", "قسم", "الخط", "خط")
+
+
+def _edit_fast_path(bot, ai, msg: dict) -> bool:
+    """«غيّر اللون/العنوان» على آخر حاجة اتبنت — على نفس اللينك، وبتأكيد بعد الفحص."""
+    text = (msg.get("text") or "").strip()
+    chat = msg.get("chat") or {}
+    frm = msg.get("from") or {}
+    if not text or chat.get("type") != "private" or not frm.get("id"):
+        return False
+    low = text.lower()
+    if not any(v in low for v in EDIT_VERBS):
+        return False
+    if not any(o in low for o in EDIT_OBJECTS):
+        return False
+    uid = int(frm["id"])
+    loop = _holder["loop"]
+    slug = ""
+    try:
+        slug = asyncio.run_coroutine_threadsafe(
+            ai.ChatSetting.fetch(uid, "build:last_slug"), loop).result(timeout=20) or ""
+    except Exception:  # noqa: BLE001
+        slug = ""
+    if not slug:
+        return False
+    try:
+        import appbuild as _ab  # noqa: PLC0415
+        ok, note, size = _ab.apply_edit(str(slug), text)
+    except Exception as exc:  # noqa: BLE001
+        app.logger.error("edit fast path failed: %s: %s", type(exc).__name__, str(exc)[:120])
+        return False
+    url = (_holder.get("public_url") or "").rstrip("/") + "/a/" + str(slug)
+    if not url.startswith("http"):
+        url = "https://ai-bot-xxif.onrender.com/a/" + str(slug)
+    reply = ("اتعدّل على نفس اللينك: " + url) if ok else (note + " — ما اتعملش تعديل.")
+    try:
+        asyncio.run_coroutine_threadsafe(bot.send_message(chat.get("id"), reply), loop).result(timeout=30)
+        app.logger.info("edit fast path: uid=%s slug=%s ok=%s bytes=%s", uid, slug, ok, size)
+    except Exception as exc:  # noqa: BLE001
+        app.logger.error("edit fast path send failed: %s", type(exc).__name__)
+    return True
+
+
 SHOW_WORDS = ("وريني شكله", "ورّيني شكله", "وريني الموقع", "ورّيني الموقع", "شكله ايه",
               "صورة الموقع", "وريني التطبيق", "ورّيني التطبيق")
 
@@ -1181,7 +1225,8 @@ def hook(secret: str):
         app.logger.exception("publish capture failed")
     # «امسك لي قناة» — رد ثابت قبل أي هاندلر تاني: مفيش «مقدرش» ومفيش موديل
     try:
-        if _channel_fast_path(bot, ai, msg) or _show_site_fast_path(bot, ai, msg):
+        if (_channel_fast_path(bot, ai, msg) or _show_site_fast_path(bot, ai, msg)
+                or _edit_fast_path(bot, ai, msg)):
             STATE["updates"] += 1
             return "", 200
     except Exception as _exc:  # noqa: BLE001
@@ -4631,7 +4676,8 @@ def api_selftest_say():
                                "from": {"id": uid}, "text": text}}
     try:  # نفس المسار السريع اللي في الويبهوك — الاختبار يمشي على الكود الحقيقي
         if (_channel_fast_path(bot, _holder["ai"], payload_pre.get("message") or {})
-                or _show_site_fast_path(bot, _holder["ai"], payload_pre.get("message") or {})):
+                or _show_site_fast_path(bot, _holder["ai"], payload_pre.get("message") or {})
+                or _edit_fast_path(bot, _holder["ai"], payload_pre.get("message") or {})):
             return jsonify(ok=True, ms=0, error="", chat_id=payload_pre.get("message", {}).get("chat", {}).get("id"),
                            installed=SIM["installed"], events=_sim_read(0))
     except Exception as _exc:  # noqa: BLE001
