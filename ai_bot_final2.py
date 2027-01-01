@@ -6676,45 +6676,24 @@ _CARD_LABELS = getattr(_commerce, "METHOD_LABELS", {})
 
 
 def card_text(row: dict, who: str = "", photo_note: str = "") -> str:
-    """نص إشعار الدفع الكامل: صورة + مين دفع + المبلغ + النقاط والباقة + الطريقة + الوقت + رقم الدفعة."""
+    """نص إشعار الدفع — نفس النسخة القديمة اللي كانت بتوصل، بالحرف."""
     method = _CARD_LABELS.get(row.get("method") or "", row.get("method") or "—")
-    points = int(row.get("points") or 0)
-    package = ""
-    try:
-        import points_core as _pts  # noqa: PLC0415
-        for item in _pts.topup_options():
-            if int(item.get("points") or 0) == points:
-                package = str(item.get("name") or "")
-                break
-    except Exception:  # noqa: BLE001
-        package = ""
-    created = str(row.get("created") or "")
-    try:
-        created = created.replace("T", " ").replace("Z", " UTC")[:16]
-    except Exception:  # noqa: BLE001
-        pass
-    lines = ["💰 طلب شحن جديد #%s" % (row.get("id") or "—")]
-    if photo_note:
-        lines.append(photo_note)
-    lines += [
-        "👤 اللي دفع: %s" % (who or row.get("sender_ref") or row.get("email") or "—"),
-        "🆔 تليجرام: %s" % (row.get("tg_id") or "—"),
-        "💵 المبلغ: $%g" % float(row.get("amount_usd") or 0),
-        "🪙 النقاط: %s نقطة%s" % (points, (" (" + package + ")") if package else ""),
-        "💳 الطريقة: %s" % method,
-        "✍️ رقم/اسم المُحوِّل: %s" % ((row.get("sender_ref") or "").strip() or "—"),
-        "🕒 الوقت: %s" % (created or "—"),
-        "",
-        "مفيش أي حاجة بتتفتح غير لما تدوس تأكيد.",
-    ]
-    return "\n".join(lines)
+    ref = (row.get("sender_ref") or "").strip() or "—"
+    amount = row.get("currency") or ""
+    body = (f"طلب دفع #{row.get('id')}\n"
+            f"👤 {who or '—'}\n"
+            f"💵 {float(row.get('amount_usd') or 0):g} {amount}\n"
+            f"🏦 {method}\n"
+            f"🔖 المُحوِّل: {ref}\n\n"
+            "مفيش أي حاجة بتتفتح غير لما تدوس قبول.")
+    return (photo_note + "\n" + body) if photo_note else body
 
 
 def card_keyboard(pid: int):
     from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup  # noqa: PLC0415
     kb = InlineKeyboardMarkup()
-    kb.row(InlineKeyboardButton("✅ تأكيد #%s" % pid, callback_data=f"pay:ok:{pid}"),
-           InlineKeyboardButton("❌ رفض #%s" % pid, callback_data=f"pay:no:{pid}"))
+    kb.row(InlineKeyboardButton("✅ تأكيد", callback_data=f"pay:ok:{pid}"),
+           InlineKeyboardButton("❌ إلغاء", callback_data=f"pay:no:{pid}"))
     return kb
 
 
