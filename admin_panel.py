@@ -442,6 +442,7 @@ img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px s
 <button data-t="buttons">أزرار البوت</button>
 <button data-t="texts">نصوص البوت</button>
 <button data-t="cast">برودكاست</button>
+<button data-t="edit">تعديل البوت</button>
 <button data-t="subs">قنوات الاشتراك</button>
 <button data-t="data">البيانات والنسخ</button>
 </nav>
@@ -495,6 +496,15 @@ img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px s
 <pre id="castOut">—</pre></div>
 <div id="castList"></div></section>
 
+<section id="edit"><h2>تعديل البوت بالكلام</h2>
+<div class="card mut">اكتب طلبك بالعربي (زي «غيّر رسالة الترحيب» أو «خلي سعر الصورة ٢ نقطة»). هجهّز تغيير مقترح وأعرضه قبل/بعد — مفيش أي تطبيق غير لما تدوس «طبّق».</div>
+<div class="card"><textarea id="beReq" placeholder="اكتب طلبك هنا…"></textarea>
+<div class="row" style="margin-top:10px"><button class="act pri" onclick="bePlan()">اقترح التغيير</button>
+<button class="act" onclick="beHistory()">تاريخ التعديلات</button></div>
+<div id="bePlanBox"></div>
+<pre id="beOut">—</pre></div>
+<div class="card"><h2>التعديلات</h2><div id="beLog"></div></div></section>
+
 <section id="subs"><h2>قنوات الاشتراك الإجباري</h2>
 <div class="card mut">القنوات اللي المستخدم لازم يشترك فيها قبل ما يستخدم البوت. الإضافة بتتأكد من تليجرام إن البوت مشرف في القناة — لو مش مشرف مش هتتحفظ.</div>
 <div class="card"><div class="row"><input id="subVal" placeholder="@channel أو -100..." style="flex:1"><button class="act pri" onclick="addSub()">إضافة قناة</button><button class="act" onclick="loadSubs()">تحديث</button></div>
@@ -530,7 +540,7 @@ function load(t){
  const sec=document.getElementById(t);
  const fn=({ov:loadOverview,pay:loadPayments,users:loadUsers,points:loadPoints,methods:loadMethods,
   models:loadProviders,buttons:loadButtons,texts:loadTexts,cast:loadCasts,data:loadData,
-  subs:loadSubs}[t]||null);
+  subs:loadSubs,edit:loadEdit}[t]||null);
  if(!sec||!fn) return;
  const n=_note(sec); n.textContent='بيحمّل…'; n.style.display='block';
  Promise.resolve().then(fn).catch(e=>{n.textContent='حصلت مشكلة: '+((e&&e.message)||e)+' — دوس تاني على التبويب';n.style.display='block'})
@@ -579,6 +589,52 @@ async function savePoints(){try{const body={};
  const d=await api('/admin/api/points',{method:'POST',body:JSON.stringify(body)});
  document.getElementById('ptOut').textContent='اتحفظ: '+JSON.stringify(d.points);loadPoints();
 }catch(e){document.getElementById('ptOut').textContent=e.message}}
+
+let BE_PLAN=null;
+function _beDiff(before,after){return '<div class="row" style="gap:10px;margin:6px 0">'+
+ '<div style="flex:1;background:#2a1418;border:1px solid #4a2028;border-radius:10px;padding:10px">'+
+ '<div class="mut">قبل</div><div>'+esc(before==null?'(مفيش — جديد)':before)+'</div></div>'+
+ '<div style="flex:1;background:#12251d;border:1px solid #1f4a37;border-radius:10px;padding:10px">'+
+ '<div class="mut">بعد</div><div>'+esc(after==null?'(يتشال)':after)+'</div></div></div>'}
+async function loadEdit(){beHistory()}
+async function bePlan(){const q=(document.getElementById('beReq').value||'').trim();
+ if(!q){document.getElementById('beOut').textContent='اكتب طلبك الأول';return}
+ document.getElementById('beOut').textContent='بفهم الطلب وأجهّز الاقتراح…';BE_PLAN=null;
+ document.getElementById('bePlanBox').innerHTML='';
+ try{const d=await api('/admin/api/botedit/plan',{method:'POST',body:JSON.stringify({request:q})});
+  BE_PLAN=d;
+  let html='<div class="card"><h2>الاقتراح #'+d.id+'</h2>';
+  html+='<div class="mut">النوع: '+esc(d.kind)+' · الهدف: '+esc(d.key||'—')+'</div>';
+  if(d.can_apply){html+=_beDiff(d.before,d.after)}
+  if(d.summary)html+='<div style="margin-top:8px">'+esc(d.summary)+'</div>';
+  if(d.impact)html+='<div class="mut">الأثر: '+esc(d.impact)+'</div>';
+  if(d.question)html+='<div class="pill warn" style="margin-top:8px">'+esc(d.question)+'</div>';
+  if(d.needs_deploy)html+='<div class="pill warn" style="margin-top:8px">التغيير ده محتاج كود وديبلوي — مش هيتطبق من هنا</div>';
+  if(d.can_apply){html+='<div class="row" style="margin-top:10px">'+
+   '<button class="act ok" onclick="beApply('+d.id+','+(d.needs_confirm?'true':'false')+')">طبّق</button>'+
+   (d.needs_confirm?'<span class="pill warn">ده تغيير في أسعار النقاط — محتاج تأكيد منفصل</span>':'')+'</div>'}
+  html+='</div>';document.getElementById('bePlanBox').innerHTML=html;
+  document.getElementById('beOut').textContent='جاهز للمراجعة';
+ }catch(e){document.getElementById('beOut').textContent=e.message}}
+async function beApply(id,needsConfirm){
+ if(needsConfirm&&!confirm('ده تغيير في أسعار النقاط — متأكد؟'))return;
+ if(!confirm('أطبّق التغيير #'+id+'؟'))return;
+ try{const d=await api('/admin/api/botedit/apply',{method:'POST',
+  body:JSON.stringify({id:id,confirm_points:!!needsConfirm})});
+  document.getElementById('beOut').textContent=(d.ok?'اتطبق ✅ ':'رجع ↩️ ')+(d.note||'')+
+   ' — '+esc(d.key||'')+' = '+esc(d.after);
+  beHistory();
+ }catch(e){document.getElementById('beOut').textContent=e.message}}
+async function beHistory(){try{const d=await api('/admin/api/botedit/history');
+ const rows=(d.items||[]).map(x=>'<tr><td>#'+x.id+'</td><td>'+esc(x.at||'')+'</td><td>'+esc(x.request||'')+
+  '</td><td>'+esc(x.kind||'')+'</td><td>'+esc(x.target||'')+'</td><td><span class="pill">'+esc(x.status||'')+'</span></td>'+
+  '<td><button class="act bad" onclick="beUndo('+x.id+')">رجّع</button></td></tr>').join('');
+ document.getElementById('beLog').innerHTML=rows?('<table><tr><th>#</th><th>الوقت</th><th>الطلب</th><th>النوع</th><th>الهدف</th><th>الحالة</th><th></th></tr>'+rows+'</table>'):'<div class="mut">مفيش تعديلات لسه</div>';
+}catch(e){document.getElementById('beLog').textContent=e.message}}
+async function beUndo(id){if(!confirm('أرجّع القيمة اللي قبل التعديل #'+id+'؟'))return;
+ try{const d=await api('/admin/api/botedit/undo',{method:'POST',body:JSON.stringify({id:id})});
+  document.getElementById('beOut').textContent='رجعت: '+esc(d.key||'')+' = '+esc(d.restored);beHistory();
+ }catch(e){document.getElementById('beOut').textContent=e.message}}
 
 async function loadSubs(){try{const d=await api('/admin/api/subchannels');
  const list=(d.channels||[]);
@@ -863,6 +919,58 @@ def register(app) -> None:
         except Exception as exc:  # noqa: BLE001
             return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
         return jsonify(ok=True, **data)
+
+    # ---------------------------------------------------- تعديل البوت
+    @app.get("/admin/api/botedit/history")
+    @require_admin
+    def admin_botedit_history():
+        import botedit  # noqa: PLC0415
+        return jsonify(ok=True, items=botedit.history(40))
+
+    @app.post("/admin/api/botedit/plan")
+    @require_admin
+    def admin_botedit_plan():
+        import botedit  # noqa: PLC0415
+        payload = request.get_json(silent=True) or {}
+        request_text = str(payload.get("request") or "")[:800]
+
+        def ask(messages):
+            def factory(ai):
+                async def go():
+                    res = await ai.manager.chat(messages)
+                    return getattr(res, "text", "") or ""
+                return go()
+            return _run(factory, timeout=60)
+
+        out = botedit.plan(request_text, ask)
+        log_action("botedit_plan", request_text[:120])
+        return jsonify(**out), (200 if out.get("ok") else 400)
+
+    @app.post("/admin/api/botedit/apply")
+    @require_admin
+    def admin_botedit_apply():
+        import botedit  # noqa: PLC0415
+        payload = request.get_json(silent=True) or {}
+        try:
+            pid = int(payload.get("id"))
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error="رقم الاقتراح غلط"), 400
+        out = botedit.apply(pid, bool(payload.get("confirm_points")))
+        log_action("botedit_apply", "#%s %s" % (pid, out.get("status") or ""))
+        return jsonify(**out), (200 if out.get("ok") else 400)
+
+    @app.post("/admin/api/botedit/undo")
+    @require_admin
+    def admin_botedit_undo():
+        import botedit  # noqa: PLC0415
+        payload = request.get_json(silent=True) or {}
+        try:
+            pid = int(payload.get("id"))
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error="رقم التعديل غلط"), 400
+        out = botedit.undo(pid)
+        log_action("botedit_undo", "#%s" % pid)
+        return jsonify(**out), (200 if out.get("ok") else 400)
 
     # -------------------------------------------------- قنوات الاشتراك
     @app.get("/admin/api/subchannels")
