@@ -5302,7 +5302,7 @@ def api_selftest_paycard():
         return jsonify(ok=False, **out)
     text = "دفعة تجريبية للفحص: #%s · %s$ · %s نقطة" % (row.get("id"), row.get("amount_usd"),
                                                        row.get("points"))
-    photo = row.get("photo_file_id") or ""
+    photo = row.get("photo_file_id") or (request.args.get("photo") or "")
     started = time.time()
     try:
         if photo:
