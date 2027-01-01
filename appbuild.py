@@ -269,7 +269,7 @@ def register(app) -> None:
         if raw_intent in ("app", "website", "doc", "video"):
             intent = raw_intent
         else:
-            intent = guess_intent(topic)
+            intent = guess_intent(topic) or "website"
             _note("studio intent inferred: %s (%r)" % (intent, topic[:60]))
         values = data.get("values") or {}
         if not topic:
@@ -1061,7 +1061,7 @@ def guess_intent(topic: str) -> str:
         return "app"
     if any(w in low for w in _SITE_WORDS):
         return "website"
-    return "website"
+    return ""
 
 
 def make_spec(intent: str, values: dict, topic: str, ui_lang: str = "ar") -> dict:
@@ -2291,6 +2291,11 @@ async def flow_go(bot, chat_id: int, uid: int, intent: str, values: dict,
     values = dict(values or {})
     lang = await _ui_lang(uid)
     topic = (values.get("topic") or "").strip()
+    if intent in ("app", "website"):
+        _g = guess_intent(topic)
+        if _g and _g != intent:
+            _note("flow intent corrected: %s -> %s (%r)" % (intent, _g, topic[:60]))
+            intent = _g
     title_hint = topic[:50] or ("تطبيق" if intent == "app" else "موقع")
     if gate is not None:
         try:
@@ -2313,6 +2318,22 @@ async def flow_go(bot, chat_id: int, uid: int, intent: str, values: dict,
     except Exception:  # noqa: BLE001
         pass
     html_text, meta = build(spec)
+    # بوابة جودة في مسار البوت كمان: محاولة تانية لو المخرج ضعيف
+    _issues = quality_issues(spec, html_text)
+    if _issues:
+        _note("flow quality attempt1: %s" % ",".join(_issues))
+        try:
+            _hint = "عناصر items بأسعار حقيقية، عنوان why يخص النشاط، وimg إنجليزي قصير"
+            _spec2 = dict(spec)
+            _spec2.pop("content", None)
+            _spec2 = await enrich(_spec2, hint=_hint)
+            _html2, _meta2 = build(_spec2)
+            if len(quality_issues(_spec2, _html2)) < len(_issues):
+                spec, html_text, meta = _spec2, _html2, _meta2
+                _issues = quality_issues(spec, html_text)
+                _note("flow quality attempt2: %s" % (",".join(_issues) or "ok"))
+        except Exception as _exc:  # noqa: BLE001
+            _note("flow retry failed: %s" % type(_exc).__name__)
     stored = False
     try:
         stored = await publish(spec["slug"], html_text, meta)
