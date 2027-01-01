@@ -1053,6 +1053,54 @@ def publish_mark():
     return jsonify(ok=True, item=rec)
 
 
+SHOW_WORDS = ("وريني شكله", "ورّيني شكله", "وريني الموقع", "ورّيني الموقع", "شكله ايه",
+              "صورة الموقع", "وريني التطبيق", "ورّيني التطبيق")
+
+
+def _show_site_fast_path(bot, ai, msg: dict) -> bool:
+    """«ورّيني شكله» — يبعت صورة معاينة آخر حاجة اتبنت للمستخدم."""
+    text = (msg.get("text") or "").strip()
+    chat = msg.get("chat") or {}
+    frm = msg.get("from") or {}
+    if not text or chat.get("type") != "private" or not frm.get("id"):
+        return False
+    if text not in SHOW_WORDS:
+        return False
+    uid = int(frm["id"])
+    loop = _holder["loop"]
+    slug = ""
+    try:
+        slug = asyncio.run_coroutine_threadsafe(
+            ai.ChatSetting.fetch(uid, "build:last_slug"), loop).result(timeout=20) or ""
+    except Exception:  # noqa: BLE001
+        slug = ""
+    if not slug:
+        asyncio.run_coroutine_threadsafe(
+            bot.send_message(chat.get("id"), "لسه مبنيتش حاجة — قوللي عايز إيه وأنا أعمله."),
+            loop).result(timeout=30)
+        return True
+    path = ""
+    try:
+        import appbuild as _ab  # noqa: PLC0415
+        path = _ab.preview_png(str(slug))
+    except Exception as exc:  # noqa: BLE001
+        app.logger.error("show preview failed: %s: %s", type(exc).__name__, str(exc)[:120])
+    if not path:
+        asyncio.run_coroutine_threadsafe(
+            bot.send_message(chat.get("id"), "مش قادر أطلع صورته دلوقتي — جرّب تاني بعد شوية."),
+            loop).result(timeout=30)
+        return True
+    try:
+        from telebot.types import InputFile  # noqa: PLC0415
+        asyncio.run_coroutine_threadsafe(
+            bot.send_photo(chat.get("id"), InputFile(path), caption="ده شكله دلوقتي."),
+            loop).result(timeout=60)
+        app.logger.info("show preview sent uid=%s slug=%s", uid, slug)
+    except Exception as exc:  # noqa: BLE001
+        app.logger.error("show preview send failed: %s: %s", type(exc).__name__, str(exc)[:120])
+    return True
+
+
 def _channel_fast_path(bot, ai, msg: dict) -> bool:
     """طلب إدارة قناة: بيرد على طول من غير موديل. True يعني اتعالج هنا."""
     text = (msg.get("text") or "").strip()
@@ -1126,7 +1174,7 @@ def hook(secret: str):
         app.logger.exception("publish capture failed")
     # «امسك لي قناة» — رد ثابت قبل أي هاندلر تاني: مفيش «مقدرش» ومفيش موديل
     try:
-        if _channel_fast_path(bot, ai, msg):
+        if _channel_fast_path(bot, ai, msg) or _show_site_fast_path(bot, ai, msg):
             STATE["updates"] += 1
             return "", 200
     except Exception as _exc:  # noqa: BLE001
@@ -4575,7 +4623,8 @@ def api_selftest_say():
     payload_pre = {"message": {"chat": {"id": uid, "type": "private"},
                                "from": {"id": uid}, "text": text}}
     try:  # نفس المسار السريع اللي في الويبهوك — الاختبار يمشي على الكود الحقيقي
-        if _channel_fast_path(bot, _holder["ai"], payload_pre.get("message") or {}):
+        if (_channel_fast_path(bot, _holder["ai"], payload_pre.get("message") or {})
+                or _show_site_fast_path(bot, _holder["ai"], payload_pre.get("message") or {})):
             return jsonify(ok=True, ms=0, error="", chat_id=payload_pre.get("message", {}).get("chat", {}).get("id"),
                            installed=SIM["installed"], events=_sim_read(0))
     except Exception as _exc:  # noqa: BLE001
