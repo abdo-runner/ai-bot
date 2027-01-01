@@ -39,6 +39,7 @@ SYSTEM_PROMPT = """أنت مساعد بيعدّل بوت تليجرام اسمه
 4) kind="code": لو التغيير محتاج تعديل كود فعلي. summary = إيه اللي هيتغير، impact = أثره على المستخدم.
 
 أرجع JSON واحد فقط بالمفاتيح: kind, key, value, summary, impact, question.
+اكتب الأرقام إنجليزي (1,2,3) مش عربي، وممنوع أي كلام خارج الـJSON.
 ممنوع أي حاجة عن التوكنات أو مفاتيح الدفع أو كلمات السر.
 لو الطلب مش واضح: kind="answer" واسأل سؤال واحد بس.
 """ % ", ".join(POINTS_KEYS)
@@ -61,6 +62,15 @@ def _blocked(text: str) -> bool:
     return any(word in low for word in FORBIDDEN)
 
 
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+def _norm(value):
+    if isinstance(value, str):
+        return value.translate(_AR_DIGITS).strip()
+    return value
+
+
 def _parse(raw: str) -> dict:
     """بيستخرج JSON من رد الموديل، وبيرجع خطة آمنة لو مش عارف."""
     text = (raw or "").strip()
@@ -75,7 +85,7 @@ def _parse(raw: str) -> dict:
     kind = str(data.get("kind") or "answer").strip()
     plan = {"kind": kind,
             "key": str(data.get("key") or "").strip()[:120],
-            "value": data.get("value"),
+            "value": _norm(data.get("value")),
             "summary": str(data.get("summary") or "").strip()[:600],
             "impact": str(data.get("impact") or "").strip()[:600],
             "question": str(data.get("question") or "").strip()[:400]}
@@ -114,7 +124,26 @@ def plan(request: str, ask) -> dict:
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": "الموديل مش راد دلوقتي: %s" % type(exc).__name__}
     data = _parse(raw)
+    if data["kind"] == "answer" and not data.get("question"):
+        data = _parse(raw)
+    if data["kind"] == "answer" and raw.strip() and "{" not in raw:
+        # الموديل رد بكلام عادي: بنعيد عليه مرة واحدة بصيغة صارمة
+        try:
+            retry = ask(messages + [{"role": "assistant", "content": raw[:400]},
+                                    {"role": "user",
+                                     "content": "رجّع JSON بس بالشكل المطلوب، من غير أي كلام."}])
+            again = _parse(retry or "")
+            if again["kind"] != "answer" or again.get("question"):
+                data = again
+        except Exception:  # noqa: BLE001
+            pass
     kind = data["kind"]
+    if kind == "points":
+        try:
+            data["value"] = int(float(str(_norm(data.get("value"))).replace(",", ".")))
+        except (TypeError, ValueError):
+            data = {"kind": "answer", "question": "الرقم الجديد كام بالظبط؟",
+                    "summary": "", "impact": ""}
     if kind in ("text", "points") and not data.get("key"):
         data = {"kind": "answer", "question": "أي نص/رقم بالظبط تحب أغيّره؟",
                 "summary": "", "impact": ""}
