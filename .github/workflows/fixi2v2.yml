@@ -1,0 +1,106 @@
+name: fixi2v2
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "unused"
+        required: false
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: six images then six motion clips
+        run: |
+          python3 - <<'PATCHEOF'
+          import io
+
+          def edit(path, pairs):
+              s = io.open(path, encoding="utf-8").read()
+              for old, new in pairs:
+                  assert old in s, "anchor missing in %s: %s" % (path, old[:60])
+                  s = s.replace(old, new, 1)
+              io.open(path, "w", encoding="utf-8").write(s)
+
+          plan_i2v = '''
+
+          def plan_i2v(images, motions, size: str = "1080x1920") -> dict:
+              """صورة→فيديو: كل صورة بتتحرك بكليب ٥ ثواني. ٣ طلبات متزامنة كحد أقصى."""
+              started = time.time()
+              results: list = [None] * len(images)
+              lock = threading.Semaphore(3)
+
+              def one(i: int) -> None:
+                  with lock:
+                      for attempt in range(2):
+                          try:
+                              tid = _submit(motions[i], size, images[i])
+                              logger.info("i2v submit ok %d/%d", i + 1, len(images))
+                              results[i] = _wait(tid, time.time() + 420)
+                              return
+                          except Exception as exc:  # noqa: BLE001
+                              logger.info("i2v clip %d failed (%d): %s", i + 1, attempt + 1, str(exc)[:110])
+
+              threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(len(images))]
+              for t in threads:
+                  t.start()
+              for t in threads:
+                  t.join(timeout=480)
+              clips = [u for u in results if u]
+              logger.info("i2v done: %d/%d in %.1fs", len(clips), len(images), time.time() - started)
+              return {"ok": bool(clips), "clips": clips, "elapsed": round(time.time() - started, 1)}
+          '''
+
+          s = io.open("videobig.py", encoding="utf-8").read()
+          anchor = "def _vary(prompt: str) -> str:"
+          assert anchor in s, "vary anchor missing"
+          s = s.replace(anchor, plan_i2v.strip("\n") + "\n\n\n" + anchor, 1)
+          io.open("videobig.py", "w", encoding="utf-8").write(s)
+
+          old_block = '''        _prompts = [str((sc or {}).get("img") or "").strip() for sc in scenes]
+                  _prompts = [x for x in _prompts if x]
+                  plan = await asyncio.to_thread(videobig.plan_urls, topic, seconds, style or "",
+                                                 None, True, "", _prompts, "1080x1920")
+                  if plan.get("ok"):
+                      clips = list(plan.get("clips") or [])
+                      log("video clips: %d/%d in %ss" % (len(clips), plan.get("shots") or 0, plan.get("elapsed")))
+                  else:
+                      log("video clips failed: %s" % str(plan.get("error"))[:120])'''
+
+          new_block = '''        import ai_bot  # noqa: PLC0415
+                  base = (os.environ.get("PUBLIC_URL") or "https://ai-bot-xxif.onrender.com").rstrip("/")
+                  _prompts = [str((sc or {}).get("img") or (sc or {}).get("text") or "").strip() for sc in scenes]
+                  _prompts = [x for x in _prompts if x][:6]
+                  imgs = []
+                  for _i, _pr in enumerate(_prompts):
+                      try:
+                          _raw = await ai_bot.generate_image(_pr, width=1080, height=1920)
+                          _data = _raw if isinstance(_raw, (bytes, bytearray)) else bytes(_raw)
+                          _p = os.path.join(tempfile.gettempdir(), "vimg_%s_%d.jpg" % (job_id, _i))
+                          with open(_p, "wb") as _fh:
+                              _fh.write(_data)
+                          VIDEO_IMG_FILES[(job_id, _i)] = _p
+                          imgs.append("%s/api/video/img/%s/%d.jpg" % (base, job_id, _i))
+                          log("video image %d/%d: %d bytes" % (_i + 1, len(_prompts), len(_data)))
+                      except Exception as _exc:  # noqa: BLE001
+                          log("video image %d failed: %s" % (_i + 1, type(_exc).__name__))
+                  if imgs:
+                      _motions = ["slow cinematic camera push in, natural motion, no text"] * len(imgs)
+                      plan = await asyncio.to_thread(videobig.plan_i2v, imgs, _motions, "1080x1920")
+                      clips = list(plan.get("clips") or [])
+                      log("video i2v clips: %d/%d in %ss" % (len(clips), len(imgs), plan.get("elapsed")))'''
+
+          a = io.open("app.py", encoding="utf-8").read()
+          assert old_block in a, "prep block missing"
+          a = a.replace(old_block, new_block, 1)
+          io.open("app.py", "w", encoding="utf-8").write(a)
+          print("patched")
+          PATCHEOF
+          python3 -m py_compile videobig.py app.py && echo COMPILE_OK
+          git config user.name "zakai-bot"
+          git config user.email "bot@zakai.local"
+          git add videobig.py app.py
+          git commit -am "video: six generated images drive six motion clips" || echo nothing
+          git push
