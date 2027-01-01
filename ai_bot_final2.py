@@ -4647,6 +4647,8 @@ async def points_tick(tg_id: int) -> int:
 
 async def points_gate_ids(bot: AsyncTeleBot, chat_id: int, user_id: int, kind: str,
                           lang: str = "ar") -> bool:
+    if is_unlimited(user_id):
+        return True  # المالك/الأدمن: مفيش سقف ومفيش خصم
     try:
         api = points_api()
         ok, info = await asyncio.to_thread(api.spend, user_id, kind)
