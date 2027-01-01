@@ -3050,6 +3050,10 @@ def brief_intent(text: str):
         return "app"
     if any(w in low for w in ("موقع", "لاندنج", "صفحة هبوط")):
         return "website"
+    # نشاط صريح من غير كلمة «موقع/تطبيق» → موقع (مطعم/كافيه/محل...)
+    if any(w in low for w in ("مطعم", "كافيه", "كافي", "قهوة", "كشري", "مشويات", "حلويات",
+                              "محل", "متجر", "بوتيك", "صيدلية", "عيادة", "معرض", "شركة")):
+        return "website"
     if any(w in low for w in ("بوست", "مقال", "كابشن", "سكريبت")):
         return "text"
     return None
