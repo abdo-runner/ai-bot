@@ -5366,9 +5366,15 @@ def payment_handlers(bot: AsyncTeleBot) -> None:
         cfg = commerce.pay_config()
         enabled = [name for name in commerce.METHODS
                    if (cfg["methods"].get(name) or {}).get("enabled")]
-        pid = commerce.request_payment(email, message.from_user.id, amount_usd=2,
-                                       method=(enabled[0] if enabled else ""),
-                                       sender_ref=caption, photo_file_id=file_id)
+        pending = commerce.latest_pending(email)
+        if not pending:
+            await bot.send_message(
+                message.chat.id,
+                "مفيش طلب شحن مفتوح لحسابك. اختار الباقة الأول من «اشحن نقاط»، "
+                "وبعدها ابعت صورة التحويل — كده المبلغ والنقاط بيبقوا مضبوطين.")
+            return
+        pid = int(pending.get("id") or 0)
+        commerce.attach_photo(pid, photo_file_id=file_id, sender_ref=caption)
         if not pid:
             await bot.send_message(message.chat.id, "مقدرتش أسجّل الطلب، جرّب تاني بعد شوية.")
             return

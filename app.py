@@ -5321,6 +5321,17 @@ def api_selftest_paycard():
     return jsonify(ok=bool(out.get("sent")), **out)
 
 
+@app.get("/api/selftest/adminlink")
+@require_api_key
+def api_selftest_adminlink():
+    """لينك دخول اللوحة للقياس — محمي بمفتاح الخدمة فقط."""
+    try:
+        import admin_panel  # noqa: PLC0415
+        return jsonify(ok=True, link=admin_panel.admin_link())
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, str(exc)[:160]))
+
+
 @app.get("/api/video/manifest")
 def api_video_manifest():
     if not _video_key_ok():

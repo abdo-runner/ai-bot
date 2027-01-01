@@ -904,8 +904,10 @@ def register(app) -> None:
         try:
             wallets = _rows("SELECT tg_id, balance FROM point_wallets"
                             " ORDER BY balance DESC, tg_id ASC LIMIT 200")
-        except Exception:  # noqa: BLE001
-            wallets = []
+        except Exception as exc:  # noqa: BLE001
+            return jsonify(ok=False, users=[],
+                           error="قراءة المستخدمين فشلت: %s: %s"
+                                 % (type(exc).__name__, str(exc)[:160])), 500
         if wallets:
             for w in wallets:
                 tg = str(w.get("tg_id") or "")

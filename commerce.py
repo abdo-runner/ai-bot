@@ -76,6 +76,18 @@ def request_payment(email: str, tg_id: int | str, amount_usd: float = 2,
     return int(rows[0]["id"]) if rows else None
 
 
+def latest_pending(email: str) -> dict | None:
+    """آخر دفعة معلّقة لنفس الحساب — عشان صورة التحويل تروح على الدفعة الصح بسعرها."""
+    conn = _db()
+    if conn is None:
+        return None
+    rows = accounts._rows(
+        conn,
+        "SELECT id, amount_usd, currency, points FROM payments"
+        " WHERE email = ? AND status = 'pending' ORDER BY id DESC LIMIT 1", (email,))
+    return rows[0] if rows else None
+
+
 def attach_photo(payment_id: int, photo_file_id: str | None = None,
                  sender_ref: str | None = None, photo_path: str | None = None) -> bool:
     """بيحدّث الحقول اللي اتبعتت بس — الباقي بيفضل زي ما هو."""
