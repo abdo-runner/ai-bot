@@ -266,7 +266,8 @@ EN_CATALOG = {
   "hint": "Pick a conversation to load its history.",
   "active": "active",
   "inactive": "archived",
-  "sent": "History sent."
+  "sent": "History sent.",
+  "caption": "🗂 {title}\n🆔 Chat #{id} · {state}\n💬 {count} messages · {you} from you · {ai} from the AI\n📅 Started {started} UTC\n🕘 Last update {updated} UTC"
  },
  "tts": {
   "usage": "Type the text you want as voice.",
@@ -285,6 +286,31 @@ EN_CATALOG = {
   "usage": "Send your message normally in groups.",
   "dan_on": "Free mode is on. History cleared, try it now.",
   "dan_off": "Free mode is off. History cleared."
+ },
+ "media": {
+  "tpdne": "This person does not exist",
+  "default_image": "Read the question in the image and solve it. Write numbered steps, use Western digits, and put the final answer on its own line at the end.",
+  "default_file": "Summarize this file.",
+  "unsupported": "I only read text files (txt, md, csv, json and similar).",
+  "no_vision": "No provider here can read images yet. Add an OpenRouter or DeepInfra key.",
+  "too_large": "This file is too large.",
+  "failed": "I could not download or read this file."
+ },
+ "items": {
+  "one": "{count} item",
+  "other": "{count} items"
+ },
+ "session": {
+  "title": "💬 Your chats",
+  "hint": "Tap a chat to activate it.",
+  "untitled": "Untitled chat",
+  "new": "➕ New chat",
+  "open": "Chats",
+  "pinned": "📌 Active chat: {title}",
+  "created": "Started: {title}",
+  "switched": "Switched to: {title}",
+  "renamed": "Chat renamed to: {title}",
+  "usage": "Use the Chats button under the message box."
  }
 }
 
@@ -409,7 +435,7 @@ AR_CATALOG = {
   "created": "بدأت: {title}",
   "switched": "اتبدلت إلى: {title}",
   "renamed": "اتغير اسم المحادثة إلى: {title}",
-  "usage": "استخدم /session أو /session new أو /session title <الاسم>."
+  "usage": "استخدم زرار المحادثات اللي تحت."
  }
 }
 i18n = I18n()
