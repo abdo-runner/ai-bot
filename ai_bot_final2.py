@@ -988,6 +988,35 @@ EXTRA_SPECS = [
      "meta-llama/Llama-3.3-70B-Instruct", "HF_TOKEN", False),
 ]
 extra_providers = [ExtraProvider(*spec) for spec in EXTRA_SPECS]
+
+
+# ---- مزوّد LLM7: مجاني وبلا مفتاح (مسجّل بس مقفول لحد ما الأدمن يفعّله) ----
+NEW_PROVIDERS = {"llm7"}
+
+
+def provider_enabled(name: str) -> bool:
+    item = PROVIDER_CONFIG.get(name) or {}
+    return bool(item.get("enabled", name not in NEW_PROVIDERS))
+
+
+class KeylessProvider(ExtraProvider):
+    """مزوّد بيشتغل من غير مفتاح — جاهزيته من إعدادات الأدمن مش من المفتاح."""
+
+    requires_key = False
+
+    def ready(self) -> bool:
+        return provider_enabled(self.name)
+
+
+llm7 = KeylessProvider("llm7", "LLM7 (مجاني بلا مفتاح)",
+                       "https://api.llm7.io/v1/chat/completions",
+                       "mistral-Nemo-Instruct-2407", "LLM7_API_KEY")
+extra_providers.append(llm7)
+# الـmanager اتبنى قبل نهاية الملف (سطر ProviderManager)، فبنضيف المزوّد له هنا كمان
+try:
+    manager.providers[llm7.name] = llm7
+except Exception:  # noqa: BLE001
+    pass
 class Gemini(OpenAIProvider):
     """ Needs GOOGLE_API_KEY — Google's OpenAI-compatible endpoint."""
     name = "gemini"
