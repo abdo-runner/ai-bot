@@ -1,0 +1,125 @@
+name: fixhf
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "unused"
+        required: false
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: hugging face wan probe
+        run: |
+          python3 - <<'PATCHEOF'
+          import io
+
+          endpoint = '''
+
+          HF_BASE = "https://upsampler-wan-2-2-5b-video.hf.space"
+          HF = {}
+
+
+          def _hf_headers():
+              tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN") or "").strip()
+              h = {"Content-Type": "application/json"}
+              if tok:
+                  h["Authorization"] = "Bearer " + tok
+              return h
+
+
+          @app.get("/api/selftest/hf")
+          @require_api_key
+          def api_selftest_hf():
+              if HF.get("running"):
+                  return jsonify(ok=False, error="busy", state=dict(HF))
+              prompt = (request.args.get("motion") or "steam rising slowly, camera pushes in slowly").strip()
+              src = (request.args.get("img") or "").strip()
+              HF.clear()
+              HF.update({"running": True, "started": int(time.time())})
+
+              def work():
+                  try:
+                      import base64  # noqa: PLC0415
+                      path = VIDEO_IMG_FILES.get(("i2v", 0)) if not src else src
+                      if not path or not os.path.exists(path):
+                          raise RuntimeError("no source image")
+                      with open(path, "rb") as fh:
+                          b64 = base64.b64encode(fh.read()).decode()
+                      HF["image_bytes"] = os.path.getsize(path)
+                      payload = {"data": [
+                          {"url": "data:image/jpeg;base64," + b64, "meta": {"_type": "gradio.FileData"}},
+                          prompt, 720, 1280,
+                          "blurry, low quality, watermark, text", 5, 0.0, 4, 42, True]}
+                      t0 = time.time()
+                      req = urllib.request.Request(HF_BASE + "/gradio_api/call/generate_video",
+                                                   data=json.dumps(payload).encode(),
+                                                   headers=_hf_headers(), method="POST")
+                      with urllib.request.urlopen(req, timeout=120) as resp:
+                          eid = json.loads(resp.read().decode()).get("event_id")
+                      HF["event_id"] = eid
+                      HF["submit_seconds"] = round(time.time() - t0, 1)
+                      if not eid:
+                          raise RuntimeError("no event id")
+                      out = None
+                      deadline = time.time() + 300
+                      with urllib.request.urlopen(
+                              urllib.request.Request(HF_BASE + "/gradio_api/call/generate_video/" + eid,
+                                                     headers=_hf_headers()), timeout=300) as resp:
+                          for raw in resp:
+                              line = raw.decode("utf-8", "replace").strip()
+                              if not line.startswith("data:"):
+                                  continue
+                              try:
+                                  data = json.loads(line[5:].strip())
+                              except Exception:  # noqa: BLE001
+                                  continue
+                              if isinstance(data, list) and data and isinstance(data[0], dict):
+                                  v = data[0].get("video") or data[0]
+                                  out = (v or {}).get("url") if isinstance(v, dict) else None
+                                  if out:
+                                      break
+                              if time.time() > deadline:
+                                  break
+                      HF["generate_seconds"] = round(time.time() - t0, 1)
+                      if not out:
+                          raise RuntimeError("no video url in stream")
+                      local = os.path.join(tempfile.gettempdir(), "hf_clip.mp4")
+                      urllib.request.urlretrieve(out, local)
+                      VIDEO_FILES["hftest"] = local
+                      HF["clip_bytes"] = os.path.getsize(local)
+                      HF["clip_url"] = "/api/video/file/hftest.mp4"
+                      HF["ok"] = True
+                  except Exception as exc:  # noqa: BLE001
+                      HF["ok"] = False
+                      HF["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:220])
+                  finally:
+                      HF["running"] = False
+
+              threading.Thread(target=work, daemon=True).start()
+              return jsonify(ok=True, started=True, state=dict(HF))
+
+
+          @app.get("/api/selftest/hf/status")
+          @require_api_key
+          def api_selftest_hf_status():
+              return jsonify(state=dict(HF))
+
+          '''
+
+          a = io.open("app.py", encoding="utf-8").read()
+          anchor = '@app.get("/api/video/manifest")'
+          assert anchor in a, "manifest anchor missing"
+          a = a.replace(anchor, endpoint.strip("\n") + "\n\n\n" + anchor, 1)
+          io.open("app.py", "w", encoding="utf-8").write(a)
+          print("patched")
+          PATCHEOF
+          python3 -m py_compile app.py && echo COMPILE_OK
+          git config user.name "zakai-bot"
+          git config user.email "bot@zakai.local"
+          git add app.py
+          git commit -am "video: hugging face wan image-to-video probe" || echo nothing
+          git push
