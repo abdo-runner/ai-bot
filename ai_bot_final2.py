@@ -4486,9 +4486,7 @@ def points_handlers(bot: AsyncTeleBot) -> None:
             if lang == "en":
                 label = f"{pts} points = ${float(item.get('usd') or 0):g}"
             else:
-                price = item.get("price") or 0
-                cur = item.get("currency") or "EGP"
-                label = f"{pts} نقطة = {price:g} " + ("ج.م" if cur == "EGP" else cur)
+                label = f"{item.get('name') or (str(pts) + ' نقطة')} = ${float(item.get('price_usd') or 0):g}"
             kb.row(InlineKeyboardButton(label, callback_data=f"pt:buy:{pts}"))
         return kb
 
@@ -4529,14 +4527,14 @@ def points_handlers(bot: AsyncTeleBot) -> None:
                 number = (cfg.get("value") or "").strip()
         pid = await asyncio.to_thread(
             commerce.request_payment, f"tg{tg_id}@zakai.local", tg_id,
-            float(item.get("price") or 0), item.get("currency") or "EGP",
+            float(item.get("price_usd") or 0), "USD",
             "vodafone_cash", "", "", "", int(pts))
         if not pid:
             await bot.answer_callback_query(call.id, "حصلت مشكلة، جرب تاني")
             return
         onboard_bot.await_payment(tg_id)
-        price = float(item.get("price") or 0)
-        text = (f"باقة {pts} نقطة — {price:g} جنيه\n"
+        price = float(item.get("price_usd") or 0)
+        text = (f"{item.get('name') or (str(pts) + ' نقطة')} — ${price:g}\n"
                 + (f"فودافون كاش: {number}\n" if number else "")
                 + f"طلب #{pid}")
         from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup  # noqa: PLC0415
