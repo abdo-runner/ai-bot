@@ -2437,6 +2437,11 @@ def main_menu(t):
         if label not in labels:
             keyboard.add(KeyboardButton(label))
             added += 1
+    # أزرار الإضافات: صوت · مكتبتي · الدعم (أزرار بس، مفيش أوامر)
+    for label in (VOICE_LABEL, LIB_LABEL, TICKET_LABEL):
+        if label not in labels:
+            keyboard.add(KeyboardButton(label))
+            added += 1
     return keyboard if added else None
     return inline(
         [
@@ -2794,7 +2799,7 @@ def _persona_head() -> str:
     if _PERSONA_CACHE.get("minute") == minute and _PERSONA_CACHE.get("head"):
         return _PERSONA_CACHE["head"]
     try:
-        head = PERSONA + "\n\n" + now_line()
+        head = PERSONA + "\n\n" + now_line() + _tweak_line()
     except Exception:  # noqa: BLE001
         head = PERSONA
     _PERSONA_CACHE["minute"] = minute
@@ -3921,6 +3926,12 @@ def chat_command(bot: AsyncTeleBot) -> None:
             return
         user = await get_user(message.from_user)
         _tmark("get_user", _t0, _cid)
+        try:
+            await ChatSetting.put(user.id, "rc:prompt", (prompt or "")[:2000])
+        except Exception:  # noqa: BLE001
+            pass
+        if not await attempts_guard(bot, message, user):
+            return
         if message.chat.type == "private" and not is_sudo(message.from_user.id):
             try:
                 _ok_join, _missing = await _joined_all_fast(bot, message.from_user.id)
@@ -4005,7 +4016,8 @@ def chat_command(bot: AsyncTeleBot) -> None:
             if answer.strip():
                 try:
                     async with typing_indicator(bot, message.chat.id, "record_voice"):
-                        used, used_voice, audio = await speak(_spoken_short(answer), "female")
+                        used, used_voice, audio = await speak(_spoken_short(answer), "female",
+                                                              voice=await user_voice_choice(user.id))
                     log_voice(user.id, "female", used or "none", used_voice,
                               len(answer), int(VOICE_TIMING.get("tts", 0) * 1000))
                 except Exception:  # noqa: BLE001
@@ -4038,6 +4050,13 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 role="assistant",
                 content=answer,
             )
+        try:
+            if answer and answer.strip() and message.chat.type == "private":
+                await ChatSetting.put(user.id, "rc:answer", answer[:3000])
+                await _lib_add(user.id, prompt, answer)
+                await send_result_card(bot, message.chat.id, user)
+        except Exception:  # noqa: BLE001
+            logger.exception("result card failed")
         # رسالة مكتوبة → رد مكتوب بس. مفيش صوت ومفيش خلط.
         await Usage.bump(user.id)
     @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("bf:"))
@@ -5193,6 +5212,8 @@ def admin_keyboard():
     # زرار عادي مش WebApp: تليجرام بيفتح الـWebApp فاضي لو الدومين مش متسجل في BotFather.
     keyboard = ReplyKeyboardMarkup(resize_keyboard=True)
     keyboard.add(KeyboardButton(ADMIN_BUTTON_LABEL))
+    for label in (ADMIN_TICKETS_LABEL, ADMIN_TWEAK_LABEL):
+        keyboard.add(KeyboardButton(label))
     return keyboard
 
 
@@ -6165,9 +6186,17 @@ def voice_providers() -> dict:
     return out
 
 
-async def speak(text: str, gender: str) -> tuple[str, str, bytes]:
+async def speak(text: str, gender: str, voice: str | None = None) -> tuple[str, str, bytes]:
     """سلسلة صوت حقيقية: Fish بالكلون ← Cartesia ← edge آخر حل. الصوت مايقفش."""
-    voice = FEMALE_VOICE_DEFAULT
+    voice = (str(voice or "").strip() or FEMALE_VOICE_DEFAULT)
+    if voice.startswith("edge:"):
+        try:
+            _edge_audio = await asyncio.to_thread(edge_say, text, voice.split(":", 1)[1])
+        except Exception:  # noqa: BLE001
+            _edge_audio = b""
+        if _edge_audio:
+            _voice_event("edge-choice", voice, 0, text[:40])
+            return "edge", voice, _edge_audio
     t0 = time.time()
     if (os.environ.get("VOICE_OFF") or "").strip() == "1":
         _voice_event("voice-off", voice, 0, text[:40])
@@ -6766,7 +6795,8 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
         used, used_voice = "", ""
         if locale.startswith("ar"):
             _t_tts = time.time()
-            used, used_voice, audio = await speak(spoken, gender)
+            used, used_voice, audio = await speak(spoken, gender,
+                                                   voice=await user_voice_choice(user.id))
             VOICE_TIMING["tts"] = round(time.time() - _t_tts, 1)
         log_voice(user.id, gender, used or "none", used_voice, len(spoken),
                   int(VOICE_TIMING.get("tts", 0) * 1000),
@@ -8242,6 +8272,10 @@ async def _boot_broadcast(bot) -> None:
 
 
 def register(bot: AsyncTeleBot) -> None:
+    try:  # الإضافات الأولى عشان أزرارها تسبق معالج النص العام
+        extra_features(bot)
+    except Exception:  # noqa: BLE001
+        logger.exception("extra features register failed")
     try:
         asyncio.create_task(_boot_broadcast(bot))
     except Exception:  # noqa: BLE001
@@ -8396,3 +8430,774 @@ def _clean_out(text: str) -> str:
             continue
         kept.append(line)
     return _strip_false_claims("\n".join(kept).strip())
+
+# =====================================================================================
+# إضافات فوق اللي موجود: كارت النتيجة · اختيار الصوت · تعديل البوت · حد المحاولات · تذاكر الدعم
+# القاعدة: كل حاجة هنا زيادة فوق المسارات القديمة. مفيش مسار شغال اتشال،
+# وأي عطل في الإضافات بيرجع بهدوء للمسار القديم بدل ما يوقف البوت.
+# =====================================================================================
+
+ATT_LIMIT_FALLBACK = 40
+TK_PENDING: set = set()          # مستخدمين مستنيين يكتبوا نص التذكرة
+TK_REPLY: dict = {}              # أدمن بيرد على تذكرة → رقم التذكرة
+TWEAKS: dict = {"lines": []}     # التعديلات المفعّلة (نص البرومبت)
+VOICE_LABEL = "🎙 الصوت"
+LIB_LABEL = "📚 مكتبتي"
+TICKET_LABEL = "🎫 الدعم"
+ADMIN_TICKETS_LABEL = "🎫 تذاكر الدعم"
+ADMIN_TWEAK_LABEL = "🛠 تعديل البوت"
+
+
+def _ui_text(user, ar: str, en: str) -> str:
+    lang = str(getattr(user, "language", "ar") or "ar").lower()
+    return en if lang.startswith("en") else ar
+
+
+def _att_limit() -> int:
+    try:
+        return max(3, int((os.getenv("ATTEMPT_LIMIT") or "").strip() or ATT_LIMIT_FALLBACK))
+    except Exception:  # noqa: BLE001
+        return ATT_LIMIT_FALLBACK
+
+
+async def attempts_guard(bot: AsyncTeleBot, message: Message, user) -> bool:
+    """حد المحاولات لكل مستخدم في الساعة — صاحب البوت مش محدود."""
+    try:
+        if is_unlimited(int(user.id)):
+            return True
+        bucket = time.strftime("%Y-%m-%dT%H", time.gmtime())
+        raw = await ChatSetting.fetch(user.id, "att:hour") or ""
+        saved, count = "", 0
+        if ":" in raw:
+            saved, tail = raw.split(":", 1)
+            try:
+                count = int(tail)
+            except Exception:  # noqa: BLE001
+                count = 0
+        if saved != bucket:
+            count = 0
+        limit = _att_limit()
+        if count >= limit:
+            left = 60 - int(time.strftime("%M", time.gmtime()))
+            await bot.send_message(
+                message.chat.id,
+                _ui_text(user,
+                         "وصلت حد المحاولات دلوقتي (%d في الساعة). جرّب تاني بعد %d دقيقة."
+                         % (limit, max(1, left)),
+                         "You've reached the attempt limit (%d per hour). Try again in %d minutes."
+                         % (limit, max(1, left))),
+            )
+            return False
+        await ChatSetting.put(user.id, "att:hour", "%s:%d" % (bucket, count + 1))
+        return True
+    except Exception:  # noqa: BLE001
+        logger.exception("attempts guard failed")
+        return True
+
+
+async def attempts_used(uid: int) -> int:
+    try:
+        raw = await ChatSetting.fetch(uid, "att:hour") or ""
+        if ":" not in raw:
+            return 0
+        saved, tail = raw.split(":", 1)
+        if saved != time.strftime("%Y-%m-%dT%H", time.gmtime()):
+            return 0
+        return int(tail)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+# ---------------------------------------------------------------- كارت النتيجة
+async def _lib_load(uid: int) -> list:
+    try:
+        raw = await ChatSetting.fetch(uid, "lib:list") or "[]"
+        data = json.loads(raw)
+        return data if isinstance(data, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+async def _lib_add(uid: int, question: str, answer: str) -> None:
+    try:
+        items = await _lib_load(uid)
+        items.insert(0, {"at": int(time.time()), "q": (question or "")[:200], "a": (answer or "")[:2500]})
+        await ChatSetting.put(uid, "lib:list", json.dumps(items[:20], ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def result_card_markup(user) -> "InlineKeyboardMarkup":
+    ar = not _ui_text(user, "ar", "en") == "en"
+    rows = [
+        [("🔁 إعادة", "rc:redo", "primary"),
+         ("✨ تحسين ١", "rc:imp1", "primary"),
+         ("✨ تحسين ٢", "rc:imp2", "primary")],
+        [("📣 نشر للقناة", "rc:pub"), ("🎭 تحويل نمط", "rc:style")],
+        [("📚 مكتبتي", "rc:lib"), ("☰ القائمة", "rc:menu")],
+    ]
+    if not ar:
+        rows = [
+            [("🔁 Redo", "rc:redo", "primary"), ("✨ Improve 1", "rc:imp1", "primary"),
+             ("✨ Improve 2", "rc:imp2", "primary")],
+            [("📣 Post to channel", "rc:pub"), ("🎭 Change tone", "rc:style")],
+            [("📚 My library", "rc:lib"), ("☰ Menu", "rc:menu")],
+        ]
+    return inline(rows)
+
+
+async def send_result_card(bot: AsyncTeleBot, chat_id: int, user) -> None:
+    await bot.send_message(
+        chat_id,
+        _ui_text(user, "تحب نعمل إيه في النتيجة دي؟", "What next with this result?"),
+        reply_markup=result_card_markup(user),
+    )
+
+
+def _synthetic_update(uid: int, text: str) -> dict:
+    return {
+        "update_id": int(time.time() * 1000) % 2147483000,
+        "message": {
+            "message_id": int(time.time()) % 100000,
+            "date": int(time.time()),
+            "chat": {"id": uid, "type": "private", "first_name": "Test"},
+            "from": {"id": uid, "is_bot": False, "first_name": "Test", "language_code": "ar"},
+            "text": text,
+        },
+    }
+
+
+async def _rerun(bot: AsyncTeleBot, uid: int, prompt: str) -> None:
+    """يعيد تشغيل نفس مسار البوت الحقيقي على نص — مفيش مسار موازي."""
+    try:
+        from telebot.types import Update  # noqa: PLC0415
+        upd = Update.de_json(_synthetic_update(uid, prompt))
+        await bot.process_new_updates([upd])
+    except Exception:  # noqa: BLE001
+        logger.exception("rerun failed")
+
+
+def _channel_target() -> str:
+    for key in ("PUBLIC_CHANNEL", "CHANNEL_ID", "CHANNEL_USERNAME"):
+        val = (os.getenv(key) or "").strip()
+        if val:
+            return val
+    try:
+        import admin_panel as _ap  # noqa: PLC0415
+        for name in ("channel:id", "channel:target", "channel:username"):
+            val = (_ap.secret_get(name) or "").strip()
+            if val:
+                return val
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+# ---------------------------------------------------------------- الصوت لكل مستخدم
+VOICE_CHOICES = (
+    ("بنت مصرية (الأساس)", "fish:" + FEMALE_VOICE_DEFAULT),
+    ("راجل مصري", "fish:" + MALE_VOICE_DEFAULT),
+    ("سلمى (edge)", "edge:ar-EG-SalmaNeural"),
+    ("شاكر (edge)", "edge:ar-EG-ShakirNeural"),
+)
+
+
+async def user_voice_choice(uid: int) -> str:
+    try:
+        raw = (await ChatSetting.fetch(uid, "voice:tts") or "").strip()
+        if not raw:
+            return ""
+        if raw.startswith("fish:"):
+            return raw[5:]
+        return raw
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+async def _reciters() -> list:
+    """قرّاء mp3quran من الـAPI الحقيقي، متخزنين ٢٤ ساعة."""
+    try:
+        cached = await KeyValue.fetch("reciters:cache")
+        if cached:
+            data = json.loads(cached)
+            if isinstance(data, list) and data:
+                return data
+    except Exception:  # noqa: BLE001
+        pass
+    out = []
+    try:
+        req = urllib.request.Request(
+            "https://mp3quran.net/api/v3/reciters?language=ar",
+            headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        for item in (data.get("reciters") or [])[:40]:
+            moshaf = (item.get("moshaf") or [{}])[0]
+            server = str(moshaf.get("server") or "")
+            if not server:
+                continue
+            out.append({"id": item.get("id"), "name": item.get("name") or "",
+                        "server": server if server.endswith("/") else server + "/"})
+    except Exception:  # noqa: BLE001
+        logger.exception("reciters fetch failed")
+    if out:
+        try:
+            await KeyValue.put("reciters:cache", json.dumps(out, ensure_ascii=False), ttl=86400)
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+async def _voice_reciter(uid: int) -> dict:
+    try:
+        raw = await ChatSetting.fetch(uid, "voice:reciter") or ""
+        return json.loads(raw) if raw else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+# ---------------------------------------------------------------- تعديل البوت (presets)
+TWEAK_PRESETS = (
+    ("short", "ردود أقصر",
+     "قبل: ردود بتشرح كل حاجة في ٦-٨ سطور.",
+     "بعد: ٣ سطور كتير، من غير مقدمات ولا خاتمة.",
+     "خلي ردودك قصيرة: ٣ سطور كتير، من غير مقدمات ولا خاتمة."),
+    ("warm", "نبرة أدفأ",
+     "قبل: نبرة مباشرة وجافة.",
+     "بعد: نبرة أدفأ وأقرب من غير مبالغة.",
+     "خلي نبرتك أدفأ وأقرب من غير مبالغة ولا مجاملات."),
+    ("formal", "فصحى مبسطة",
+     "قبل: عامية مصرية.",
+     "بعد: فصحى مبسطة سهلة.",
+     "اتكلمي بعربي فصحى مبسطة سهلة، من غير عامية."),
+    ("nodetail", "من غير تفاصيل زايدة",
+     "قبل: أمثلة وتفاصيل كتير في الرد.",
+     "بعد: الإجابة على السؤال بس.",
+     "بلاش تفاصيل زايدة أو أمثلة طويلة؛ جاوبي على السؤال بس."),
+    ("lessemoji", "إيموجي أقل",
+     "قبل: إيموجي في كل سطر.",
+     "بعد: إيموجي واحد كتير في الرسالة.",
+     "قللي الإيموجي: واحد كتير في الرسالة."),
+)
+
+
+def _tweak_line() -> str:
+    lines = [x for x in (TWEAKS.get("lines") or []) if x]
+    if not lines:
+        return ""
+    return "\n\nتعديلات مفعّلة من صاحب البوت: " + " ".join(lines)
+
+
+async def _tweaks_load() -> None:
+    try:
+        raw = await KeyValue.fetch("tweaks:active") or "[]"
+        ids = json.loads(raw)
+        table = {p[0]: p[4] for p in TWEAK_PRESETS}
+        TWEAKS["lines"] = [table[i] for i in ids if i in table]
+    except Exception:  # noqa: BLE001
+        TWEAKS["lines"] = []
+
+
+async def _tweaks_save(ids: list) -> None:
+    table = {p[0]: p[4] for p in TWEAK_PRESETS}
+    TWEAKS["lines"] = [table[i] for i in ids if i in table]
+    await KeyValue.put("tweaks:active", json.dumps(ids, ensure_ascii=False))
+
+
+async def _tweak_log_add(action: str, name: str) -> None:
+    try:
+        raw = await KeyValue.fetch("tweaks:log") or "[]"
+        log = json.loads(raw) if raw else []
+        if not isinstance(log, list):
+            log = []
+        log.insert(0, {"at": int(time.time()), "action": action, "name": name})
+        await KeyValue.put("tweaks:log", json.dumps(log[:40], ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ---------------------------------------------------------------- تذاكر الدعم
+async def _tickets_load() -> list:
+    try:
+        raw = await ChatSetting.fetch(0, "tickets") or "[]"
+        data = json.loads(raw)
+        return data if isinstance(data, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+async def _tickets_save(items: list) -> None:
+    await ChatSetting.put(0, "tickets", json.dumps(items[:200], ensure_ascii=False))
+
+
+async def _ticket_new(uid: int, name: str, text: str) -> int:
+    items = await _tickets_load()
+    nid = max([int(i.get("id") or 0) for i in items] + [0]) + 1
+    items.insert(0, {"id": nid, "uid": uid, "name": name, "text": text[:1500],
+                     "status": "open", "at": int(time.time()), "replies": []})
+    await _tickets_save(items)
+    return nid
+
+
+async def _ticket_update(tid: int, **changes) -> dict:
+    items = await _tickets_load()
+    found = {}
+    for item in items:
+        if int(item.get("id") or 0) == int(tid):
+            item.update(changes)
+            found = item
+            break
+    await _tickets_save(items)
+    return found
+
+
+def _voice_markup(user) -> "InlineKeyboardMarkup":
+    rows = [[("🎙 أصوات ذكية", "vc:tts", "primary"), ("📖 قرّاء", "vc:rec", "primary")],
+            [("🎧 اسمع تجربة", "vc:listen", "success")],
+            [("✖️ قفل", "vc:close", "danger")]]
+    return inline(rows)
+
+
+def _tweak_markup(ids: list) -> "InlineKeyboardMarkup":
+    rows = []
+    for pid, name, _b, _a, _d in TWEAK_PRESETS:
+        mark = "✅ " if pid in ids else "▫️ "
+        rows.append([(mark + name, "tw:preview:" + pid, "primary")])
+    rows.append([("↩️ تراجع عن آخر تعديل", "tw:undo"), ("📜 السجل", "tw:log")])
+    return inline(rows)
+
+
+def _tickets_markup(items: list) -> "InlineKeyboardMarkup":
+    rows = []
+    for item in items[:8]:
+        if item.get("status") != "open":
+            continue
+        rows.append([("#%s %s" % (item.get("id"), (item.get("text") or "")[:28]),
+                      "tk:open:%s" % item.get("id"), "primary")])
+    rows.append([("🔄 تحديث", "tk:list", "success")])
+    return inline(rows)
+
+
+def extra_features(bot: AsyncTeleBot) -> None:
+    """كل الإضافات: بتتسجل الأول عشان أزرارها ما تتلخبطش مع معالج النص العام."""
+    try:
+        asyncio.create_task(_tweaks_load())
+    except Exception:  # noqa: BLE001
+        pass
+
+    # ---------- التذاكر: استقبال نص التذكرة ----------
+    @bot.message_handler(func=lambda m: (m.from_user is not None and int(m.from_user.id) in TK_PENDING),
+                         content_types=["text"])
+    async def _ticket_text(message: Message) -> None:
+        uid = int(message.from_user.id)
+        TK_PENDING.discard(uid)
+        user = await get_user(message.from_user)
+        text = (message.text or "").strip()
+        if not text:
+            await bot.send_message(message.chat.id, "اكتب مشكلتك في رسالة واحدة وأنا أوصلها.")
+            return
+        tid = await _ticket_new(uid, user.display_name or "", text)
+        await bot.send_message(
+            message.chat.id,
+            _ui_text(user,
+                     "وصلتني شكوتك، رقم التذكرة #%d. هيرد عليك صاحب البوت هنا." % tid,
+                     "Got it — ticket #%d. The owner will reply here." % tid))
+        admin = 0
+        try:
+            admin = int((os.getenv("ADMIN_ID") or "0").strip() or 0)
+        except Exception:  # noqa: BLE001
+            admin = 0
+        if admin:
+            try:
+                await bot.send_message(
+                    admin,
+                    "🎫 تذكرة جديدة #%d من %s (tg %s)\n\n%s" % (tid, user.display_name or "?", uid, text[:1200]),
+                    reply_markup=inline([[("✍️ رد", "tk:reply:%d" % tid, "primary"),
+                                          ("✅ قفل", "tk:close:%d" % tid, "danger")]]))
+            except Exception:  # noqa: BLE001
+                logger.exception("ticket notify failed")
+
+    # ---------- التذاكر: رد الأدمن ----------
+    @bot.message_handler(func=lambda m: (m.from_user is not None and int(m.from_user.id) in TK_REPLY),
+                         content_types=["text"])
+    async def _ticket_reply_text(message: Message) -> None:
+        aid = int(message.from_user.id)
+        tid = TK_REPLY.pop(aid, 0)
+        body = (message.text or "").strip()
+        if not tid or not body:
+            return
+        item = await _ticket_update(tid, status="answered")
+        target = int(item.get("uid") or 0)
+        replies = list(item.get("replies") or [])
+        replies.append({"who": "admin", "text": body[:1500], "at": int(time.time())})
+        await _ticket_update(tid, replies=replies)
+        if target:
+            try:
+                await bot.send_message(target, "🎫 رد على تذكرة #%d:\n\n%s" % (tid, body))
+            except Exception:  # noqa: BLE001
+                logger.exception("ticket reply send failed")
+        await bot.send_message(aid, "اتبعت الرد على #%d." % tid)
+
+    # ---------- أزرار النص (مفيش أوامر ظاهرة) ----------
+    @bot.message_handler(func=lambda m: (m.text or "").strip() == TICKET_LABEL, content_types=["text"])
+    async def _ticket_entry(message: Message) -> None:
+        user = await get_user(message.from_user)
+        TK_PENDING.add(int(message.from_user.id))
+        await bot.send_message(
+            message.chat.id,
+            _ui_text(user,
+                     "اكتب مشكلتك أو اقتراحك في رسالة واحدة، وأنا أوصلها لصاحب البوت.",
+                     "Write your issue or suggestion in one message and I'll pass it to the owner."))
+
+    @bot.message_handler(func=lambda m: (m.text or "").strip() == VOICE_LABEL, content_types=["text"])
+    async def _voice_entry(message: Message) -> None:
+        user = await get_user(message.from_user)
+        cur = (await ChatSetting.fetch(user.id, "voice:tts") or "").strip()
+        rec = await _voice_reciter(user.id)
+        now = "—"
+        for name, val in VOICE_CHOICES:
+            if val == cur:
+                now = name
+                break
+        if rec.get("name"):
+            now = "%s · %s" % (now, rec.get("name"))
+        await bot.send_message(
+            message.chat.id,
+            _ui_text(user, "صوتك الحالي: %s\nاختار من اللستتين:" % now,
+                     "Your current voice: %s\nPick from the two lists:" % now),
+            reply_markup=_voice_markup(user))
+
+    @bot.message_handler(func=lambda m: (m.text or "").strip() == LIB_LABEL, content_types=["text"])
+    async def _lib_entry(message: Message) -> None:
+        await _lib_send(bot, message.chat.id, message.from_user.id)
+
+    @bot.message_handler(func=lambda m: (m.text or "").strip() == ADMIN_TICKETS_LABEL, content_types=["text"])
+    async def _admin_tickets(message: Message) -> None:
+        if not is_unlimited(int(message.from_user.id)):
+            await bot.send_message(message.chat.id, "الزرار ده لصاحب البوت بس.")
+            return
+        items = await _tickets_load()
+        open_count = len([i for i in items if i.get("status") == "open"])
+        await bot.send_message(message.chat.id, "تذاكر مفتوحة: %d" % open_count,
+                               reply_markup=_tickets_markup(items))
+
+    @bot.message_handler(func=lambda m: (m.text or "").strip() == ADMIN_TWEAK_LABEL, content_types=["text"])
+    async def _admin_tweaks(message: Message) -> None:
+        if not is_unlimited(int(message.from_user.id)):
+            await bot.send_message(message.chat.id, "الزرار ده لصاحب البوت بس.")
+            return
+        raw = await KeyValue.fetch("tweaks:active") or "[]"
+        try:
+            ids = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            ids = []
+        await bot.send_message(
+            message.chat.id,
+            "تعديل البوت — دوس على أي تعديل تشوف قبله وبعده، وبعدين طبّق.",
+            reply_markup=_tweak_markup(ids))
+
+    # ---------- callbacks: كارت النتيجة ----------
+    @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("rc:"))
+    async def _rc(call: CallbackQuery) -> None:
+        if call.from_user is None:
+            await bot.answer_callback_query(call.id)
+            return
+        user = await get_user(call.from_user)
+        uid = int(call.from_user.id)
+        action = (call.data or "")[3:]
+        last_q = (await ChatSetting.fetch(uid, "rc:prompt") or "").strip()
+        last_a = (await ChatSetting.fetch(uid, "rc:answer") or "").strip()
+        if action == "menu":
+            await bot.answer_callback_query(call.id)
+            await bot.send_message(call.message.chat.id, welcome_text(translate(user), user.display_name, True),
+                                   reply_markup=main_menu(translate(user)))
+            return
+        if action == "redo":
+            if not last_q:
+                await bot.answer_callback_query(call.id, "مفيش طلب أعيده", show_alert=True)
+                return
+            await bot.answer_callback_query(call.id, "بجرب تاني")
+            asyncio.create_task(_rerun(bot, uid, last_q))
+            return
+        if action in ("imp1", "imp2", "style"):
+            if not last_a:
+                await bot.answer_callback_query(call.id, "مفيش إجابة أعدلها", show_alert=True)
+                return
+            asks = {
+                "imp1": "حسّن الإجابة دي وخليها أعمق وأدق، وكمّل أي نقطة ناقصة:\n\n",
+                "imp2": "اختصر الإجابة دي وخليها أوضح وأنظم، من غير ما تضيع المعنى:\n\n",
+                "style": "أعد صياغة الإجابة دي بنبرة أهدى وأبسط، نفس المعنى بالظبط:\n\n",
+            }
+            await bot.answer_callback_query(call.id, "تمام")
+            asyncio.create_task(_rerun(bot, uid, asks[action] + last_a[:1800]))
+            return
+        if action == "pub":
+            if not last_a:
+                await bot.answer_callback_query(call.id, "مفيش نتيجة أنشرها", show_alert=True)
+                return
+            if not is_unlimited(uid):
+                await bot.answer_callback_query(call.id, "النشر للقناة متاح لصاحب البوت بس", show_alert=True)
+                return
+            target = _channel_target()
+            if not target:
+                await bot.answer_callback_query(call.id, "مفيش قناة متظبطة", show_alert=True)
+                return
+            try:
+                await bot.send_message(target, last_a[:3500])
+                await bot.answer_callback_query(call.id, "اتنشر في القناة")
+            except Exception:  # noqa: BLE001
+                logger.exception("publish failed")
+                await bot.answer_callback_query(call.id, "النشر فشل — اتأكد إن البوت أدمن في القناة",
+                                                show_alert=True)
+            return
+        if action == "lib":
+            await bot.answer_callback_query(call.id)
+            await _lib_send(bot, call.message.chat.id, uid)
+            return
+        if action.startswith("open:"):
+            try:
+                idx = int(action.split(":", 1)[1])
+            except Exception:  # noqa: BLE001
+                idx = -1
+            items = await _lib_load(uid)
+            if 0 <= idx < len(items):
+                await bot.answer_callback_query(call.id)
+                await bot.send_message(call.message.chat.id, (items[idx].get("a") or "")[:3500])
+            else:
+                await bot.answer_callback_query(call.id, "مش موجود", show_alert=True)
+            return
+        await bot.answer_callback_query(call.id)
+
+    # ---------- callbacks: الصوت ----------
+    @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("vc:"))
+    async def _vc(call: CallbackQuery) -> None:
+        if call.from_user is None:
+            await bot.answer_callback_query(call.id)
+            return
+        uid = int(call.from_user.id)
+        user = await get_user(call.from_user)
+        action = (call.data or "")[3:]
+        if action == "close":
+            await bot.answer_callback_query(call.id)
+            await bot.edit_message_text("تم.", chat_id=call.message.chat.id,
+                                        message_id=call.message.message_id)
+            return
+        if action == "tts":
+            rows = [[(name, "vc:settts:%d" % i, "primary")] for i, (name, _v) in enumerate(VOICE_CHOICES)]
+            rows.append([("↩️ رجوع", "vc:home", "danger")])
+            await bot.answer_callback_query(call.id)
+            await bot.edit_message_text("أصوات ذكية — اختار صوت الرد الصوتي:",
+                                        chat_id=call.message.chat.id, message_id=call.message.message_id,
+                                        reply_markup=inline(rows))
+            return
+        if action.startswith("settts:"):
+            try:
+                idx = int(action.split(":", 1)[1])
+                name, val = VOICE_CHOICES[idx]
+            except Exception:  # noqa: BLE001
+                await bot.answer_callback_query(call.id, "مش موجود", show_alert=True)
+                return
+            await ChatSetting.put(uid, "voice:tts", val)
+            await bot.answer_callback_query(call.id, "الصوت بقى: %s" % name, show_alert=False)
+            return
+        if action == "rec":
+            reciters = await _reciters()
+            if not reciters:
+                await bot.answer_callback_query(call.id, "لستة القرّاء مش جاهزة دلوقتي", show_alert=True)
+                return
+            rows = [[(r["name"], "vc:setrec:%d" % i, "primary")] for i, r in enumerate(reciters[:8])]
+            rows.append([("↩️ رجوع", "vc:home", "danger")])
+            await bot.answer_callback_query(call.id)
+            await bot.edit_message_text("قرّاء mp3quran — اختار القارئ:",
+                                        chat_id=call.message.chat.id, message_id=call.message.message_id,
+                                        reply_markup=inline(rows))
+            return
+        if action.startswith("setrec:"):
+            try:
+                idx = int(action.split(":", 1)[1])
+                reciters = await _reciters()
+                rec = reciters[idx]
+            except Exception:  # noqa: BLE001
+                await bot.answer_callback_query(call.id, "مش موجود", show_alert=True)
+                return
+            await ChatSetting.put(uid, "voice:reciter", json.dumps(rec, ensure_ascii=False))
+            await bot.answer_callback_query(call.id, "القارئ بقى: %s" % rec["name"])
+            return
+        if action == "listen":
+            rec = await _voice_reciter(uid)
+            if not rec.get("server"):
+                await bot.answer_callback_query(call.id, "اختار قارئ الأول", show_alert=True)
+                return
+            await bot.answer_callback_query(call.id, "بجهز التجربة")
+            url = str(rec["server"]) + "001.mp3"
+            try:
+                await bot.send_audio(call.message.chat.id, url,
+                                     title="الفاتحة — %s" % rec.get("name", ""))
+            except Exception:  # noqa: BLE001
+                logger.exception("reciter audio failed")
+                await bot.send_message(call.message.chat.id, "الصوت مش جاهز دلوقتي، جرّب تاني.")
+            return
+        if action == "home":
+            await bot.answer_callback_query(call.id)
+            await bot.edit_message_text("اختار من اللستتين:", chat_id=call.message.chat.id,
+                                        message_id=call.message.message_id,
+                                        reply_markup=_voice_markup(user))
+            return
+        await bot.answer_callback_query(call.id)
+
+    # ---------- callbacks: تعديل البوت ----------
+    @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("tw:"))
+    async def _tw(call: CallbackQuery) -> None:
+        if call.from_user is None or not is_unlimited(int(call.from_user.id)):
+            await bot.answer_callback_query(call.id, "ده لصاحب البوت بس", show_alert=True)
+            return
+        action = (call.data or "")[3:]
+        raw = await KeyValue.fetch("tweaks:active") or "[]"
+        try:
+            ids = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            ids = []
+        table = {p[0]: p for p in TWEAK_PRESETS}
+        if action.startswith("preview:"):
+            pid = action.split(":", 1)[1]
+            preset = table.get(pid)
+            if not preset:
+                await bot.answer_callback_query(call.id, "مش موجود", show_alert=True)
+                return
+            _pid, name, before, after, _d = preset
+            applied = "✅ مفعّل" if pid in ids else "▫️ مش مفعّل"
+            text = "%s — %s\n\n%s\n%s\n\n%s" % (name, applied, before, after,
+                                                "دوس طبّق عشان يتفعّل." if pid not in ids else "دوس شيل عشان يتوقف.")
+            await bot.answer_callback_query(call.id)
+            await bot.edit_message_text(
+                text, chat_id=call.message.chat.id, message_id=call.message.message_id,
+                reply_markup=inline([[("✅ طبّق" if pid not in ids else "✖️ شيل", "tw:apply:" + pid, "success"),
+                                      ("↩️ رجوع", "tw:list", "danger")]]))
+            return
+        if action.startswith("apply:"):
+            pid = action.split(":", 1)[1]
+            preset = table.get(pid)
+            if not preset:
+                await bot.answer_callback_query(call.id, "مش موجود", show_alert=True)
+                return
+            if pid in ids:
+                ids = [i for i in ids if i != pid]
+                await _tweak_log_add("off", preset[1])
+            else:
+                ids.append(pid)
+                await _tweak_log_add("on", preset[1])
+            await _tweaks_save(ids)
+            await bot.answer_callback_query(call.id, "اتطبّق")
+            await bot.edit_message_text(
+                "تعديل البوت — الفعّال دلوقتي: %s" % ("، ".join(
+                    table[i][1] for i in ids if i in table) or "مفيش"),
+                chat_id=call.message.chat.id, message_id=call.message.message_id,
+                reply_markup=_tweak_markup(ids))
+            return
+        if action == "undo":
+            try:
+                raw_log = await KeyValue.fetch("tweaks:log") or "[]"
+                log = json.loads(raw_log)
+            except Exception:  # noqa: BLE001
+                log = []
+            name = log[0].get("name") if log else ""
+            target = [p[0] for p in TWEAK_PRESETS if p[1] == name]
+            if not target:
+                await bot.answer_callback_query(call.id, "مفيش تعديل أتراجع عنه", show_alert=True)
+                return
+            ids = [i for i in ids if i != target[0]]
+            await _tweaks_save(ids)
+            await _tweak_log_add("undo", name)
+            await bot.answer_callback_query(call.id, "اتلغى: %s" % name)
+            await bot.edit_message_text("تعديل البوت — الفعّال دلوقتي: %s" % ("، ".join(
+                table[i][1] for i in ids if i in table) or "مفيش"),
+                chat_id=call.message.chat.id, message_id=call.message.message_id,
+                reply_markup=_tweak_markup(ids))
+            return
+        if action == "log":
+            try:
+                raw_log = await KeyValue.fetch("tweaks:log") or "[]"
+                log = json.loads(raw_log)
+            except Exception:  # noqa: BLE001
+                log = []
+            lines = ["%s — %s" % (time.strftime("%m-%d %H:%M", time.gmtime(int(e.get("at") or 0))),
+                                  ("فعّل " if e.get("action") == "on" else
+                                   "شال " if e.get("action") == "off" else "تراجع عن ") + str(e.get("name")))
+                     for e in log[:10]]
+            await bot.answer_callback_query(call.id)
+            await bot.edit_message_text("📜 سجل تعديلات البوت:\n" + ("\n".join(lines) or "فاضي"),
+                                        chat_id=call.message.chat.id, message_id=call.message.message_id,
+                                        reply_markup=inline([[("↩️ رجوع", "tw:list", "danger")]]))
+            return
+        # tw:list
+        await bot.answer_callback_query(call.id)
+        await bot.edit_message_text(
+            "تعديل البوت — الفعّال دلوقتي: %s" % ("، ".join(table[i][1] for i in ids if i in table) or "مفيش"),
+            chat_id=call.message.chat.id, message_id=call.message.message_id,
+            reply_markup=_tweak_markup(ids))
+
+    # ---------- callbacks: التذاكر (أدمن) ----------
+    @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("tk:"))
+    async def _tk(call: CallbackQuery) -> None:
+        if call.from_user is None:
+            await bot.answer_callback_query(call.id)
+            return
+        if not is_unlimited(int(call.from_user.id)):
+            await bot.answer_callback_query(call.id, "ده لصاحب البوت بس", show_alert=True)
+            return
+        action = (call.data or "")[3:]
+        if action == "list":
+            items = await _tickets_load()
+            open_count = len([i for i in items if i.get("status") == "open"])
+            await bot.answer_callback_query(call.id)
+            await bot.edit_message_text("تذاكر مفتوحة: %d" % open_count,
+                                        chat_id=call.message.chat.id, message_id=call.message.message_id,
+                                        reply_markup=_tickets_markup(items))
+            return
+        if action.startswith("open:"):
+            tid = action.split(":", 1)[1]
+            items = await _tickets_load()
+            item = next((i for i in items if str(i.get("id")) == tid), {})
+            if not item:
+                await bot.answer_callback_query(call.id, "مش موجودة", show_alert=True)
+                return
+            body = "#%s من %s (tg %s)\nالحالة: %s\n\n%s" % (
+                item.get("id"), item.get("name") or "?", item.get("uid"),
+                item.get("status"), item.get("text"))
+            if item.get("replies"):
+                body += "\n\nالردود:\n" + "\n".join("- " + str(r.get("text")) for r in item["replies"])
+            await bot.answer_callback_query(call.id)
+            await bot.edit_message_text(body, chat_id=call.message.chat.id,
+                                        message_id=call.message.message_id,
+                                        reply_markup=inline([
+                                            [("✍️ رد", "tk:reply:%s" % tid, "primary"),
+                                             ("✅ قفل", "tk:close:%s" % tid, "danger")],
+                                            [("↩️ رجوع", "tk:list", "danger")]]))
+            return
+        if action.startswith("reply:"):
+            tid = action.split(":", 1)[1]
+            TK_REPLY[int(call.from_user.id)] = int(tid)
+            await bot.answer_callback_query(call.id)
+            await bot.send_message(call.message.chat.id, "اكتب ردك على تذكرة #%s في رسالة." % tid)
+            return
+        if action.startswith("close:"):
+            tid = action.split(":", 1)[1]
+            await _ticket_update(int(tid), status="closed")
+            await bot.answer_callback_query(call.id, "اتقفلت")
+            items = await _tickets_load()
+            await bot.edit_message_text("تذاكر مفتوحة: %d" % len([i for i in items if i.get("status") == "open"]),
+                                        chat_id=call.message.chat.id, message_id=call.message.message_id,
+                                        reply_markup=_tickets_markup(items))
+            return
+        await bot.answer_callback_query(call.id)
+
+
+async def _lib_send(bot: AsyncTeleBot, chat_id: int, uid: int) -> None:
+    items = await _lib_load(uid)
+    if not items:
+        await bot.send_message(chat_id, "مكتبتك فاضية — كل نتيجة بتتحفظ هنا أوتوماتيك.")
+        return
+    rows = [[("#%d %s" % (i + 1, (it.get("q") or "بدون سؤال")[:34]), "rc:open:%d" % i, "primary")]
+            for i, it in enumerate(items[:8])]
+    await bot.send_message(chat_id, "📚 مكتبتك — آخر %d نتيجة:" % min(len(items), 8),
+                           reply_markup=inline(rows))
