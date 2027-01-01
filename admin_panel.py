@@ -442,6 +442,7 @@ img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px s
 <button data-t="buttons">أزرار البوت</button>
 <button data-t="texts">نصوص البوت</button>
 <button data-t="cast">برودكاست</button>
+<button data-t="subs">قنوات الاشتراك</button>
 <button data-t="data">البيانات والنسخ</button>
 </nav>
 <main>
@@ -456,7 +457,7 @@ img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px s
 
 <section id="points"><h2>النقاط</h2>
 <div class="card mut">كل أرقام النقاط من هنا — من غير كود. الكلام العادي (نص وصوت) مجاني دايمًا ومش داخل الحساب ده.</div>
-<div class="card"><div id="ptForm" class="grid"></div>
+<div class="card"><div id="ptForm"></div>
 <div class="row" style="margin-top:10px"><button class="act pri" onclick="savePoints()">حفظ أرقام النقاط</button>
 <button class="act" onclick="loadPoints()">تحديث</button></div>
 <pre id="ptOut">—</pre></div>
@@ -494,6 +495,11 @@ img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px s
 <pre id="castOut">—</pre></div>
 <div id="castList"></div></section>
 
+<section id="subs"><h2>قنوات الاشتراك الإجباري</h2>
+<div class="card mut">القنوات اللي المستخدم لازم يشترك فيها قبل ما يستخدم البوت. الإضافة بتتأكد من تليجرام إن البوت مشرف في القناة — لو مش مشرف مش هتتحفظ.</div>
+<div class="card"><div class="row"><input id="subVal" placeholder="@channel أو -100..." style="flex:1"><button class="act pri" onclick="addSub()">إضافة قناة</button><button class="act" onclick="loadSubs()">تحديث</button></div>
+<pre id="subOut">—</pre><div id="subList"></div></div></section>
+
 <section id="data"><h2>البيانات والنسخ</h2>
 <div class="card"><div class="row"><button class="act pri" onclick="doBackup()">نسخة احتياطية دلوقتي</button>
 <button class="act" onclick="loadData()">تحديث</button></div>
@@ -523,29 +529,65 @@ function _note(sec){let n=sec.querySelector('.loadnote');if(!n){n=document.creat
 function load(t){
  const sec=document.getElementById(t);
  const fn=({ov:loadOverview,pay:loadPayments,users:loadUsers,points:loadPoints,methods:loadMethods,
-  models:loadProviders,buttons:loadButtons,texts:loadTexts,cast:loadCasts,data:loadData}[t]||null);
+  models:loadProviders,buttons:loadButtons,texts:loadTexts,cast:loadCasts,data:loadData,
+  subs:loadSubs}[t]||null);
  if(!sec||!fn) return;
  const n=_note(sec); n.textContent='بيحمّل…'; n.style.display='block';
  Promise.resolve().then(fn).catch(e=>{n.textContent='حصلت مشكلة: '+((e&&e.message)||e)+' — دوس تاني على التبويب';n.style.display='block'})
   .then(()=>{if(n.textContent==='بيحمّل…')n.style.display='none'});
 }
-const PT_LABELS={welcome:"رصيد الترحيب",daily:"الرصيد اليومي",trial_hours:"ساعات مجانية بعد التسجيل",cost_image:"تكلفة الصورة",cost_video:"تكلفة الفيديو",cost_file:"تكلفة الملف/المستند",cost_app:"تكلفة تطبيق أو موقع كامل",cost_channel_month:"تكلفة إدارة قناة (شهر)",cost_channel_daily_bonus:"تكلفة زيادة حد القناة اليومي",daily_cap:"الحد اليومي الشامل (نقاط)",cap_channel_day:"أقصى قنوات جديدة في اليوم",cap_app_day:"أقصى تطبيقات/مواقع في اليوم",cap_video_day:"أقصى فيديوهات في اليوم",cap_channel_daily_day:"أقصى زيادة لحد القناة في اليوم",low_at:"تحذير إن الرصيد قرّب يخلص عند",referral_points:"نقاط الإحالة (للمُحيل)",channel_extra_refs:"إحالات تفتح قناة زيادة",channel_extra_points:"نقاط تفتح قناة زيادة",channel_daily_refs:"إحالات تزوّد حد القناة اليومي",channel_daily_points:"نقاط تزوّد حد القناة اليومي"};
-let PT={};
+const PT_LABELS={point_price:"سعر بيع النقطة بالدولار",welcome:"رصيد الترحيب",daily:"الرصيد اليومي",trial_hours:"ساعات مجانية بعد التسجيل",cost_image:"تكلفة الصورة",cost_video:"تكلفة الفيديو",cost_file:"تكلفة الملف/المستند",cost_app:"تكلفة تطبيق أو موقع كامل",cost_channel_month:"تكلفة إدارة قناة (شهر)",cost_channel_daily_bonus:"تكلفة زيادة حد القناة اليومي",daily_cap:"الحد اليومي الشامل (نقاط)",cap_channel_day:"أقصى قنوات جديدة في اليوم",cap_app_day:"أقصى تطبيقات/مواقع في اليوم",cap_video_day:"أقصى فيديوهات في اليوم",cap_channel_daily_day:"أقصى زيادة لحد القناة في اليوم",low_at:"تحذير إن الرصيد قرّب يخلص عند",referral_points:"نقاط الإحالة (للمُحيل)",channel_extra_refs:"إحالات تفتح قناة زيادة",channel_extra_points:"نقاط تفتح قناة زيادة",channel_daily_refs:"إحالات تزوّد حد القناة اليومي",channel_daily_points:"نقاط تزوّد حد القناة اليومي"};
+let PT={},PT_NEW={};
+const PT_STEP={point_price:0.1};
+function _ptDiff(k){const old=Number(PT[k]||0),v=Number(PT_NEW[k]||0);
+ return (v!==old)?('<span class="pill warn">'+esc(old)+' ← '+esc(v)+'</span>'):'<span class="mut">زي ما هو</span>'}
+function _ptPaint(){const box=document.getElementById('ptForm');
+ box.innerHTML=Object.keys(PT_LABELS).map(k=>{const st=PT_STEP[k]||1;
+  return '<div class="row" style="margin:6px 0;align-items:center">'+
+   '<span style="flex:1 1 230px">'+esc(PT_LABELS[k])+'</span>'+
+   '<button class="act" data-ptk="'+k+'" data-pts="'+(-st)+'">−</button>'+
+   '<input id="pt_'+k+'" type="number" step="any" value="'+esc(PT_NEW[k])+'" style="width:110px;flex:0 0 110px" data-ptk="'+k+'">'+
+   '<button class="act" data-ptk="'+k+'" data-pts="'+st+'">+</button>'+
+   '<span id="ptd_'+k+'" style="flex:0 0 130px">'+_ptDiff(k)+'</span></div>'}).join('');
+ box.querySelectorAll('button[data-ptk]').forEach(b=>b.onclick=()=>{const k=b.dataset.ptk;
+  PT_NEW[k]=Number((Number(PT_NEW[k]||0)+Number(b.dataset.pts)).toFixed(3));_ptPaint()});
+ box.querySelectorAll('input[data-ptk]').forEach(i=>i.oninput=()=>{const k=i.dataset.ptk;
+  PT_NEW[k]=Number(i.value||0);document.getElementById('ptd_'+k).innerHTML=_ptDiff(k)})}
 async function loadPoints(){try{const d=await api('/admin/api/points');
- PT=d.points;document.getElementById('ptForm').innerHTML=Object.keys(PT_LABELS).map(k=>
- '<label class="mut">'+esc(PT_LABELS[k])+'<input id="pt_'+k+'" type="number" value="'+esc(PT[k])+'"></label>').join('');
+ PT=d.points||{};PT_NEW={};Object.keys(PT_LABELS).forEach(k=>PT_NEW[k]=Number(PT[k]||0));_ptPaint();
  document.getElementById('ptTops').innerHTML=(PT.topups||[]).map((t,i)=>
  '<div class="row"><input id="tp_p_'+i+'" type="number" value="'+esc(t.points)+'" style="flex:1"> نقطة = '+
  '<input id="tp_c_'+i+'" type="number" value="'+esc(t.price)+'" style="flex:1"> '+
  '<input id="tp_cur_'+i+'" value="'+esc(t.currency)+'" style="flex:1"></div>').join('');
  document.getElementById('ptOut').textContent='اتحمّل';}catch(e){document.getElementById('ptOut').textContent=e.message}}
 async function savePoints(){try{const body={};
- Object.keys(PT_LABELS).forEach(k=>{const el=document.getElementById('pt_'+k);if(el)body[k]=Number(el.value)});
+ Object.keys(PT_LABELS).forEach(k=>body[k]=Number(PT_NEW[k]||0));
  body.topups=(PT.topups||[]).map((t,i)=>({points:Number(document.getElementById('tp_p_'+i).value),
   price:Number(document.getElementById('tp_c_'+i).value),currency:document.getElementById('tp_cur_'+i).value}));
  const d=await api('/admin/api/points',{method:'POST',body:JSON.stringify(body)});
  document.getElementById('ptOut').textContent='اتحفظ: '+JSON.stringify(d.points);loadPoints();
 }catch(e){document.getElementById('ptOut').textContent=e.message}}
+
+async function loadSubs(){try{const d=await api('/admin/api/subchannels');
+ const list=(d.channels||[]);
+ document.getElementById('subList').innerHTML=list.length?list.map(c=>
+  '<div class="row" style="margin:6px 0;align-items:center"><span style="flex:1">'+esc(c.title)+
+  ' <span class="mut">'+esc(c.id)+'</span></span>'+
+  '<button class="act bad" data-subdel="'+esc(c.id)+'">شيل</button></div>').join(''):
+  '<div class="mut">مفيش قنوات مضافة</div>';
+ document.querySelectorAll('[data-subdel]').forEach(b=>b.onclick=()=>delSub(b.dataset.subdel));
+ document.getElementById('subOut').textContent='اتحمّل';}catch(e){document.getElementById('subOut').textContent=e.message}}
+async function addSub(){try{const el=document.getElementById('subVal');const v=(el.value||'').trim();
+ if(!v){document.getElementById('subOut').textContent='اكتب @اسم القناة أو الآي دي';return}
+ document.getElementById('subOut').textContent='بيتأكد من القناة في تليجرام…';
+ const d=await api('/admin/api/subchannels',{method:'POST',body:JSON.stringify({action:'add',value:v})});
+ document.getElementById('subOut').textContent='اتضافت: '+((d.added&&d.added.title)||v);
+ el.value='';loadSubs();
+}catch(e){document.getElementById('subOut').textContent=e.message}}
+async function delSub(id){try{await api('/admin/api/subchannels',{method:'POST',
+ body:JSON.stringify({action:'remove',value:id})});
+ document.getElementById('subOut').textContent='اتشالت: '+id;loadSubs();
+}catch(e){document.getElementById('subOut').textContent=e.message}}
 
 async function loadOverview(){try{const d=await api('/admin/api/overview');
  const k=d.kpis;document.querySelector('#kpis').innerHTML=[
@@ -713,7 +755,7 @@ def register(app) -> None:
         kpis_html = ""
         health_html = ""
         try:
-            data = _overview_payload().get_json() or {}
+            data = _cached("overview", 30, _overview_payload).get_json() or {}
             k = data.get("kpis") or {}
             items = [("المستخدمين", k.get("users")), ("قنوات", k.get("channels")),
                      ("فيديوهات النهاردة", k.get("videos_today")),
@@ -775,7 +817,7 @@ def register(app) -> None:
             "pending": st.get("pending", 0),
             "approved": st.get("approved", 0),
             "total_usd": st.get("total_usd", 0),
-        }, health=health, counts=counts())
+        }, health=health, counts=_cached("counts", 30, counts))
 
     @app.get("/admin/api/menu")
     @require_admin
@@ -802,6 +844,50 @@ def register(app) -> None:
         except Exception as exc:  # noqa: BLE001
             return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
         return jsonify(ok=True, **data)
+
+    # -------------------------------------------------- قنوات الاشتراك
+    @app.get("/admin/api/subchannels")
+    @require_admin
+    def admin_subchannels():
+        import subchannels as subs  # noqa: PLC0415
+        return jsonify(ok=True, channels=subs.list_all())
+
+    @app.post("/admin/api/subchannels")
+    @require_admin
+    def admin_subchannels_save():
+        import subchannels as subs  # noqa: PLC0415
+        data = request.get_json(silent=True) or {}
+        action = str(data.get("action") or "add")
+        value = str(data.get("value") or "").strip()
+        if not value:
+            return jsonify(ok=False, error="اكتب @اسم القناة أو الآي دي"), 400
+        if action == "remove":
+            out = subs.remove(value)
+            log_action("subchannels", "remove " + value[:60])
+            return jsonify(ok=True, channels=out["channels"])
+        bot, loop = notify.bot_and_loop()
+        if not bot or not loop:
+            return jsonify(ok=False, error="البوت لسه مش جاهز"), 503
+
+        async def go():
+            chat = await bot.get_chat(value)
+            me = await bot.get_me()
+            member = await bot.get_chat_member(chat.id, me.id)
+            return {"id": str(chat.id), "title": getattr(chat, "title", "") or str(chat.id),
+                    "status": str(getattr(member, "status", ""))}
+
+        try:
+            info = asyncio.run_coroutine_threadsafe(go(), loop).result(timeout=25)
+        except Exception as exc:  # noqa: BLE001
+            return jsonify(ok=False, error="مش لاقي القناة أو البوت مش عضو فيها (%s) — "
+                                           "ضيف البوت في القناة الأول"
+                                           % type(exc).__name__), 502
+        if info.get("status") not in ("administrator", "creator"):
+            return jsonify(ok=False, error="البوت لازم يكون مشرف في القناة — حالته دلوقتي: %s"
+                                           % info.get("status")), 409
+        out = subs.add(info["id"], info["title"])
+        log_action("subchannels", "add " + info["id"])
+        return jsonify(ok=True, channels=out["channels"], added=info)
 
     # ------------------------------------------------------------- points
     @app.get("/admin/api/points")
@@ -846,11 +932,11 @@ def register(app) -> None:
         before = commerce.payment(pid) or {}
         row = commerce.decide(pid, approve, note="لوحة الأدمن")
         if not row:
-            return jsonify(ok=False, error="الطلب مش موجود أو اتقرر قبل كده"), 409
+            return jsonify(ok=False, error=(commerce.LAST_ERROR or "الطلب مش موجود أو اتقرر قبل كده")), 409
         log_action("payment", f"#{pid} {'approve' if approve else 'reject'}")
         message = "تم التأكيد وفتح القناة التانية" if approve else "تم الإلغاء — الحساب زي ما هو"
         # شحن نقاط: التأكيد بضغطة الأدمن بس، وبعدها النقاط بتنزل للمحفظة فورًا
-        pts = int(before.get("points") or 0)
+        pts = int(row.get("points") or before.get("points") or 0)
         if approve and pts > 0:
             tg = str(before.get("tg_id") or "")
             if tg.isdigit():
@@ -1263,7 +1349,7 @@ def register(app) -> None:
         if BACKUP_DIR.exists():
             for path in sorted(BACKUP_DIR.glob("*.json"), reverse=True)[:20]:
                 files.append({"name": path.name, "size": path.stat().st_size})
-        return jsonify(ok=True, counts=counts(), last_backup=last_backup(), backups=files)
+        return jsonify(ok=True, counts=_cached("counts", 30, counts), last_backup=last_backup(), backups=files)
 
     @app.get("/admin/backup/<path:name>")
     @require_admin

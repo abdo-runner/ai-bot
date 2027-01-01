@@ -128,6 +128,28 @@ def payment(payment_id: int) -> dict | None:
     return rows[0] if rows else None
 
 
+LAST_ERROR = ""
+
+
+def points_for(amount_usd) -> int:
+    """نقاط الدفعة من سعر النقطة في شاشة النقاط (افتراضي 0.3 دولار للنقطة)."""
+    price = 0.3
+    try:
+        import points_core as _pts  # noqa: PLC0415
+        price = float((_pts.config() or {}).get("point_price") or 0.3)
+    except Exception:  # noqa: BLE001
+        price = 0.3
+    if price <= 0:
+        price = 0.3
+    try:
+        amount = float(amount_usd or 0)
+    except (TypeError, ValueError):
+        amount = 0.0
+    if amount <= 0:
+        return 0
+    return int(round(amount / price))
+
+
 def decide(payment_id: int, approve: bool, note: str = "") -> dict | None:
     """قرار الأدمن بس. مفيش أي تأكيد تلقائي."""
     conn = _db()
@@ -136,6 +158,16 @@ def decide(payment_id: int, approve: bool, note: str = "") -> dict | None:
     row = payment(payment_id)
     if not row or row.get("status") != "pending":
         return None
+    global LAST_ERROR
+    LAST_ERROR = ""
+    points = int(row.get("points") or 0)
+    if approve and points <= 0:
+        points = points_for(row.get("amount_usd"))
+        if points <= 0:
+            LAST_ERROR = ("الدفعة دي من غير نقاط — حدّد عدد النقاط أو مبلغ صحيح قبل التأكيد"
+                          " (سعر النقطة في شاشة النقاط)")
+            return None
+        accounts._exec(conn, "UPDATE payments SET points = ? WHERE id = ?", (points, int(payment_id)))
     status = "approved" if approve else "rejected"
     accounts._exec(conn, "UPDATE payments SET status = ?, decided_at = ?, note = ? WHERE id = ?",
                    (status, _now(), note, int(payment_id)))

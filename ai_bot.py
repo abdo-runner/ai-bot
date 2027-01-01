@@ -5695,9 +5695,9 @@ def admin_panel_bot(bot: AsyncTeleBot) -> None:
                 await _show(chat_id, f"القرار فشل: {type(exc).__name__}", _adm_back_kb())
                 return
             if not row:
-                await _show(chat_id, "الطلب مش موجود أو اتقرر قبل كده.", _adm_back_kb())
+                await _show(chat_id, (getattr(_c, "LAST_ERROR", "") or "الطلب مش موجود أو اتقرر قبل كده."), _adm_back_kb())
                 return
-            pts = _adm_num(before.get("points"))
+            pts = _adm_num((row or {}).get("points") or before.get("points"))
             tg = str(before.get("tg_id") or "")
             msg = f"✅ تم تأكيد #{pid}." if approve else f"❌ تم رفض #{pid}."
             if approve and pts > 0 and tg.isdigit():

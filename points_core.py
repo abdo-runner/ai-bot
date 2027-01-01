@@ -38,6 +38,8 @@ DEFAULT_POINTS = {
     "cap_channel_daily_day": 1,
     # التحذير إن الرصيد قرّب يخلص (من غير أي كلام فلوس)
     "low_at": 5,
+    # سعر بيع النقطة بالدولار — منه بتتحسب نقاط أي دفعة ملهاش نقاط محددة
+    "point_price": 0.3,
     # الإحالة: المُحيل بس، والمُحال ماياخدش حاجة
     "referral_points": 25,
     # القنوات
@@ -114,7 +116,8 @@ def config() -> dict:
                 for key in DEFAULT_POINTS:
                     if key in saved and key != "topups":
                         try:
-                            cfg[key] = int(saved[key])
+                            cfg[key] = (float(saved[key]) if key == "point_price"
+                                        else int(saved[key]))
                         except (TypeError, ValueError):
                             pass
                 tops = saved.get("topups")
@@ -139,7 +142,8 @@ def save_config(data: dict) -> dict:
     for key in DEFAULT_POINTS:
         if key in data and key != "topups":
             try:
-                cfg[key] = max(0, int(data[key]))
+                cfg[key] = (max(0.0, float(data[key])) if key == "point_price"
+                            else max(0, int(data[key])))
             except (TypeError, ValueError):
                 pass
     tops = data.get("topups")
