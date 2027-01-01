@@ -343,6 +343,53 @@ def register(app) -> None:
         return jsonify(ok=True, url="/a/" + spec["slug"], slug=spec["slug"],
                        title=spec["title"], quality=_issues)
 
+    @app.route("/a/<slug>/rows", methods=["GET", "POST"])
+    def _appbuild_rows(slug):
+        """بيانات التطبيق على السيرفر: نفس الحجوزات من أي جهاز + منع تعارض المواعيد."""
+        if not SLUG_RE.match(slug or ""):
+            return jsonify(ok=False), 404
+        import site_pages  # noqa: PLC0415
+        key = "approws:" + slug
+        data = site_pages._kv_get(key) or {}
+        rows = data.get("rows") if isinstance(data.get("rows"), list) else []
+
+        def _slot(r):
+            d = str((r or {}).get("date") or "").strip()
+            t = str((r or {}).get("time") or "").strip()
+            return (d + " " + t) if (d and t) else ""
+
+        if request.method == "GET":
+            return jsonify(ok=True, rows=rows, count=len(rows))
+        body = request.get_json(force=True, silent=True) or {}
+        add = body.get("add")
+        if isinstance(add, dict):
+            slot = _slot(add)
+            if slot and any(_slot(r) == slot for r in rows):
+                return jsonify(ok=False, error="الموعد ده محجوز — اختار وقت تاني",
+                               rows=rows), 409
+            add = dict(add)
+            add.setdefault("id", secrets.token_hex(6))
+            add["at"] = int(time.time() * 1000)
+            rows = (rows + [add])[-800:]
+        elif isinstance(body.get("rows"), list):
+            new = [r for r in body["rows"] if isinstance(r, dict)][-800:]
+            seen = set()
+            for r in new:
+                slot = _slot(r)
+                if not slot:
+                    continue
+                if slot in seen:
+                    return jsonify(ok=False, error="الموعد ده محجوز — اختار وقت تاني",
+                                   rows=rows), 409
+                seen.add(slot)
+            rows = new
+        else:
+            return jsonify(ok=False, error="bad request"), 400
+        ok = site_pages._kv_put(key, {"rows": rows, "at": int(time.time())})
+        if not ok:
+            return jsonify(ok=False, error="مش قادر أحفظ دلوقتي", rows=rows), 503
+        return jsonify(ok=True, rows=rows, count=len(rows))
+
     @app.route("/a/<slug>/zip", methods=["GET"])
     def _appbuild_zip(slug):
         rec = fetch(slug)
@@ -1431,6 +1478,13 @@ function load(){try{S=JSON.parse(localStorage.getItem(K())||'null')}catch(e){S=n
  if(!S.orders)S.orders=[];if(!S.cart)S.cart={};if(!S.settings)S.settings={};
  (S.recs||[]).forEach(function(r){if(!r.id)r.id=uid()});save();return S}
 function save(){try{localStorage.setItem(K(),JSON.stringify(S))}catch(e){}}
+function api(method,body){try{return fetch('/a/'+CFG.slug+'/rows',{method:method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):null}).then(function(r){return r.json().then(function(d){return {code:r.status,d:d||{}}})}).catch(function(){return {code:0,d:{}}})}catch(e){return {then:function(f){return f({code:0,d:{}})}}}}
+function pushRows(){return api('POST',{rows:S.recs})}
+function todayISO(){var d=new Date();return d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2)}
+function todayCount(){var t=todayISO();return (S.recs||[]).filter(function(r){return String(r.date||'')===t}).length}
+function syncNow(){api('GET').then(function(res){var rows=res.d&&res.d.rows;
+ if(rows&&rows.length){S.recs=rows;save();renderTabs();
+  var cur=(document.querySelector('.tabs button.on')||{}).dataset;go((cur&&cur.go)||'home')}})}
 function fmt(n){var v=Number(n||0);try{return v.toLocaleString(L==='en'?'en-US':'ar-EG')}catch(e){return String(v)}}
 function money(n){if(n===''||n==null)return '';var v=Number(n);if(!isFinite(v))return '';return fmt(v)+' '+CFG.cur}
 function lbl(f){return L==='en'?f.en:f.ar}
@@ -1471,7 +1525,7 @@ function viewHome(){
  kp.push('<div><b>'+fmt(S.recs.length)+'</b><span>'+T('count')+'</span></div>');
  var tot=mf?sumRecs(S.recs):0;
  if(mf&&tot>0)kp.push('<div><b>'+money(tot)+'</b><span>'+T('total')+'</span></div>');
- else if(!mf&&S.recs.length)kp.push('<div><b>'+doneCount(S.recs)+'/'+S.recs.length+'</b><span>'+T('progress')+'</span></div>');
+ else if(!mf&&S.recs.length)kp.push('<div><b>'+fmt(todayCount())+'</b><span>النهاردة</span></div>');
  if(S.orders.length)kp.push('<div><b>'+fmt(S.orders.length)+'</b><span>'+T('orders')+'</span></div>');
  h+='<div class="kpirow">'+kp.join('')+'</div>';
  h+='<div class="card"><h2>'+T('recent')+'</h2>'+(S.recs.length?S.recs.slice(-4).reverse().map(function(r){return itemHTML(r)}).join(''):'<div class="empty">'+T('empty')+'</div>')+'</div>';
@@ -1515,15 +1569,21 @@ function submitRec(id){
   else{if(box)box.classList.remove('bad')}
   rec[f.k]=val});
  if(bad){toast(T('required')+lbl(bad));return false}
- if(id){S.recs=S.recs.map(function(x){return x.id===id?rec:x})}else{S.recs.push(rec)}
- save();toast(T('saved'));go('list');return true}
+ if(id){S.recs=S.recs.map(function(x){return x.id===id?rec:x});save();pushRows();toast(T('saved'));go('list');return true}
+ api('POST',{add:rec}).then(function(res){
+  if(res.code===409){toast('الموعد ده محجوز — اختار وقت تاني');return}
+  if(res.d&&res.d.rows&&res.d.rows.length){S.recs=res.d.rows;save();toast(T('saved'));go('list')}
+  else{S.recs.push(rec);save();toast(T('saved'));go('list')}});
+ return true}
 
 function viewStats(){
  var h='<div class="card"><h2>'+T('stats')+'</h2>';
  var mf=moneyField();
+ var nSlot=S.recs.filter(function(r){return r.date&&r.time}).length;
  h+='<div class="kpis"><div class="kpi"><b>'+fmt(S.recs.length)+'</b><span>'+T('count')+'</span></div>'+
-  '<div class="kpi"><b>'+(mf?money(sumRecs(S.recs)):doneCount(S.recs))+'</b><span>'+(mf?T('sum'):T('done'))+'</span></div>'+
-  '<div class="kpi"><b>'+(S.recs.length?fmt(Math.round(sumRecs(S.recs)/S.recs.length)):0)+'</b><span>'+T('avg')+'</span></div></div>';
+  '<div class="kpi"><b>'+fmt(todayCount())+'</b><span>النهاردة</span></div>'+
+  (mf?'<div class="kpi"><b>'+money(sumRecs(S.recs))+'</b><span>'+T('sum')+'</span></div>'
+     :'<div class="kpi"><b>'+fmt(nSlot)+'</b><span>مواعيد محجوزة</span></div>')+'</div>';
  ['status','cat','prio','tag','service'].forEach(function(k){var f=fieldDef(k);if(!f)return;
   var counts={};S.recs.forEach(function(r){var v=r[k];if(v)counts[v]=(counts[v]||0)+1});
   var total=S.recs.length||1;
@@ -1671,7 +1731,7 @@ function boot(){
  load();L=(S.settings.lang==='en'||S.settings.lang==='ar')?S.settings.lang:CFG.lang;
  document.documentElement.lang=L;document.documentElement.dir=(L==='ar'?'rtl':'ltr');
  document.body.dataset.theme=S.settings.theme||CFG.theme;
- bind();renderTabs();go('home');
+ bind();renderTabs();go('home');setTimeout(syncNow,60);
 if(location.search.indexOf('selftest')>=0){setTimeout(selfTest,80)}
  if(CFG.login&&!S.logged){gateShow()}}
 window.ZK={state:function(){return S},add:submitRec,go:go,save:save,cfg:CFG,reset:function(){localStorage.removeItem(K())}};
