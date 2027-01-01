@@ -151,6 +151,18 @@ def main() -> int:
     prompts = [str((sc or {}).get("img") or (sc or {}).get("text") or "").strip() for sc in (manifest.get("scenes") or [])]
     if any(prompts) and not manifest.get("images"):
         manifest["images"] = _make_images(prompts)
+    clips = manifest.get("clips") or []
+    if clips:
+        import video_clips  # noqa: PLC0415
+        out = video_clips.build(clips)
+        if not out:
+            return 1
+        try:
+            log("upload:", _upload(out, JOB))
+        except Exception as exc:  # noqa: BLE001
+            log("upload failed:", type(exc).__name__, str(exc)[:160])
+            return 1
+        return 0
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import video_render  # noqa: PLC0415
 
