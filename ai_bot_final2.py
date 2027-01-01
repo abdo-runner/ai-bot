@@ -154,7 +154,7 @@ class I18n:
     """ Loads JSON catalogs and translates dotted keys."""
     def __init__(self, default: str = "ar") -> None:
         self.default = default
-        self.catalogs: dict[str, dict[str, Any]] = {"ar": AR_CATALOG}
+        self.catalogs: dict[str, dict[str, Any]] = {"ar": AR_CATALOG, "en": EN_CATALOG}
     @property
     def languages(self) -> list[str]:
         return sorted(self.catalogs)
@@ -189,6 +189,105 @@ class I18n:
         if count is None:
             return None
         return forms.get("one") if abs(int(count)) == 1 else forms.get("other") or forms.get("one")
+EN_CATALOG = {
+ "start": {
+  "welcome": "Hi {name} 👋",
+  "welcome_back": "Welcome back, {name} 👋",
+  "admin": "admin",
+  "subtitle": "Zakaya — your helper for chat, images and voice. Pick a shortcut.",
+  "menu_chat": "💬 Chat",
+  "menu_image": "🎨 Image",
+  "menu_voice": "🔊 Voice",
+  "menu_settings": "⚙️ Settings",
+  "menu_help": "❓ Help",
+  "chat_hint": "Just send me a message, no command needed.",
+  "image_hint": "Type what you want and I'll draw it.",
+  "voice_hint": "Type the text and I'll send it as voice.",
+  "menu_sessions": "🗂 Chats",
+  "menu_history": "🕘 History",
+  "menu_language": "🌐 Language"
+ },
+ "help": {
+  "title": "Everything is buttons — nothing to type 👇",
+  "chat": "💬 Chat — just send your message.",
+  "ping": "⚙️ Provider status is in Settings.",
+  "settings": "⚙️ Settings — providers and language.",
+  "history": "🕘 History — export the conversation.",
+  "reset": "🗂 Chats — start a new conversation.",
+  "tts": "🔊 Voice — type the text and I'll speak it.",
+  "image": "🎨 Image — describe it and I'll draw it.",
+  "danmode": "🎭 Free mode is in Settings.",
+  "language": "🌐 Language is in Settings.",
+  "roles": "The shortcuts are always under the message box.",
+  "session": "🗂 Chats — view, switch or rename.",
+  "upload": "Send a photo or a text file with a note and I'll read it."
+ },
+ "common": {
+  "thinking": "Thinking",
+  "working": "Working...",
+  "done": "Done.",
+  "cancel": "Cancel",
+  "close": "Close",
+  "yes": "Yes",
+  "no": "No",
+  "back": "Back",
+  "next": "Next",
+  "previous": "Previous",
+  "page": "Page {page} of {pages}",
+  "regenerate": "Regenerate",
+  "admin_only": "Admins only.",
+  "private_only": "This works in a private chat only."
+ },
+ "errors": {
+  "no_account": "Start the bot first.",
+  "providers_down": "I can't answer right now — I'll come back as soon as it works.",
+  "unknown": "Something went wrong, try again.",
+  "unauthorized": "This button isn't yours.",
+  "empty_prompt": "Send a message with the command.",
+  "banned": "You are not allowed to use this bot."
+ },
+ "ping": {
+  "checking": "Checking providers, one moment...",
+  "title": "Provider status",
+  "online": "online",
+  "offline": "offline"
+ },
+ "settings": {
+  "title": "Tap a provider to turn it on or off",
+  "closed": "Menu closed.",
+  "changed": "{provider} is now {status}",
+  "enabled": "on",
+  "disabled": "off"
+ },
+ "history": {
+  "empty": "Nothing saved yet.",
+  "cleared": "Conversation history cleared.",
+  "title": "🕘 History",
+  "hint": "Pick a conversation to load its history.",
+  "active": "active",
+  "inactive": "archived",
+  "sent": "History sent."
+ },
+ "tts": {
+  "usage": "Type the text you want as voice.",
+  "error": "I couldn't make the voice."
+ },
+ "image": {
+  "usage": "Describe the image and I'll draw it.",
+  "error": "I couldn't create the image."
+ },
+ "language": {
+  "title": "Choose the language",
+  "usage": "Arabic only for now.",
+  "changed": "Language changed to {lang}."
+ },
+ "chat": {
+  "usage": "Send your message normally in groups.",
+  "dan_on": "Free mode is on. History cleared, try it now.",
+  "dan_off": "Free mode is off. History cleared."
+ }
+}
+
 AR_CATALOG = {
  "start": {
   "welcome": "أهلًا {name} 👋",
@@ -2274,7 +2373,7 @@ def language_rows() -> list[list[tuple[str, str, str]]]:
     buttons = [(LANGUAGE_NAMES.get(name, name.upper()), pack("lang", name), "primary") for name in i18n.languages]
     return [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
 def language_menu(t):
-    return inline([*language_rows(), [(t("common.back"), pack("menu", "back"), "primary")]])
+    return inline([*language_rows(), [(t("common.back"), pack("menu", "back"), "danger")]])
 ADMIN_BUTTON_LABEL = "⚙️ لوحة الأدمن"
 
 
@@ -2314,7 +2413,7 @@ def main_menu(t):
         ]
     )
 def back_menu(t):
-    return inline([[(t("common.back"), pack("menu", "back"), "primary")]])
+    return inline([[(t("common.back"), pack("menu", "back"), "danger")]])
 def welcome_text(t, name: str, existing: bool) -> str:
     greeting = t("start.welcome_back" if existing else "start.welcome", name=name)
     import onboard_bot  # noqa: PLC0415
@@ -4096,11 +4195,19 @@ def chat_command(bot: AsyncTeleBot) -> None:
         low = text.lower()
         if await banned_guard(bot, message.chat.id, int(message.from_user.id), text):
             return
+        _auto_lang = "ar" if looks_arabic(text) else "en"
         try:
-            await ChatSetting.put(message.from_user.id, "ui:lang",
-                                  "ar" if looks_arabic(text) else "en")
+            await ChatSetting.put(message.from_user.id, "ui:lang", _auto_lang)
         except Exception:  # noqa: BLE001
             pass
+        try:  # اللغة بتتبع رسالة المستخدم — إلا لو هو اختار بنفسه من الإعدادات
+            if not await ChatSetting.fetch(message.from_user.id, "ui:lang_manual"):
+                _u = await get_user(message.from_user)
+                if (_u.language or "") != _auto_lang:
+                    _u.language = _auto_lang
+                    await _u.save()
+        except Exception:  # noqa: BLE001
+            logger.warning("auto language switch failed")
         if await channel_pending_text(bot, message, text):
             logger.info("txt-exit: channel_pending")
             return
@@ -4244,7 +4351,7 @@ def history_menu(sessions: list[ChatSession], t):
         ]
         for session in sessions
     ]
-    rows.append([(t("common.back"), pack("menu", "back"), "primary")])
+    rows.append([(t("common.back"), pack("menu", "back"), "danger")])
     return inline(rows)
 def stamp(value: str | None) -> str:
     return (value or "").replace("T", " ")[:16]
@@ -4425,7 +4532,7 @@ async def provider_menu(user: User, t) -> object:
                 )
             ]
         )
-    rows.append([(t("common.back"), pack("menu", "back"), "primary")])
+    rows.append([(t("common.back"), pack("menu", "back"), "danger")])
     rows.append([(t("common.close"), pack("settings", "close"), "primary")])
     return inline(rows)
 def settings_command(bot: AsyncTeleBot) -> None:
@@ -4509,6 +4616,10 @@ def language_command(bot: AsyncTeleBot) -> None:
                 return
             user.language = code
             await user.save()
+            try:
+                await ChatSetting.put(message.from_user.id, "ui:lang_manual", "1")
+            except Exception:  # noqa: BLE001
+                pass
             await bot.send_message(message.chat.id, translate(user)("language.changed", lang=code.upper()))
             return
         await bot.send_message(message.chat.id, t("language.title"), reply_markup=language_menu(t))
