@@ -4666,7 +4666,7 @@ def _make_sim_wrapper(name: str, orig):
 
 
 def _install_sim_capture(bot) -> None:
-    if SIM["installed"] or bot is None:
+    if bot is None:
         return
     try:
         names = ("send_message", "send_photo", "send_video", "send_animation", "send_document",
@@ -4678,16 +4678,24 @@ def _install_sim_capture(bot) -> None:
         cls = type(bot)
         for name in names:
             orig = getattr(cls, name, None) or getattr(bot, name, None)
-            if orig is None or getattr(orig, "_sim_wrapped", False):
+            if orig is None:
                 continue
-            wrapper = _make_sim_wrapper(name, orig)
+            if getattr(orig, "_sim_wrapped", False):
+                wrapper = orig
+            else:
+                wrapper = _make_sim_wrapper(name, orig)
+                try:
+                    wrapper._sim_wrapped = True
+                except Exception:  # noqa: BLE001
+                    pass
+                # على الكلاس: أي نسخة من البوت بتتعترض، مش النسخة اللي اتظبطت بس
+                setattr(cls, name, wrapper)
+                done += 1
+            # وكمان على النسخة نفسها: الكود اللي بينادي bot.send_message يلاقي الغلاف
             try:
-                wrapper._sim_wrapped = True
+                setattr(bot, name, wrapper.__get__(bot, cls))
             except Exception:  # noqa: BLE001
                 pass
-            # على الكلاس: أي نسخة من البوت بتتعترض، مش النسخة اللي اتظبطت بس
-            setattr(cls, name, wrapper)
-            done += 1
         SIM["installed"] = True
         log("sim capture installed on %s.%d methods (chat %s)"
             % (cls.__name__, done, SIM_CHAT_ID))
