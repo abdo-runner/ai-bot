@@ -982,6 +982,7 @@ _COPY_PROMPT = """اكتب محتوى عربي حقيقي لتطبيق/موقع�
 - ممنوع وصف عام يصلح لأي حد؛ كل سطر لازم يخص النشاط ده بالذات.
 - لو الوصف مش فيه اسم براند: اقترح اسم تجاري عربي قصير ومحدد وابدأ بيه العنوان.
 - العنوان لازم يذكر النشاط نفسه (مثال: «حلويات أم علي — حلويات بيتي في المعادي»).
+- خلي الرد قصير جدًا: JSON من سطر واحد، مفيش شرح ولا مقدمات، وكل قيمة جملة واحدة قصيرة.
 - ممنوع تمامًا أي عنوان أو سطر من دول: «موقع الكتروني متطور»، «ابني موقعك الاحترافي»،
   «منصة رقمية متكاملة»، «سرعة فائقة»، «تصميم عصري»، «استضافة سحابية»، «دعم فني»، «حلول تقنية».
 الوصف: %s
@@ -1015,8 +1016,16 @@ async def enrich(spec: dict) -> dict:
         try:
             data = json.loads(raw[start:end + 1])
         except Exception as exc:  # noqa: BLE001
-            _note("enrich json error: %s: %r" % (type(exc).__name__, raw[start:start + 100]))
-            return spec
+            # الرد ساعات بيتقطع في النص — بنستخرج الحقول المفردة بالـregex بدل ما نرميه كله
+            data = {}
+            for _k in ("title", "sub", "hero", "hero_sub", "about", "cta"):
+                _m = re.search(r'"%s"\s*:\s*"([^"\\]{2,200})"' % _k, raw)
+                if _m:
+                    data[_k] = _m.group(1).strip()
+            _note("enrich json error: %s: salvaged=%d %r"
+                  % (type(exc).__name__, len(data), raw[start:start + 80]))
+            if not data:
+                return spec
         if (isinstance(data.get("title"), str) and 2 <= len(data["title"]) <= 60
                 and not _generic_copy(data["title"])):
             spec["title"] = data["title"].strip()
