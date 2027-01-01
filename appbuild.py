@@ -265,8 +265,12 @@ def register(app) -> None:
     def _studio_build():
         data = request.get_json(force=True, silent=True) or {}
         topic = str(data.get("topic") or "").strip()[:400]
-        raw_intent = str(data.get("intent") or "app")
-        intent = raw_intent if raw_intent in ("app", "website", "doc", "video") else "app"
+        raw_intent = str(data.get("intent") or "").strip()
+        if raw_intent in ("app", "website", "doc", "video"):
+            intent = raw_intent
+        else:
+            intent = guess_intent(topic)
+            _note("studio intent inferred: %s (%r)" % (intent, topic[:60]))
         values = data.get("values") or {}
         if not topic:
             return jsonify(ok=False, error="اكتب الطلب الأول")
@@ -1029,23 +1033,28 @@ def seed_from_facts(spec: dict) -> dict:
             out.append({"name": who[i], "phone": "",
                         "service": "cons", "date": "", "time": "",
                         "note": ("%s %s جنيه" % (svc, price)) if price else svc})
-    if not out:
-        cl = [x for x in _clauses(spec.get("topic") or "") if len(x) > 6]
-        for i, line in enumerate(cl[:3]):
-            row = {}
-            if "title" in keys or "name" in keys:
-                row["title" if "title" in keys else "name"] = line[:60]
-            if "value" in keys and nums:
-                row["value"] = nums[min(i, len(nums) - 1)]
-            if "status" in keys:
-                row["status"] = "open" if i == 0 else "prog"
-            if "note" in keys:
-                row["note"] = ""
-            if row:
-                out.append(row)
+    # ممنوع نحط نص طلب صاحب الحساب كصفوف — ده أوضح دليل على قالب عام
     if out:
         spec["seed"] = out
     return spec
+
+
+_APP_WORDS = ("حجز", "حجوزات", "مواعيد", "ميعاد", "حاسبة", "احسب", "حساب", "تتبع", "متابعة",
+              "مهام", "مهمة", "مصاريف", "ميزانية", "فاتورة", "مخزون", "كروت", "مذاكرة", "امتحان",
+              "booking", "appointment", "calculator", "tracker", "todo", "expenses", "inventory")
+_SITE_WORDS = ("مطعم", "كافيه", "كافي", "قهوة", "كشري", "مشويات", "حلويات", "محل", "متجر", "بوتيك",
+               "صيدلية", "عيادة", "مركز", "معرض", "شركة", "استوديو", "جيم", "نادي", "سوبر ماركت",
+               "منيو", "menu", "restaurant", "cafe", "shop", "store", "clinic", "bakery")
+
+
+def guess_intent(topic: str) -> str:
+    """نوع المشروع من وصف الطلب: نشاط (مطعم/محل/كافيه) = موقع، أداة (حجز/حاسبة/تتبع) = تطبيق."""
+    low = (topic or "").lower()
+    if any(w in low for w in _APP_WORDS):
+        return "app"
+    if any(w in low for w in _SITE_WORDS):
+        return "website"
+    return "website"
 
 
 def make_spec(intent: str, values: dict, topic: str, ui_lang: str = "ar") -> dict:
@@ -2054,6 +2063,10 @@ def quality_issues(spec: dict, html_text: str) -> list[str]:
     _items = [i for i in (content.get("items") or []) if isinstance(i, dict) and i.get("name")]
     if len(_items) < 2:
         issues.append("few_items")
+    if spec.get("intent") != "app":
+        priced = [i for i in _items if str(i.get("price") or "").strip() not in ("", "None")]
+        if len(priced) < 2:
+            issues.append("few_prices")
     heads = [x.strip() for x in re.findall(r"<h2[^>]*>(.*?)</h2>", html_text or "", re.S)]
     plain = [re.sub(r"<[^>]+>", "", h).strip() for h in heads]
     if any(h in GENERIC_HEADINGS for h in plain):
@@ -2062,6 +2075,14 @@ def quality_issues(spec: dict, html_text: str) -> list[str]:
         issues.append("few_images")
     if not str(content.get("why") or "").strip():
         issues.append("no_why")
+    if spec.get("intent") == "app":
+        flds = [f for f in (spec.get("fields") or []) if isinstance(f, dict)]
+        keys = {f.get("k") for f in flds}
+        types = {f.get("t") for f in flds}
+        if keys <= {"name", "value", "status", "note"} or not (types & {"date", "time", "number", "select", "check"}):
+            issues.append("generic_app")
+        if len(spec.get("tabs") or []) < 3:
+            issues.append("few_screens")
     return issues
 
 
