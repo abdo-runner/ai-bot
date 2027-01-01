@@ -449,7 +449,7 @@ img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px s
 <section id="ov" class="on"><h2>نظرة عامة</h2><div class="grid" id="kpis">{{ kpis_html|safe }}</div>
 <div class="card"><h2>حالة الخدمة</h2><div id="health" class="mut">{{ health_html|safe }}</div></div></section>
 
-<section id="pay"><h2>المدفوعات</h2>
+<section id="pay"><h2>المدفوعات</h2><div class="row" style="margin-bottom:10px"><button class="act bad" onclick="purgePay()">مسح دفعات التجربة</button></div>
 <div class="card mut">مفيش أي حاجة بتتفتح غير لما تدوس «تأكيد». الرفض بيسيب الحساب زي ما هو.</div>
 <div id="payList"></div></section>
 
@@ -615,9 +615,14 @@ async function loadPayments(){try{const d=await api('/admin/api/payments');
  '</td><td>'+esc(p.sender_ref)+'</td><td>'+money(p.amount_usd)+'</td><td>'+
  (p.photo?'<a href="/admin/photo/'+p.id+'" target="_blank"><img class="thumb" src="/admin/photo/'+p.id+'"></a>':(p.photo_file_id?'<span class="pill">في تليجرام</span>':'—'))+
  '</td><td><span class="pill '+(p.status==='approved'?'ok':p.status==='rejected'?'bad':'warn')+'">'+esc(p.status)+'</span></td><td>'+
- (p.status==='pending'?'<button class="act ok" onclick="decide('+p.id+',\\'approve\\')">تأكيد</button> <button class="act bad" onclick="decide('+p.id+',\\'reject\\')">إلغاء</button>':'—')+
+ (p.status==='pending'?'<button class="act ok" onclick="decide('+p.id+',\\'approve\\')">تأكيد</button> <button class="act bad" onclick="decide('+p.id+',\\'reject\\')">إلغاء</button>':'')+'<button class="act bad" onclick="delPay('+p.id+')">مسح</button>'+
  '</td></tr>').join('');
  document.querySelector('#payList').innerHTML=(d.payments||[]).length?('<table><tr><th>#</th><th>الحساب</th><th>الطريقة</th><th>المُحوِّل</th><th>المبلغ</th><th>الصورة</th><th>الحالة</th><th></th></tr>'+rows+'</table>'):'<div class="mut">مفيش أي مدفوعات لسه — أول ما حد يبعت تحويل هيتسجل هنا.</div>'}catch(e){document.querySelector('#payList').textContent=e.message}}
+async function delPay(id){if(!confirm('مسح الدفعة #'+id+' نهائيًا؟'))return;
+ try{await api('/admin/api/payment/delete',{method:'POST',body:JSON.stringify({id})});loadPayments()}catch(e){alert(e.message)}}
+async function purgePay(){if(!confirm('مسح كل دفعات التجربة؟'))return;
+ try{const d=await api('/admin/api/payment/delete',{method:'POST',body:JSON.stringify({purge:'tests'})});
+ alert('اتمسح '+d.deleted+' دفعة');loadPayments()}catch(e){alert(e.message)}}
 async function decide(id,action){if(!confirm((action==='approve'?'تأكيد':'إلغاء')+' الدفع #'+id+'؟'))return;
  try{const d=await api('/admin/api/payment',{method:'POST',body:JSON.stringify({id,action})});
  alert(d.message||'تم');loadPayments()}catch(e){alert(e.message)}}
@@ -931,6 +936,26 @@ def register(app) -> None:
                                                             row.get("method") or "")
             out.append(row)
         return jsonify(ok=True, payments=out)
+
+    @app.post("/admin/api/payment/delete")
+    @require_admin
+    def admin_payment_delete():
+        payload = request.get_json(silent=True) or {}
+        if str(payload.get("purge") or "") == "tests":
+            rows = _rows("SELECT id FROM payments WHERE email = ? OR tg_id = ? OR method = ?",
+                         ("selftest@zakai.local", "999000111", "test"))
+            ids = [int(row.get("id") or 0) for row in rows]
+            for pid in ids:
+                _exec("DELETE FROM payments WHERE id = ?", (pid,))
+            log_action("payments_purge", "tests:" + ",".join(str(i) for i in ids)[:200])
+            return jsonify(ok=True, deleted=len(ids), ids=ids)
+        try:
+            pid = int(payload.get("id"))
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error="رقم الطلب غلط"), 400
+        _exec("DELETE FROM payments WHERE id = ?", (pid,))
+        log_action("payment_delete", "#%s" % pid)
+        return jsonify(ok=True, deleted=1, ids=[pid])
 
     @app.post("/admin/api/payment")
     @require_admin
