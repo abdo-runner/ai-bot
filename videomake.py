@@ -956,6 +956,13 @@ async def flow_go(bot, chat_id: int, uid: int, values: dict, gate=None) -> bool:
         lang = "en" if (await ai_bot.ChatSetting.fetch(uid, "ui:lang")) == "en" else "ar"
     except Exception:  # noqa: BLE001
         pass
+    try:  # الفيديو متوقف: مفيش أي شغل تقيل في عملية الويب
+        import app as _app  # noqa: PLC0415
+        if getattr(_app, "VIDEO_PAUSED", False):
+            await bot.send_message(chat_id, _app.VIDEO_PAUSED_LINE)
+            return True
+    except Exception:  # noqa: BLE001
+        pass
     topic = (values.get("topic") or "").strip() or "فيديو قصير"
     try:
         import logging as _lg  # noqa: PLC0415

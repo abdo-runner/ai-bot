@@ -3395,9 +3395,27 @@ def queue_position(job_id: str) -> int:
 VIDEO_ETA_TEXT = "تمام، بجهّز الفيديو."
 
 
+# الفيديو متوقف في عملية الويب: طلب واحد كان بيوقّع الخدمة ٤ دقايق (OOM على ٥١٢ ميجا).
+# القرار: مفيش أي توليد فيديو هنا خالص. الرد سطر واحد، والبناء الحقيقي بره العملية.
+VIDEO_PAUSED = True
+VIDEO_PAUSED_LINE = "الفيديو مش جاهز عندي دلوقتي — بشتغل عليه وهقولك أول ما يظبط."
+
+
 def start_video_job(topic: str, chat_id: int | None = None, kind: str | None = None,
                     daily: str | None = None, opts: dict | None = None) -> str:
     """يحط job الفيديو في الطابور ويرجّع الآيدي (بيتنادى من البوت على تليجرام)."""
+    if VIDEO_PAUSED:
+        _pid = secrets.token_hex(6)
+        VIDEO_JOBS[_pid] = {"status": "paused", "topic": topic, "started": time.time(),
+                            "chat_id": chat_id, "message": VIDEO_PAUSED_LINE}
+        log(f"video paused: job {_pid} refused (no work started)")
+        _b = _holder.get("bot")
+        if chat_id and _b:
+            try:
+                _bot_call(_b.send_message, chat_id, VIDEO_PAUSED_LINE)
+            except Exception as exc:  # noqa: BLE001
+                log(f"video paused notice failed: {type(exc).__name__}: {exc}")
+        return _pid
     if free_chain is not None:
         try:
             _q = free_chain.quota_status()

@@ -868,9 +868,9 @@ class OpenAIProvider(BaseProvider):
         data = {"model": chosen, "messages": messages, "stream": stream, "temperature": 0.4}
         # ردود قصيرة = توليد أسرع. السقف من البيئة عشان يسهل تعديله
         try:
-            cap = int(TOKEN_CAP_OVERRIDE.get("value") or os.environ.get("CHAT_MAX_TOKENS", "360"))
+            cap = int(TOKEN_CAP_OVERRIDE.get("value") or os.environ.get("CHAT_MAX_TOKENS", "200"))
         except Exception:  # noqa: BLE001
-            cap = 360
+            cap = 200
         if cap > 0:
             data["max_tokens"] = cap
         return data
@@ -1522,6 +1522,7 @@ class ProviderManager:
             messages = list(messages) + [{"role": "system", "content": STORY_DIRECTIVE}]
         else:
             TOKEN_CAP_OVERRIDE["value"] = 0
+            messages = list(messages) + [{"role": "system", "content": SHORT_DIRECTIVE}]
         messages = await _with_live_info(messages)
         _live_ms = int((time.monotonic() - _t_all) * 1000)
         _heavy = wants_video(_last_user) or _looks_build(_last_user)
@@ -2672,6 +2673,12 @@ def _wants_story(text: str) -> bool:
     low = (text or "").strip().lower()
     return any(word in low for word in STORY_WORDS)
 
+
+SHORT_DIRECTIVE = (
+    "رد قصير جدًا: سطر واحد لكل طلب، مفيش مقدمات ولا خاتمة ولا اعتذار ولا شرح زيادة. "
+    "لو الرسالة فيها أكتر من طلب، نفّذهم كلهم، سطر لكل واحد، بنفس الترتيب. "
+    "الأرقام والحسابات لازم تكون صح، والسطر يجاوب على السؤال مباشرة."
+)
 
 STORY_DIRECTIVE = (
     "المستخدم طالب كلام طويل/حكاية. رد بفقرات متصلة (٤-٦ فقرات)، كل فقرة ٣-٥ جمل، "
