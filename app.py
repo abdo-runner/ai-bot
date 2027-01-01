@@ -5300,20 +5300,19 @@ def api_selftest_paycard():
     if bot is None or loop is None:
         out["error"] = "bot not ready"
         return jsonify(ok=False, **out)
-    text = "دفعة تجريبية للفحص: #%s · %s$ · %s نقطة" % (row.get("id"), row.get("amount_usd"),
-                                                       row.get("points"))
-    photo = row.get("photo_file_id") or (request.args.get("photo") or "")
+    photo = (request.args.get("photo") or "").strip()
     started = time.time()
     try:
-        if photo:
-            fut = asyncio.run_coroutine_threadsafe(
-                bot.send_photo(admin_id, photo, caption=text[:1000]), loop)
-        else:
-            fut = asyncio.run_coroutine_threadsafe(bot.send_message(admin_id, text), loop)
-        msg = fut.result(timeout=45)
-        out["sent"] = True
-        out["message_id"] = getattr(msg, "message_id", None)
-        out["chat_id"] = getattr(getattr(msg, "chat", None), "id", None)
+        # نفس دالة الإشعار الحقيقية بالظبط: صورة + كل التفاصيل + أزرار التأكيد
+        sender = commerce.CARD_SENDERS.get("payment")
+        if sender is None:
+            raise RuntimeError("card sender not registered yet")
+        res = asyncio.run_coroutine_threadsafe(
+            sender(int(pid), photo_override=photo), loop).result(timeout=60)
+        out["card"] = res
+        out["sent"] = bool(res.get("ok"))
+        out["message_id"] = res.get("message_id")
+        out["photo_sent"] = bool(res.get("photo_sent"))
     except Exception as exc:  # noqa: BLE001
         out["sent"] = False
         out["send_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:220])

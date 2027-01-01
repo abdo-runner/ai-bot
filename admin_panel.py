@@ -536,9 +536,8 @@ function load(t){
  Promise.resolve().then(fn).catch(e=>{n.textContent='حصلت مشكلة: '+((e&&e.message)||e)+' — دوس تاني على التبويب';n.style.display='block'})
   .then(()=>{if(n.textContent==='بيحمّل…')n.style.display='none'});
 }
-const PT_LABELS={point_price:"سعر بيع النقطة بالدولار",welcome:"رصيد الترحيب",daily:"الرصيد اليومي",trial_hours:"ساعات مجانية بعد التسجيل",cost_image:"تكلفة الصورة",cost_video:"تكلفة الفيديو",cost_file:"تكلفة الملف/المستند",cost_app:"تكلفة تطبيق أو موقع كامل",cost_channel_month:"تكلفة إدارة قناة (شهر)",cost_channel_daily_bonus:"تكلفة زيادة حد القناة اليومي",daily_cap:"الحد اليومي الشامل (نقاط)",cap_channel_day:"أقصى قنوات جديدة في اليوم",cap_app_day:"أقصى تطبيقات/مواقع في اليوم",cap_video_day:"أقصى فيديوهات في اليوم",cap_channel_daily_day:"أقصى زيادة لحد القناة في اليوم",low_at:"تحذير إن الرصيد قرّب يخلص عند",referral_points:"نقاط الإحالة (للمُحيل)",channel_extra_refs:"إحالات تفتح قناة زيادة",channel_extra_points:"نقاط تفتح قناة زيادة",channel_daily_refs:"إحالات تزوّد حد القناة اليومي",channel_daily_points:"نقاط تزوّد حد القناة اليومي"};
+const PT_LABELS={welcome:"رصيد الترحيب",daily:"الرصيد اليومي",trial_hours:"ساعات مجانية بعد التسجيل",cost_image:"تكلفة الصورة",cost_video:"تكلفة الفيديو",cost_file:"تكلفة الملف/المستند",cost_app:"تكلفة تطبيق أو موقع كامل",cost_channel_month:"تكلفة إدارة قناة (شهر)",cost_channel_daily_bonus:"تكلفة زيادة حد القناة اليومي",daily_cap:"الحد اليومي الشامل (نقاط)",cap_channel_day:"أقصى قنوات جديدة في اليوم",cap_app_day:"أقصى تطبيقات/مواقع في اليوم",cap_video_day:"أقصى فيديوهات في اليوم",cap_channel_daily_day:"أقصى زيادة لحد القناة في اليوم",low_at:"تحذير إن الرصيد قرّب يخلص عند",referral_points:"نقاط الإحالة (للمُحيل)",channel_extra_refs:"إحالات تفتح قناة زيادة",channel_extra_points:"نقاط تفتح قناة زيادة",channel_daily_refs:"إحالات تزوّد حد القناة اليومي",channel_daily_points:"نقاط تزوّد حد القناة اليومي"};
 let PT={},PT_NEW={};
-const PT_STEP={point_price:0.1};
 function _ptDiff(k){const old=Number(PT[k]||0),v=Number(PT_NEW[k]||0);
  return (v!==old)?('<span class="pill warn">'+esc(old)+' ← '+esc(v)+'</span>'):'<span class="mut">زي ما هو</span>'}
 function _ptPaint(){const box=document.getElementById('ptForm');
@@ -555,15 +554,28 @@ function _ptPaint(){const box=document.getElementById('ptForm');
   PT_NEW[k]=Number(i.value||0);document.getElementById('ptd_'+k).innerHTML=_ptDiff(k)})}
 async function loadPoints(){try{const d=await api('/admin/api/points');
  PT=d.points||{};PT_NEW={};Object.keys(PT_LABELS).forEach(k=>PT_NEW[k]=Number(PT[k]||0));_ptPaint();
- document.getElementById('ptTops').innerHTML=(PT.topups||[]).map((t,i)=>
- '<div class="row"><input id="tp_p_'+i+'" type="number" value="'+esc(t.points)+'" style="flex:1"> نقطة = '+
- '<input id="tp_c_'+i+'" type="number" value="'+esc(t.price)+'" style="flex:1"> '+
- '<input id="tp_cur_'+i+'" value="'+esc(t.currency)+'" style="flex:1"></div>').join('');
+ _ptTops();
  document.getElementById('ptOut').textContent='اتحمّل';}catch(e){document.getElementById('ptOut').textContent=e.message}}
+function _ptTops(){const box=document.getElementById('ptTops');const list=PT.topups||[];
+ box.innerHTML=(list.map((t,i)=>
+ '<div class="row" style="margin:6px 0;align-items:center">'+
+ '<input id="tp_n_'+i+'" value="'+esc(t.name||'')+'" placeholder="اسم الباقة" style="flex:1 1 160px">'+
+ '<input id="tp_p_'+i+'" type="number" value="'+esc(t.points)+'" placeholder="نقاط" style="width:90px;flex:0 0 90px">'+
+ '<span class="mut">نقطة =</span>'+
+ '<input id="tp_u_'+i+'" type="number" step="any" value="'+esc(t.price_usd)+'" placeholder="سعر $" style="width:90px;flex:0 0 90px">'+
+ '<span class="mut">$</span>'+
+ '<button class="act bad" data-topdel="'+i+'">شيل</button></div>').join('')||'<div class="mut">مفيش باقات</div>')+
+ '<div class="row" style="margin-top:8px"><button class="act ok" onclick="_ptAddTop()">+ إضافة باقة</button></div>';
+ box.querySelectorAll('[data-topdel]').forEach(b=>b.onclick=()=>{const i=Number(b.dataset.topdel);
+  const rows=_ptTopVals();rows.splice(i,1);PT.topups=rows;_ptTops()})}
+function _ptTopVals(){return (PT.topups||[]).map((t,i)=>({
+  name:(document.getElementById('tp_n_'+i)||{}).value||t.name||'',
+  points:Number((document.getElementById('tp_p_'+i)||{}).value||0),
+  price_usd:Number((document.getElementById('tp_u_'+i)||{}).value||0)}))}
+function _ptAddTop(){PT.topups=_ptTopVals().concat([{name:'باقة جديدة',points:10,price_usd:3}]);_ptTops()}
 async function savePoints(){try{const body={};
  Object.keys(PT_LABELS).forEach(k=>body[k]=Number(PT_NEW[k]||0));
- body.topups=(PT.topups||[]).map((t,i)=>({points:Number(document.getElementById('tp_p_'+i).value),
-  price:Number(document.getElementById('tp_c_'+i).value),currency:document.getElementById('tp_cur_'+i).value}));
+ body.topups=_ptTopVals();
  const d=await api('/admin/api/points',{method:'POST',body:JSON.stringify(body)});
  document.getElementById('ptOut').textContent='اتحفظ: '+JSON.stringify(d.points);loadPoints();
 }catch(e){document.getElementById('ptOut').textContent=e.message}}

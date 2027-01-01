@@ -38,8 +38,6 @@ DEFAULT_POINTS = {
     "cap_channel_daily_day": 1,
     # التحذير إن الرصيد قرّب يخلص (من غير أي كلام فلوس)
     "low_at": 5,
-    # سعر بيع النقطة بالدولار — منه بتتحسب نقاط أي دفعة ملهاش نقاط محددة
-    "point_price": 0.3,
     # الإحالة: المُحيل بس، والمُحال ماياخدش حاجة
     "referral_points": 25,
     # القنوات
@@ -48,10 +46,11 @@ DEFAULT_POINTS = {
     "channel_daily_refs": 5,
     "channel_daily_points": 100,
     # الشحن — السوق مصري بس دلوقتي، والعملة جزء من الإعداد
+    # الباقات: كل باقة اسمها ونقاطها وسعرها بالدولار — مفيش سعر للنقطة في الكود
     "topups": [
-        {"points": 100, "price": 60, "currency": "EGP", "usd": 1.2},
-        {"points": 300, "price": 180, "currency": "EGP", "usd": 3.6},
-        {"points": 600, "price": 360, "currency": "EGP", "usd": 7.2},
+        {"name": "١٠٠ نقطة", "points": 100, "price_usd": 60.0},
+        {"name": "٥٠ نقطة", "points": 50, "price_usd": 30.0},
+        {"name": "١٠ نقاط", "points": 10, "price_usd": 3.0},
     ],
 }
 
@@ -116,8 +115,7 @@ def config() -> dict:
                 for key in DEFAULT_POINTS:
                     if key in saved and key != "topups":
                         try:
-                            cfg[key] = (float(saved[key]) if key == "point_price"
-                                        else int(saved[key]))
+                            cfg[key] = int(saved[key])
                         except (TypeError, ValueError):
                             pass
                 tops = saved.get("topups")
@@ -125,13 +123,15 @@ def config() -> dict:
                     clean = []
                     for item in tops:
                         try:
-                            clean.append({"points": int(item["points"]),
-                                          "price": float(item["price"]),
-                                          "currency": str(item.get("currency") or "EGP"),
-                                          "usd": float(item.get("usd") or 0)})
+                            clean.append({"name": str(item.get("name") or ("%d نقطة" % int(item["points"]))),
+                                          "points": int(item["points"]),
+                                          "price_usd": float(item.get("price_usd")
+                                                             if item.get("price_usd") is not None
+                                                             else item.get("price") or 0)})
                         except (KeyError, TypeError, ValueError):
                             continue
-                    if clean:
+                    # الباقات القديمة (ج.م) بتتبدّل بالباقات الجديدة بالدولار مرة واحدة
+                    if clean and all(item.get("price_usd") for item in clean):
                         cfg["topups"] = clean
     return cfg
 
@@ -142,8 +142,7 @@ def save_config(data: dict) -> dict:
     for key in DEFAULT_POINTS:
         if key in data and key != "topups":
             try:
-                cfg[key] = (max(0.0, float(data[key])) if key == "point_price"
-                            else max(0, int(data[key])))
+                cfg[key] = max(0, int(data[key]))
             except (TypeError, ValueError):
                 pass
     tops = data.get("topups")
@@ -151,12 +150,16 @@ def save_config(data: dict) -> dict:
         clean = []
         for item in tops:
             try:
-                clean.append({"points": int(item["points"]),
-                              "price": float(item["price"]),
-                              "currency": str(item.get("currency") or "EGP"),
-                              "usd": float(item.get("usd") or 0)})
+                points = int(item["points"])
+                price = float(item.get("price_usd")
+                              if item.get("price_usd") is not None
+                              else item.get("price") or 0)
             except (KeyError, TypeError, ValueError):
                 continue
+            if points <= 0 or price <= 0:
+                continue
+            clean.append({"name": str(item.get("name") or ("%d نقطة" % points)),
+                          "points": points, "price_usd": price})
         if clean:
             cfg["topups"] = clean
     conn = _db()
@@ -397,6 +400,23 @@ def unlock_channel(tg_id: int | str, slot: int, ref: str = "") -> bool:
 
 def topup_options() -> list[dict]:
     return config()["topups"]
+
+
+def package_for(points: int, price_usd) -> dict | None:
+    """الباقة اللي الدفعة متطابقة معاها (نقاط + سعر) — مفيش باقة يعني مفيش تأكيد."""
+    try:
+        amount = round(float(price_usd or 0), 2)
+    except (TypeError, ValueError):
+        return None
+    for item in topup_options():
+        try:
+            if abs(float(item.get("price_usd") or 0) - amount) > 0.01:
+                continue
+            if int(item.get("points") or 0) == int(points):
+                return item
+        except (TypeError, ValueError):
+            continue
+    return None
 
 
 def quote(points: int) -> dict | None:

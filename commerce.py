@@ -11,6 +11,9 @@ _TABLES = {"ok": False}
 
 METHODS = ("vodafone_cash", "binance", "paypal")
 
+# إشعار الأدمن بيتسجّل هنا وقت تشغيل البوت، والفحص بينده نفس الدالة بالظبط
+CARD_SENDERS: dict = {}
+
 METHOD_LABELS = {
     "vodafone_cash": "فودافون كاش",
     "binance": "بينانس",
@@ -131,23 +134,13 @@ def payment(payment_id: int) -> dict | None:
 LAST_ERROR = ""
 
 
-def points_for(amount_usd) -> int:
-    """نقاط الدفعة من سعر النقطة في شاشة النقاط (افتراضي 0.3 دولار للنقطة)."""
-    price = 0.3
+def package_for(points, amount_usd):
+    """الباقة اللي الدفعة متطابقة معاها — مفيش باقة يعني الدفعة مش تتحسب."""
     try:
         import points_core as _pts  # noqa: PLC0415
-        price = float((_pts.config() or {}).get("point_price") or 0.3)
+        return _pts.package_for(int(points or 0), amount_usd)
     except Exception:  # noqa: BLE001
-        price = 0.3
-    if price <= 0:
-        price = 0.3
-    try:
-        amount = float(amount_usd or 0)
-    except (TypeError, ValueError):
-        amount = 0.0
-    if amount <= 0:
-        return 0
-    return int(round(amount / price))
+        return None
 
 
 def decide(payment_id: int, approve: bool, note: str = "") -> dict | None:
@@ -161,13 +154,16 @@ def decide(payment_id: int, approve: bool, note: str = "") -> dict | None:
     global LAST_ERROR
     LAST_ERROR = ""
     points = int(row.get("points") or 0)
-    if approve and points <= 0:
-        points = points_for(row.get("amount_usd"))
-        if points <= 0:
-            LAST_ERROR = ("الدفعة دي من غير نقاط — حدّد عدد النقاط أو مبلغ صحيح قبل التأكيد"
-                          " (سعر النقطة في شاشة النقاط)")
+    if approve:
+        pkg = package_for(points, row.get("amount_usd"))
+        if not pkg:
+            LAST_ERROR = ("الدفعة دي مش متطابقة مع أي باقة — لازم المستخدم يختار الباقة الأول"
+                          " (نقاط الباقة = سعر الباقة)")
             return None
-        accounts._exec(conn, "UPDATE payments SET points = ? WHERE id = ?", (points, int(payment_id)))
+        if points != int(pkg.get("points") or 0):
+            points = int(pkg.get("points") or 0)
+            accounts._exec(conn, "UPDATE payments SET points = ? WHERE id = ?",
+                           (points, int(payment_id)))
     status = "approved" if approve else "rejected"
     accounts._exec(conn, "UPDATE payments SET status = ?, decided_at = ?, note = ? WHERE id = ?",
                    (status, _now(), note, int(payment_id)))

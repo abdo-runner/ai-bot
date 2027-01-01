@@ -3624,12 +3624,11 @@ def points_handlers(bot: AsyncTeleBot) -> None:
         kb = InlineKeyboardMarkup()
         for item in api.topup_options():
             pts = int(item.get("points") or 0)
+            usd = float(item.get("price_usd") or 0)
             if lang == "en":
-                label = f"{pts} points = ${float(item.get('usd') or 0):g}"
+                label = f"{pts} points = ${usd:g}"
             else:
-                price = item.get("price") or 0
-                cur = item.get("currency") or "EGP"
-                label = f"{pts} نقطة = {price:g} " + ("ج.م" if cur == "EGP" else cur)
+                label = f"{item.get('name') or (str(pts) + ' نقطة')} = ${usd:g}"
             kb.row(InlineKeyboardButton(label, callback_data=f"pt:buy:{pts}"))
         return kb
 
@@ -3670,14 +3669,14 @@ def points_handlers(bot: AsyncTeleBot) -> None:
                 number = (cfg.get("value") or "").strip()
         pid = await asyncio.to_thread(
             commerce.request_payment, f"tg{tg_id}@zakai.local", tg_id,
-            float(item.get("price") or 0), item.get("currency") or "EGP",
+            float(item.get("price_usd") or 0), "USD",
             "vodafone_cash", "", "", "", int(pts))
         if not pid:
             await bot.answer_callback_query(call.id, "حصلت مشكلة، جرب تاني")
             return
         onboard_bot.await_payment(tg_id)
-        price = float(item.get("price") or 0)
-        text = (f"باقة {pts} نقطة = {price:g} جنيه.\n"
+        price = float(item.get("price_usd") or 0)
+        text = (f"{item.get('name') or (str(pts) + ' نقطة')} = ${price:g}.\n"
                 + (f"حوّل على رقم فودافون كاش: {number}\n" if number else "")
                 + f"وبعد التحويل ابعت صورة التحويل ورقم المُحوِّل هنا في رسالة واحدة.\n"
                   f"طلب #{pid} — النقاط بتنزل بعد ما الأدمن يأكّد.")
@@ -5265,15 +5264,38 @@ def payment_handlers(bot: AsyncTeleBot) -> None:
     def _admin(user_id: int) -> bool:
         return bool(admin_id) and int(user_id or 0) == admin_id
 
-    def _card_text(row: dict) -> str:
+    def _card_text(row: dict, who: str = "", photo_note: str = "") -> str:
         method = commerce.METHOD_LABELS.get(row.get("method") or "", row.get("method") or "—")
-        return (f"طلب دفع جديد #{row.get('id')}\n"
-                f"الحساب: {row.get('email') or '—'}\n"
-                f"تليجرام: {row.get('tg_id') or '—'}\n"
-                f"المبلغ: ${float(row.get('amount_usd') or 0):g}\n"
-                f"الطريقة: {method}\n"
-                f"رقم/اسم المُحوِّل: {row.get('sender_ref') or '—'}\n\n"
-                "مفيش أي حاجة بتتفتح غير لما تدوس تأكيد.")
+        points = int(row.get("points") or 0)
+        package = ""
+        try:
+            import points_core as _pts  # noqa: PLC0415
+            for item in _pts.topup_options():
+                if int(item.get("points") or 0) == points:
+                    package = str(item.get("name") or "")
+                    break
+        except Exception:  # noqa: BLE001
+            package = ""
+        created = str(row.get("created") or "")
+        try:
+            created = created.replace("T", " ").replace("Z", " UTC")[:16]
+        except Exception:  # noqa: BLE001
+            pass
+        lines = ["💰 طلب شحن جديد #%s" % (row.get("id") or "—")]
+        if photo_note:
+            lines.append(photo_note)
+        lines += [
+            "👤 اللي دفع: %s" % (who or row.get("sender_ref") or row.get("email") or "—"),
+            "🆔 تليجرام: %s" % (row.get("tg_id") or "—"),
+            "💵 المبلغ: $%g" % float(row.get("amount_usd") or 0),
+            "🪙 النقاط: %s نقطة%s" % (points, (" (" + package + ")") if package else ""),
+            "💳 الطريقة: %s" % method,
+            "✍️ رقم/اسم المُحوِّل: %s" % (row.get("sender_ref") or "—"),
+            "🕒 الوقت: %s" % (created or "—"),
+            "",
+            "مفيش أي حاجة بتتفتح غير لما تدوس تأكيد.",
+        ]
+        return "\n".join(lines)
 
     def _keyboard(pid: int):
         from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup  # noqa: PLC0415
@@ -5282,21 +5304,52 @@ def payment_handlers(bot: AsyncTeleBot) -> None:
                InlineKeyboardButton("❌ إلغاء", callback_data=f"pay:no:{pid}"))
         return kb
 
-    async def _send_card(pid: int, with_photo: bool = True) -> None:
+    async def _send_card(pid: int, with_photo: bool = True, photo_override: str = "") -> dict:
+        """إشعار الأدمن: الصورة + كل التفاصيل + أزرار التأكيد. لو الصورة وقعت، النص الكامل بيتبعت."""
+        out = {"ok": False, "photo_sent": False}
         if not admin_id:
-            return
+            out["error"] = "no admin id"
+            return out
         row = commerce.payment(pid) or {}
         if not row:
-            return
-        text = _card_text(row)
-        photo = row.get("photo_file_id") or ""
+            out["error"] = "no such payment"
+            return out
+        who = ""
+        tg = str(row.get("tg_id") or "")
+        if tg.lstrip("-").isdigit():
+            try:
+                chat = await bot.get_chat(int(tg))
+                name = " ".join(x for x in [getattr(chat, "first_name", "") or "",
+                                            getattr(chat, "last_name", "") or ""] if x).strip()
+                uname = getattr(chat, "username", "") or ""
+                who = (name + (" @" + uname if uname else "")).strip()
+            except Exception:  # noqa: BLE001
+                who = ""
+        photo = photo_override or row.get("photo_file_id") or ""
+        note = ""
+        if with_photo and photo:
+            try:
+                msg = await bot.send_photo(admin_id, photo,
+                                           caption=_card_text(row, who)[:1000],
+                                           reply_markup=_keyboard(pid))
+                out.update(ok=True, photo_sent=True,
+                           message_id=getattr(msg, "message_id", None))
+                return out
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("payment card photo to admin failed")
+                note = "⚠️ الصورة مش وصلت (%s) — التفاصيل كاملة تحت." % type(exc).__name__
+        elif with_photo:
+            note = "⚠️ الدفعة دي ملهاش صورة إيصال — التفاصيل كاملة تحت."
         try:
-            if with_photo and photo:
-                await bot.send_photo(admin_id, photo, caption=text[:1000], reply_markup=_keyboard(pid))
-            else:
-                await bot.send_message(admin_id, text, reply_markup=_keyboard(pid))
-        except Exception:
+            msg = await bot.send_message(admin_id, _card_text(row, who, note),
+                                         reply_markup=_keyboard(pid))
+            out.update(ok=True, message_id=getattr(msg, "message_id", None), note=note)
+        except Exception as exc:  # noqa: BLE001
             logger.exception("payment card to admin failed")
+            out["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:160])
+        return out
+
+    commerce.CARD_SENDERS["payment"] = _send_card
 
     @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("pay:"))
     async def _(call: CallbackQuery) -> None:
