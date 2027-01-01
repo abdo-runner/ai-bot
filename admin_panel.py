@@ -24,7 +24,7 @@ import threading
 import time
 from pathlib import Path
 
-from flask import (abort, jsonify, redirect, render_template_string, request,
+from flask import (Response, abort, jsonify, redirect, render_template_string, request,
                    send_file, session, url_for)
 
 import accounts
@@ -505,7 +505,7 @@ img.thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px s
 <div class="card mut">مفيش أي حاجة بتتفتح غير لما تدوس «تأكيد». الرفض بيسيب الحساب زي ما هو.</div>
 <div id="payList"></div></section>
 
-<section id="users"><h2>المستخدمين</h2><div class="card"><h2>إضافة / خصم نقاط</h2><div class="row"><input id="ptWho" placeholder="اليوزر أو الـID" style="flex:1"><input id="ptDelta" type="number" placeholder="عدد النقاط (سالب للخصم)" style="flex:1"><button class="act" onclick="previewPoints()">معاينة</button><button class="act ok" onclick="applyPoints()">طبّق</button></div><div id="ptPreview" class="mut" style="margin-top:8px"></div></div><div id="userList"></div></section>
+<section id="users"><h2>المستخدمين</h2><div class="card"><h2>إضافة / خصم نقاط</h2><div class="row"><input id="ptWho" placeholder="اليوزر أو الـID" style="flex:1"><input id="ptDelta" type="number" placeholder="عدد النقاط (سالب للخصم)" style="flex:1"><button class="act" onclick="previewPoints()">معاينة</button><button class="act ok" onclick="applyPoints()">طبّق</button></div><div id="ptPreview" class="mut" style="margin-top:8px"></div></div><div class="row" style="margin-bottom:10px"><a class="act" href="/admin/api/export?kind=users&t={{ tok }}">المستخدمين CSV</a><a class="act" href="/admin/api/export?kind=payments&t={{ tok }}">المدفوعات CSV</a></div><div id="userList"></div></section>
 
 <section id="points"><h2>النقاط</h2>
 <div class="card mut">كل أرقام النقاط من هنا — من غير كود. الكلام العادي (نص وصوت) مجاني دايمًا ومش داخل الحساب ده.</div>
@@ -774,9 +774,12 @@ async function applyPoints(){const t=window._ptTarget;
   document.getElementById('ptPreview').textContent=d.message||'تم';window._ptTarget=null;loadUsers()}catch(e){document.getElementById('ptPreview').textContent=e.message}}
 async function loadUsers(){try{const d=await api('/admin/api/users');
  const rows=(d.users||[]).map(u=>'<tr><td>'+esc(u.email)+'</td><td><span class="pill '+(u.plan==='extra'?'ok':'')+'">'+esc(u.plan)+'</span></td><td>'+u.channels+'</td><td>'+u.referrals+'</td><td>'+u.videos+'</td><td>'+esc(u.per_day==null?'—':u.per_day)+'</td><td>'+esc(u.created||'')+
- '</td><td>'+(u.plan==='extra'?'<button class="act" onclick="userAct(\\''+u.email+'\\',\\'reset\\')">إرجاع مجاني</button>':'<button class="act ok" onclick="userAct(\\''+u.email+'\\',\\'unlock\\')">فتح قناة تانية</button>')+'</td><td><button class="act bad" onclick="delUser(\\''+u.email+'\\')">مسح</button>'+
+ '</td><td>'+(u.plan==='extra'?'<button class="act" onclick="userAct(\\''+u.email+'\\',\\'reset\\')">إرجاع مجاني</button>':'<button class="act ok" onclick="userAct(\\''+u.email+'\\',\\'unlock\\')">فتح قناة تانية</button>')+'</td><td><button class="act" onclick="banUser(\\''+u.email+'\\',1)">حظر</button>'+'<button class="act" onclick="banUser(\\''+u.email+'\\',0)">فك الحظر</button>'+'<button class="act bad" onclick="delUser(\\''+u.email+'\\')">مسح</button>'+
  '</td></tr>').join('');
  document.querySelector('#userList').innerHTML=(d.users||[]).length?('<table><tr><th>الحساب</th><th>الخطة</th><th>قنوات</th><th>إحالات</th><th>فيديوهات</th><th>فيديو/يوم</th><th>بدأ</th><th></th></tr>'+rows+'</table>'):'<div class="mut">مفيش مستخدمين لسه — أول ما حد يبعت رسالة للبوت هيتسجل هنا.</div>'}catch(e){document.querySelector('#userList').textContent=e.message}}
+async function banUser(id,ban){if(!confirm((ban?'حظر ':'فك الحظر عن ')+id+'؟'))return;
+ try{const d=await api('/admin/api/user/ban',{method:'POST',body:JSON.stringify({id,ban:!!ban})});
+ alert(d.message||'تم');loadUsers()}catch(e){alert(e.message)}}
 async function delUser(email){const c=prompt('مسح الحساب نهائيًا: '+email+'\\nاكتب الإيميل نفسه للتأكيد');if(!c)return;
  try{const d=await api('/admin/api/user',{method:'POST',body:JSON.stringify({email,action:'delete',confirm:c})});alert(d.message||'تم');loadUsers()}catch(e){alert(e.message)}}
 async function userAct(email,action){if(!confirm(action+' — '+email+'؟'))return;
@@ -1265,6 +1268,63 @@ def register(app) -> None:
         return send_file(path)
 
     # ---------------------------------------------------------------- users
+    @app.post("/admin/api/user/ban")
+    @require_admin
+    def admin_user_ban():
+        payload = request.get_json(force=True, silent=True) or {}
+        tg = str(payload.get("id") or "").strip()
+        ban = bool(payload.get("ban"))
+        if not tg or not tg.isdigit():
+            return jsonify(ok=False, error="مفيش مستخدم بالرقم ده"), 400
+        try:
+            ok = _exec("UPDATE users SET is_banned = ? WHERE id = ?", (1 if ban else 0, int(tg)))
+        except Exception as exc:  # noqa: BLE001
+            return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, str(exc)[:120])), 500
+        log_action("ban" if ban else "unban", tg)
+        return jsonify(ok=True, id=tg, banned=ban,
+                       message=("اتحظر " if ban else "اتفك الحظر عن ") + tg)
+
+    @app.get("/admin/api/export")
+    @require_admin
+    def admin_export():
+        kind = (request.args.get("kind") or "users").strip()
+        rows = []
+        if kind == "users":
+            head = ["tg_id", "balance", "banned"]
+            try:
+                data = _rows("SELECT tg_id, balance FROM point_wallets ORDER BY balance DESC LIMIT 5000")
+            except Exception:  # noqa: BLE001
+                data = []
+            banned = {}
+            try:
+                for u in _rows("SELECT id, is_banned FROM users") or []:
+                    banned[str(u.get("id"))] = int(u.get("is_banned") or 0)
+            except Exception:  # noqa: BLE001
+                banned = {}
+            for r in data:
+                tg = str(r.get("tg_id") or "")
+                rows.append([tg, int(r.get("balance") or 0), banned.get(tg, 0)])
+        elif kind == "payments":
+            head = ["id", "tg_id", "usd", "points", "status", "created"]
+            try:
+                data = _rows("SELECT * FROM payments ORDER BY id DESC LIMIT 5000")
+            except Exception:  # noqa: BLE001
+                data = []
+            for r in data:
+                rows.append([r.get("id"), r.get("tg_id") or r.get("user_id") or "",
+                             r.get("usd") or r.get("amount") or "", r.get("points") or "",
+                             r.get("status") or "", r.get("created") or ""])
+        else:
+            return jsonify(ok=False, error="نوع غير معروف"), 400
+        import io as _io
+        buf = _io.StringIO()
+        buf.write(",".join(head) + "\n")
+        for row in rows:
+            buf.write(",".join('"%s"' % str(c).replace('"', "'") for c in row) + "\n")
+        log_action("export", "%s %d rows" % (kind, len(rows)))
+        return Response(buf.getvalue(), mimetype="text/csv",
+                        headers={"Content-Disposition": "attachment; filename=%s.csv" % kind})
+
     @app.get("/admin/api/points/preview")
     @require_admin
     def admin_points_preview():

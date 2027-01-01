@@ -4094,6 +4094,8 @@ def chat_command(bot: AsyncTeleBot) -> None:
     async def _(message: Message) -> None:
         text = (message.text or "").strip()
         low = text.lower()
+        if await banned_guard(bot, message.chat.id, int(message.from_user.id), text):
+            return
         try:
             await ChatSetting.put(message.from_user.id, "ui:lang",
                                   "ar" if looks_arabic(text) else "en")
@@ -4611,6 +4613,33 @@ def is_unlimited(uid: int) -> bool:
         return int(uid) in _owner_ids()
     except Exception:  # noqa: BLE001
         return False
+
+
+BANNED_TEXT = "مش مسموح لك تستخدم البوت ده."
+BANNED_TEXT_EN = "You are not allowed to use this bot."
+
+
+async def is_banned(uid: int) -> bool:
+    """هل المستخدم محظور؟ المصدر عمود is_banned في جدول users."""
+    try:
+        user = await User.get(id=int(uid))
+        return bool(getattr(user, "is_banned", 0)) if user is not None else False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def banned_guard(bot, chat_id: int, uid: int, text: str = "") -> bool:
+    """True = محظور (اتبعتتله رسالة وخلاص). False = كمّل عادي."""
+    if is_unlimited(uid):
+        return False
+    if not await is_banned(uid):
+        return False
+    lang = "ar" if looks_arabic(text or "") else "en"
+    try:
+        await bot.send_message(chat_id, BANNED_TEXT_EN if lang == "en" else BANNED_TEXT)
+    except Exception:  # noqa: BLE001
+        pass
+    return True
 
 
 VOICE_GATE_TEXT = ("محتاج نقاط عشان أقدر أكلمك بصوت. الكلام بالكتابة مفتوح ومجاني زي ما هو.")
@@ -6518,6 +6547,8 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
     @bot.message_handler(content_types=["voice", "audio"],
                          func=lambda m: m.chat.type == "private")
     async def _(message: Message) -> None:
+        if await banned_guard(bot, message.chat.id, int(message.from_user.id)):
+            return
         user = await get_user(message.from_user)
         media = message.voice or message.audio
         mime = getattr(media, "mime_type", None) or "audio/ogg"
