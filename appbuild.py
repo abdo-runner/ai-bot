@@ -1089,8 +1089,19 @@ def fix_title(spec: dict) -> dict:
     title = str(spec.get("title") or "")
     if biz in title:
         return spec
+    # اسم براند صريح في الطلب؟ سيب الاسم زي ما هو
+    m = re.search(r"(?:اسمه|اسمها|باسم|اسم المحل|اسم المطعم|اسم الكافيه)\s+"
+                  r"([^\s،,.]+(?:\s+[^\s،,.]+){0,3})", spec.get("topic") or "")
+    if m:
+        brand = m.group(1).strip()
+        if brand and (brand in title or any(w in title for w in brand.split() if len(w) > 2)):
+            return spec
+    # الاسم بيتغيّر بس لو فيه نوع نشاط مخالف للنشاط المذكور
+    other = [w for w in _BIZ_WORDS if w != biz and w in title]
+    if not other:
+        return spec
     spec["title"] = "%s — %s" % (biz, _BIZ_FUNCTION.get(biz, "موقع"))
-    _note("title fixed to match topic: %r" % spec["title"])
+    _note("title fixed to match topic: %r (was %r)" % (spec["title"], title[:40]))
     return spec
 
 
