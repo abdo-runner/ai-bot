@@ -4570,14 +4570,62 @@ def points_markup(lang: str = "ar"):
     return kb
 
 
-POINTS_EMPTY_TEXT = ("خلص رصيد النقاط بتاعك. الكلام معايا نص وصوت لسه مفتوح ومجاني زي ما هو، "
-                     "والنقاط بتتحسب على الصورة والفيديو والملفات بس.")
-POINTS_EMPTY_TEXT_EN = ("You're out of points. Chatting with me in text or voice is still free and open — "
-                        "points only cover images, videos and files.")
+POINTS_EMPTY_TEXT = ("خلص رصيد النقاط بتاعك. الكلام بالكتابة لسه مفتوح ومجاني، "
+                     "والنقاط بتحتاجها للصوت والصورة والفيديو والملفات.")
+POINTS_EMPTY_TEXT_EN = ("You're out of points. Chatting in text is still free — "
+                        "points are needed for voice, images, videos and files.")
 
 
 def points_text(ar: str, en: str, lang: str) -> str:
     return en if lang == "en" else ar
+
+
+def _owner_ids() -> set:
+    """مين المالك/الأدمن — من البيئة أو الثابت في الملف، مش رقم جديد في مكان تاني."""
+    out = set()
+    for raw in (os.getenv("OWNER_IDS") or "", os.getenv("ADMIN_ID") or "", ADMIN_ID or ""):
+        for part in str(raw).replace(";", ",").split(","):
+            part = part.strip()
+            if part.isdigit():
+                out.add(int(part))
+    return out
+
+
+def is_unlimited(uid: int) -> bool:
+    """المالك/الأدمن: مفيش سقف نقاط ومفيش بوابة صوت."""
+    try:
+        return int(uid) in _owner_ids()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+VOICE_GATE_TEXT = ("محتاج نقاط عشان أقدر أكلمك بصوت. الكلام بالكتابة مفتوح ومجاني زي ما هو.")
+VOICE_GATE_TEXT_EN = ("I need points to answer with voice. Chatting in text stays free.")
+
+
+def _referral_url(uid: int) -> str:
+    try:
+        import accounts  # noqa: PLC0415
+        code = accounts.referral_code("tg%d@zakai.local" % int(uid))
+        pub = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
+        if code and pub:
+            return "%s/r/%s" % (pub, code)
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def voice_gate_markup(uid: int, lang: str = "ar"):
+    """زرين تحت رسالة «محتاج نقاط»: دعوة صاحبك + اشحن نقاط."""
+    from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup  # noqa: PLC0415
+    kb = InlineKeyboardMarkup()
+    row = []
+    link = _referral_url(uid)
+    if link:
+        row.append(InlineKeyboardButton("🎁 دعوة صاحبك" if lang != "en" else "🎁 Invite a friend", url=link))
+    row.append(InlineKeyboardButton("💳 اشحن نقاط" if lang != "en" else "💳 Top up", callback_data="pt:topup"))
+    kb.row(*row)
+    return kb
 
 
 async def points_tick(tg_id: int) -> int:
@@ -6494,6 +6542,21 @@ def voice_chat_handler(bot: AsyncTeleBot) -> None:
             return
         await ChatMessage.create(user_id=user.id, chat_id=message.chat.id,
                                  session_id=session.id, role="assistant", content=answer)
+        # بوابة الصوت: من غير نقاط مفيش صوت — والرسالة دي مجانية (مفيش خصم)
+        _vuid = int(message.from_user.id)
+        if not is_unlimited(_vuid):
+            try:
+                _vbal = int(points_api().balance(_vuid))
+            except Exception:  # noqa: BLE001
+                _vbal = 1  # قاعدة البيانات وقعت؟ منقفلش على المستخدم
+            if _vbal <= 0:
+                _vlang = "en" if detect_locale(message.from_user, text).startswith("en") else "ar"
+                await bot.send_message(message.chat.id, answer)
+                await bot.send_message(
+                    message.chat.id,
+                    points_text(VOICE_GATE_TEXT, VOICE_GATE_TEXT_EN, _vlang),
+                    reply_markup=voice_gate_markup(_vuid, _vlang))
+                return
         saved = await ChatSetting.fetch(user.id, VOICE_KEY)
         gender = "female"
         await ChatSetting.put(user.id, GENDER_KEY, "female")
