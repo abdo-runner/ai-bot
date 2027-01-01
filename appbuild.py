@@ -344,8 +344,11 @@ def register(app) -> None:
                 site_image(spec["slug"], "hero")
         except Exception:  # noqa: BLE001
             pass
+        _ask = ""
+        if "generic_app" in _issues:
+            _ask = "إيه نوع النشاط؟ (مطعم/كافيه/محل/عيادة/حجز) — أكتبه وأنا أبني الشكل الصح"
         return jsonify(ok=True, url="/a/" + spec["slug"], slug=spec["slug"],
-                       title=spec["title"], quality=_issues)
+                       title=spec["title"], quality=_issues, ask=_ask)
 
     @app.route("/a/<slug>/rows", methods=["GET", "POST"])
     def _appbuild_rows(slug):
@@ -1034,6 +1037,10 @@ def seed_from_facts(spec: dict) -> dict:
                         "service": "cons", "date": "", "time": "",
                         "note": ("%s %s جنيه" % (svc, price)) if price else svc})
     # ممنوع نحط نص طلب صاحب الحساب كصفوف — ده أوضح دليل على قالب عام
+    if not out:
+        blob = json.dumps(spec.get("seed") or [], ensure_ascii=False)
+        if any(w in blob for w in _PLACEHOLDER):
+            spec["seed"] = []
     if out:
         spec["seed"] = out
     return spec
@@ -2075,11 +2082,14 @@ def quality_issues(spec: dict, html_text: str) -> list[str]:
         issues.append("few_images")
     if not str(content.get("why") or "").strip():
         issues.append("no_why")
+    _blob = json.dumps(spec.get("seed") or [], ensure_ascii=False)
+    if any(w in _blob for w in _PLACEHOLDER):
+        issues.append("placeholder_seed")
     if spec.get("intent") == "app":
         flds = [f for f in (spec.get("fields") or []) if isinstance(f, dict)]
         keys = {f.get("k") for f in flds}
-        types = {f.get("t") for f in flds}
-        if keys <= {"name", "value", "status", "note"} or not (types & {"date", "time", "number", "select", "check"}):
+        if (keys <= {"name", "title", "value", "status", "note"}
+                or spec.get("archetype") == "generic" or len(flds) < 3):
             issues.append("generic_app")
         if len(spec.get("tabs") or []) < 3:
             issues.append("few_screens")
