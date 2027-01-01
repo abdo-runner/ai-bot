@@ -509,8 +509,8 @@ DOC_PROMPT = """اكتب مستند عربي منظم عن الموضوع ده،
 
 def _note(msg: str) -> None:
     try:
-        import app as _app  # noqa: PLC0415
-        _app.log(msg)
+        import logging  # noqa: PLC0415
+        logging.getLogger("app").warning("%s", msg)
     except Exception:  # noqa: BLE001
         pass
 
@@ -1002,9 +1002,8 @@ async def enrich(spec: dict) -> dict:
         prompt = _COPY_PROMPT % (spec["topic"] or spec["title"], fields)
         reply = await asyncio.wait_for(
             mgr.chat([{"role": "user", "content": prompt}]), timeout=25)
-        text = getattr(reply, "text", "") or ""
-        if not text.strip():
-            _note("enrich: model returned empty")
+        text = (getattr(reply, "text", "") or getattr(reply, "content", "") or "")
+        _note("enrich reply len=%d head=%r" % (len(text), text[:80]))
         start, end = text.find("{"), text.rfind("}")
         if start < 0 or end <= start:
             _note("enrich: no json in reply: %r" % (text or "")[:120])
