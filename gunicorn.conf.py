@@ -31,6 +31,9 @@
 # =====================================================================
 
 
+_STATE = {"err": "", "tries": 0}
+
+
 def _install_probe():
     try:
         import flask
@@ -211,7 +214,20 @@ def _add_route(app):
             known = [n for n, _l in getattr(admin_panel, "KNOWN_PROVIDERS", ())]
         except Exception:  # noqa: BLE001
             known = []
-        return jsonify(ok=True, bot_loaded=mod is not None,
+        forced = None
+        if request.args.get("force"):
+            try:
+                forced = _patch_llm7(mod)
+            except Exception as exc:  # noqa: BLE001
+                forced = "%s: %s" % (type(exc).__name__, str(exc)[:200])
+                _STATE["err"] = forced
+            provider = None
+            try:
+                provider = manager.get("llm7") if manager else None
+            except Exception:  # noqa: BLE001
+                provider = None
+        return jsonify(ok=True, forced=forced, tries=_STATE.get("tries"),
+                       err=_STATE.get("err"), bot_loaded=mod is not None,
                        patched=bool(getattr(mod, "_llm7_patched", False)) if mod else False,
                        in_manager=provider is not None,
                        ready=bool(provider.ready()) if provider else False,
@@ -224,12 +240,17 @@ def _add_route(app):
     # --- PATCH 2 بيتشغّل في الخلفية أول ما البوت يحمّل ---
     def _wait_and_patch():
         import sys
+        import traceback
         for _ in range(600):
             try:
+                _STATE["tries"] = int(_STATE.get("tries") or 0) + 1
                 if _patch_llm7(sys.modules.get("ai_bot")):
+                    _STATE["err"] = ""
                     return
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _STATE["err"] = "%s: %s | %s" % (
+                    type(exc).__name__, str(exc)[:200],
+                    traceback.format_exc().splitlines()[-2][:200])
             time.sleep(0.5)
 
     try:
