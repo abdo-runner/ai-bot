@@ -3655,6 +3655,15 @@ def chat_command(bot: AsyncTeleBot) -> None:
             return
         if _img_subject is not None:
             _subject = _img_subject.strip()
+            # النقاط بتتخصم قبل التوليد — والفشل بيرجّعها
+            _img_lang = "ar"
+            try:
+                _img_lang = await _user_lang(_uid_now)
+            except Exception:  # noqa: BLE001
+                _img_lang = "ar"
+            if not await points_gate_ids(bot, message.chat.id, _uid_now, "image", _img_lang):
+                _tmark("image_gate_block", _t0, _cid)
+                return
             _IMG_LAST_SUBJECT[_uid_now] = {"subject": _subject, "at": time.time()}
             logger.info("image request accepted: subject=%r", _subject[:120])
             try:
@@ -3662,6 +3671,11 @@ def chat_command(bot: AsyncTeleBot) -> None:
                 raw = await generate_image(_subject, width=1024, height=1024)
             except Exception:  # noqa: BLE001
                 raw = None
+            if not raw:
+                try:
+                    await asyncio.to_thread(points_api().refund, _uid_now, "image", "image-fail")
+                except Exception:  # noqa: BLE001
+                    logger.warning("image refund failed")
             if raw:
                 try:
                     await bot.send_photo(message.chat.id, photo=raw, caption=_subject[:200])

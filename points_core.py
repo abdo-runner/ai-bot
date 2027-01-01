@@ -338,6 +338,20 @@ def can_spend(tg_id: int | str, kind: str) -> tuple[bool, dict]:
     return True, dict(st, cost=cost, reason="ok")
 
 
+def refund(tg_id: int | str, kind: str, ref: str = "") -> int:
+    """بيرجّع تكلفة نوع معيّن لو التنفيذ فشل بعد الخصم. بيرجع اللي رجع فعلًا."""
+    try:
+        cost = int(config().get(KIND_COST.get(kind, ""), 0) or 0)
+    except Exception:  # noqa: BLE001
+        cost = 0
+    if cost <= 0:
+        return 0
+    try:
+        return int(grant(tg_id, cost, "refund:" + str(kind), ref=ref) and cost)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def spend(tg_id: int | str, kind: str, ref: str = "") -> tuple[bool, dict]:
     """بيخصم التكلفة لو ينفع، وبيسجّل الحركة. بيرجع (تم؟، الحالة)."""
     ok, info = can_spend(tg_id, kind)
