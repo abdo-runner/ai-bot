@@ -40,6 +40,7 @@ KNOWN_PROVIDERS = (
     ("phind", "Phind"),
     ("openrouter", "OpenRouter"),
     ("deepinfra", "DeepInfra"),
+    ("llm7", "LLM7 (مجاني بلا مفتاح)"),
 )
 
 SCHEMA = (
@@ -1314,7 +1315,7 @@ def register(app) -> None:
             provider = manager.get(name) if manager else None
             out.append({
                 "name": name, "label": label,
-                "enabled": bool(item.get("enabled", True)),
+                "enabled": bool(item.get("enabled", name not in getattr(ai, "NEW_PROVIDERS", set()))),
                 "model": item.get("model") or "",
                 "default_model": getattr(provider, "model", "") if provider else "",
                 "priority": int(item.get("priority", 100)),

@@ -1012,11 +1012,6 @@ llm7 = KeylessProvider("llm7", "LLM7 (مجاني بلا مفتاح)",
                        "https://api.llm7.io/v1/chat/completions",
                        "mistral-Nemo-Instruct-2407", "LLM7_API_KEY")
 extra_providers.append(llm7)
-# الـmanager اتبنى قبل نهاية الملف (سطر ProviderManager)، فبنضيف المزوّد له هنا كمان
-try:
-    manager.providers[llm7.name] = llm7
-except Exception:  # noqa: BLE001
-    pass
 class Gemini(OpenAIProvider):
     """ Needs GOOGLE_API_KEY — Google's OpenAI-compatible endpoint."""
     name = "gemini"
