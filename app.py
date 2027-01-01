@@ -4770,6 +4770,71 @@ def api_selftest_say():
                    chat_id=uid, installed=SIM["installed"], events=_sim_read(0))
 
 
+@app.get("/api/selftest/adminchats")
+@require_api_key
+def api_selftest_adminchats():
+    """كل شات معروف للبوت + حالة إشرافه فيه (get_chat_member على البوت نفسه)."""
+    bot = _holder.get("bot")
+    loop = _holder.get("loop")
+    if bot is None or loop is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    ids: list = []
+    try:
+        import accounts  # noqa: PLC0415
+        conn = accounts._db()
+        for row in accounts._rows(conn, "SELECT id FROM channels") or []:
+            if row.get("id"):
+                ids.append(str(row["id"]))
+        for row in accounts._rows(conn, "SELECT chat_id FROM channel_secrets") or []:
+            if row.get("chat_id"):
+                ids.append(str(row["chat_id"]))
+        for row in accounts._rows(conn, "SELECT value FROM key_values WHERE key = ?",
+                                  ("config:mustjoin",)) or []:
+            try:
+                data = json.loads(row.get("value") or "{}")
+                for ch in (data.get("channels") or []):
+                    if isinstance(ch, dict) and ch.get("id"):
+                        ids.append(str(ch["id"]))
+            except Exception:  # noqa: BLE001
+                pass
+        for row in accounts._rows(conn, "SELECT DISTINCT conversation_id FROM messages LIMIT 40") or []:
+            if row.get("conversation_id"):
+                ids.append(str(row["conversation_id"]))
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="db: %s" % type(exc).__name__), 500
+    seen, uniq = set(), []
+    for i in ids:
+        if i not in seen:
+            seen.add(i)
+            uniq.append(i)
+
+    async def go():
+        me = await bot.get_me()
+        out = []
+        for cid in uniq[:40]:
+            item = {"id": cid}
+            try:
+                chat = await bot.get_chat(int(cid)) if cid.lstrip("-").isdigit() else await bot.get_chat(cid)
+                item["title"] = getattr(chat, "title", "") or getattr(chat, "username", "") or ""
+                item["type"] = getattr(chat, "type", "")
+                item["username"] = getattr(chat, "username", "") or ""
+                try:
+                    m = await bot.get_chat_member(chat.id, me.id)
+                    item["bot_status"] = str(getattr(m, "status", ""))
+                except Exception as exc:  # noqa: BLE001
+                    item["bot_status"] = "error:" + type(exc).__name__
+            except Exception as exc:  # noqa: BLE001
+                item["error"] = type(exc).__name__
+            out.append(item)
+        return {"bot": getattr(me, "username", ""), "chats": out}
+
+    try:
+        res = asyncio.run_coroutine_threadsafe(go(), loop).result(timeout=60)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, str(exc)[:160])), 502
+    return jsonify(ok=True, **res)
+
+
 @app.get("/api/selftest/cb")
 @require_api_key
 def api_selftest_cb():
