@@ -988,7 +988,8 @@ _COPY_PROMPT = """اكتب محتوى عربي حقيقي لتطبيق/موقع�
  "features":[{"0":"عنوان ميزة","1":"سطر شرح"}],
  "items":[{"name":"اسم","price":500,"desc":"سطر"}],
  "about":"سطرين عن النشاط","cta":"نص الزرار",
- "img":"short English photo description of this business, 8 words max"}
+ "why":"عنوان قسم المميزات اللي يخص النشاط (٣ كلمات)",
+ "img":"English photo prompt of THIS business: the place and its products, 10 words max"}
 القواعد الصارمة:
 - استخدم أي اسم أو سعر أو مدينة أو رقم مذكور في الوصف بالحرف، من غير تغيير.
 - seed من ٣ لـ٤ صفوف واقعية بنفس أسماء وأرقام الوصف.
@@ -997,6 +998,8 @@ _COPY_PROMPT = """اكتب محتوى عربي حقيقي لتطبيق/موقع�
 - لو الوصف مش فيه اسم براند: اقترح اسم تجاري عربي قصير ومحدد وابدأ بيه العنوان.
 - العنوان لازم يذكر النشاط نفسه (مثال: «حلويات أم علي — حلويات بيتي في المعادي»).
 - خلي الرد قصير جدًا: JSON من سطر واحد، مفيش شرح ولا مقدمات، وكل قيمة جملة واحدة قصيرة.
+- اكتب عربي فصيح سليم: ممنوع كلام مكسور أو عامي غلط، وممنوع «تفصل» بمعنى تقعد.
+- حقل img بالإنجليزي وبيوصف المكان والمنتج بتاعه بالظبط (مش شخص ولا كلام عام).
 - ممنوع تمامًا أي عنوان أو سطر من دول: «موقع الكتروني متطور»، «ابني موقعك الاحترافي»،
   «منصة رقمية متكاملة»، «سرعة فائقة»، «تصميم عصري»، «استضافة سحابية»، «دعم فني»، «حلول تقنية».
 الوصف: %s
@@ -1065,6 +1068,8 @@ async def enrich(spec: dict) -> dict:
         content = spec.get("content") or {}
         if isinstance(data.get("img"), str) and 6 <= len(data["img"].strip()) <= 160:
             content["img"] = data["img"].strip()
+        if isinstance(data.get("why"), str) and 3 <= len(data["why"].strip()) <= 60:
+            content["why"] = data["why"].strip()
         for key, limit in (("hero", 90), ("hero_sub", 140), ("about", 260), ("cta", 24)):
             val = data.get(key)
             if (isinstance(val, str) and 2 <= len(val.strip()) <= limit
@@ -1689,7 +1694,7 @@ def build_site(spec: dict) -> str:
              % (str(spec.get("slug") or ""), esc(hero), esc(hero), esc(hero_sub), esc(cta)))
     if feats:
         body += ('<section style="padding-top:26px"><h2>%s</h2><div class="grid3">%s</div></section>'
-                 % (esc("ليه احنا" if ar else "Why us"),
+                 % (esc((c.get("why") or ("ليه احنا" if ar else "Why us"))),
                     "".join('<div class="card"><h3>%s</h3><p class="mut">%s</p></div>'
                             % (esc(a), esc(b)) for a, b in feats[:3])))
     if items:
@@ -1770,6 +1775,18 @@ def _quick_edit(page: str, ask: str) -> str:
     return out if changed else ""
 
 
+ARCH_SCENE = {
+    "store": "product photography in a small shop, clean bright background",
+    "bookings": "welcoming reception area of a small business, natural light",
+    "clients": "modern small office desk, natural light, professional",
+    "tasks": "clean minimal desk with notebook, soft daylight",
+    "notes": "open notebook on a wooden desk, soft daylight",
+    "expenses": "small business desk with receipts and calculator, daylight",
+    "study": "study desk with books and notes, warm light",
+    "generic": "small local business in Egypt, natural light, realistic photo",
+}
+
+
 def site_image(slug: str, name: str) -> str:
     """صورة حقيقية للموقع من مولّد الصور: وصف إنجليزي من المحتوى، وتتخزن بعد أول توليد."""
     safe = re.sub(r"[^a-z0-9]", "", (name or "img").lower())[:24] or "img"
@@ -1786,6 +1803,11 @@ def site_image(slug: str, name: str) -> str:
         prompt = "professional photo, warm light, realistic"
     if safe != "hero":
         prompt = prompt + ", close up of one product"
+    # سياق إنجليزي ثابت من نوع المشروع عشان الصورة تبقى ليها علاقة دايمًا
+    scene = ARCH_SCENE.get(str(meta.get("archetype") or ""), "")
+    if scene:
+        prompt = scene + ", " + prompt
+    _note("site image prompt (%s/%s): %s" % (slug, safe, prompt[:120]))
     try:
         import asyncio  # noqa: PLC0415
         import app as _app  # noqa: PLC0415
