@@ -56,7 +56,7 @@ def _gemini_image(prompt: str, out_path: str) -> bool:
     if not prompt:
         return False
     if not key:
-        return _pollinations_image(prompt, out_path)
+        return False
     for model in ("gemini-2.5-flash-image", "gemini-3-pro-image-preview"):
         try:
             payload = {"contents": [{"parts": [{"text": prompt}]}],
@@ -80,7 +80,7 @@ def _gemini_image(prompt: str, out_path: str) -> bool:
                         return True
         except Exception as exc:  # noqa: BLE001
             log("image fail:", model, type(exc).__name__, str(exc)[:120])
-    return _pollinations_image(prompt, out_path)
+    return False
 
 
 def _pollinations_image(prompt: str, out_path: str) -> bool:
