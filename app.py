@@ -5072,9 +5072,9 @@ def api_selftest_dispatch():
                    matches=matches)
 
 
-@app.get("/api/selftest/dispatch")
+@app.get("/api/selftest/ghdispatch")
 @require_api_key
-def api_selftest_dispatch():
+def api_selftest_ghdispatch():
     """هل التوكن بيشتغل للـdispatch؟ بيرجّع كود GitHub الحرفي."""
     wf = (request.args.get("wf") or "render.yml").strip()
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
