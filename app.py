@@ -5080,7 +5080,7 @@ VIDEO_IMG_FILES: dict = {}
 
 
 @app.get("/api/video/file/<job>.mp4")
-def api_video_file(job: str):
+def video_mp4_api_video_file(job: str):
     """ملف الفيديو اللي وصل من الـrunner (للفحص والتحميل)."""
     if not _video_key_ok():
         abort(401)
