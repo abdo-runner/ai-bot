@@ -2207,16 +2207,30 @@ def language_menu(t):
 ADMIN_BUTTON_LABEL = "⚙️ لوحة الأدمن"
 
 
+def section_buttons() -> tuple:
+    """أزرار الأقسام (القرآن/المواقيت/التسبيح)، والنص من quran_sections عشان يبقى في مكان واحد."""
+    try:
+        import quran_sections  # noqa: PLC0415
+        return tuple(quran_sections.SECTION_BUTTONS)
+    except Exception:  # noqa: BLE001
+        return ()
+
+
 def main_menu(t):
-    if not BUTTON_CONFIG:
-        return None  # مفيش أزرار — الحوار كلام عادي
     from telebot.types import KeyboardButton, ReplyKeyboardMarkup  # noqa: PLC0415
     keyboard = ReplyKeyboardMarkup(resize_keyboard=True)
     added = 0
+    labels = []
     for item in BUTTON_CONFIG:
         label = str(item.get("label") or "").strip()
         # زرار اللوحة ما ينفعش يتكرر في كيبورد المستخدمين العاديين حتى لو اتضاف بالغلط في الإعدادات.
         if label and "لوحة الأدمن" not in label:
+            keyboard.add(KeyboardButton(label))
+            labels.append(label)
+            added += 1
+    # أقسام ثابتة بتظهر لكل المستخدمين حتى لو الأزرار اتغيّرت من اللوحة.
+    for label in section_buttons():
+        if label not in labels:
             keyboard.add(KeyboardButton(label))
             added += 1
     return keyboard if added else None
@@ -7918,6 +7932,11 @@ def register(bot: AsyncTeleBot) -> None:
     admin_panel_bot(bot)
     proactive_loop(bot)
     admin_button_handler(bot)
+    try:  # أقسام القرآن ومواقيت الصلاة والتسبيح: أزرار بس، من غير أي أمر ظاهر
+        import quran_sections  # noqa: PLC0415
+        quran_sections.register(bot, KeyValue)
+    except Exception:  # noqa: BLE001
+        logger.exception("quran sections register failed")
     video_publish_handler(bot)
     content_types_command(bot)
     admin_command(bot)
