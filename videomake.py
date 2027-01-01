@@ -947,6 +947,11 @@ class Progress:
                 pass
 
 
+# الفيديو مقفول جوه عملية الويب (طلب واحد وقّع الخدمة ٤ دقايق — OOM على ٥١٢ ميجا).
+PAUSED = True
+PAUSED_LINE = "الفيديو مش جاهز عندي دلوقتي — بشتغل عليه وهقولك أول ما يظبط."
+
+
 async def flow_go(bot, chat_id: int, uid: int, values: dict, gate=None) -> bool:
     """فيديو شورت كامل من الطلب لحد MP4 في الشات. مفيش رسالة خطأ للمستخدم."""
     values = dict(values or {})
@@ -956,13 +961,14 @@ async def flow_go(bot, chat_id: int, uid: int, values: dict, gate=None) -> bool:
         lang = "en" if (await ai_bot.ChatSetting.fetch(uid, "ui:lang")) == "en" else "ar"
     except Exception:  # noqa: BLE001
         pass
-    try:  # الفيديو متوقف: مفيش أي شغل تقيل في عملية الويب
-        import app as _app  # noqa: PLC0415
-        if getattr(_app, "VIDEO_PAUSED", False):
-            await bot.send_message(chat_id, _app.VIDEO_PAUSED_LINE)
-            return True
-    except Exception:  # noqa: BLE001
-        pass
+    if PAUSED:  # الفيديو متوقف في عملية الويب — مفيش أي شغل تقيل هنا
+        try:
+            import logging as _pl  # noqa: PLC0415
+            _pl.getLogger("videomake").warning("flow_go refused: video paused")
+        except Exception:  # noqa: BLE001
+            pass
+        await bot.send_message(chat_id, PAUSED_LINE)
+        return True
     topic = (values.get("topic") or "").strip() or "فيديو قصير"
     try:
         import logging as _lg  # noqa: PLC0415
