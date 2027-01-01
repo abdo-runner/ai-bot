@@ -5378,6 +5378,61 @@ def api_selftest_provider():
     return jsonify(ok=True, text=text, results=rows)
 
 
+@app.get("/api/selftest/extra")
+@require_api_key
+def api_selftest_extra():
+    """حالة الإضافات (محاولات · صوت · مكتبة · تذاكر · تعديلات) لمستخدم الاختبار، مع إمكانية ضبط العدّاد."""
+    ai = _holder.get("ai")
+    loop = _holder.get("loop")
+    if ai is None or loop is None:
+        return jsonify(ok=False, error="البوت لسه بيقوم"), 503
+    try:
+        uid = int(request.args.get("uid") or SIM_CHAT_ID)
+    except Exception:  # noqa: BLE001
+        uid = SIM_CHAT_ID
+    set_att = request.args.get("set_att")
+    out = {"ok": True, "uid": uid}
+
+    async def _read():
+        res = {}
+        try:
+            res["att"] = await ai.ChatSetting.fetch(uid, "att:hour") or ""
+        except Exception:  # noqa: BLE001
+            res["att"] = "err"
+        try:
+            res["voice"] = await ai.ChatSetting.fetch(uid, "voice:tts") or ""
+            res["reciter"] = await ai.ChatSetting.fetch(uid, "voice:reciter") or ""
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            res["lib"] = len(await ai._lib_load(uid))
+        except Exception:  # noqa: BLE001
+            res["lib"] = -1
+        try:
+            res["tickets"] = [[t.get("id"), t.get("uid"), t.get("status")] for t in await ai._tickets_load()]
+        except Exception:  # noqa: BLE001
+            res["tickets"] = []
+        try:
+            res["tweaks"] = list(ai.TWEAKS.get("lines") or [])
+        except Exception:  # noqa: BLE001
+            res["tweaks"] = []
+        if set_att is not None:
+            try:
+                bucket = time.strftime("%Y-%m-%dT%H", time.gmtime())
+                await ai.ChatSetting.put(uid, "att:hour", "%s:%d" % (bucket, int(set_att)))
+                res["att_set"] = int(set_att)
+            except Exception as exc:  # noqa: BLE001
+                res["att_set_error"] = str(exc)[:120]
+        return res
+
+    try:
+        fut = asyncio.run_coroutine_threadsafe(_read(), loop)
+        out.update(fut.result(timeout=15))
+    except Exception as exc:  # noqa: BLE001
+        return jsonify(ok=False, error="%s: %s" % (type(exc).__name__, str(exc)[:160])), 500
+    return jsonify(**out)
+
+
 @app.get("/api/selftest/dispatch")
 @require_api_key
 def api_selftest_dispatch():
