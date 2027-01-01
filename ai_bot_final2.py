@@ -2357,7 +2357,15 @@ async def get_user(account: Any) -> User:
     await asyncio.to_thread(_points_init, user.id)
     return user
 def translate(user: User) -> Callable[..., str]:
-    return i18n.for_language("ar")
+    """لغة الرد تتبع المستخدم — والعربي هو الأساس لو مفيش لغة محددة."""
+    lang = ""
+    try:
+        lang = (getattr(user, "language", None) or "").strip().lower()
+    except Exception:  # noqa: BLE001
+        lang = ""
+    if lang not in i18n.catalogs:
+        lang = "ar"
+    return i18n.for_language(lang)
 __all__ = ["is_admin", "is_sudo"]
 def is_sudo(user_id: int) -> bool:
     admin_id = global_config["admin_id"]
