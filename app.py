@@ -5128,7 +5128,8 @@ def api_video_manifest():
         return jsonify(ok=False, error="no such job"), 404
     # الـrunner بيولّد الصور بنفسه: السيرفر بيبعت نص بس (مفيش صور ولا بايتات)
     return jsonify(ok=True, topic=job.get("topic"), seconds=job.get("seconds"),
-                   style=job.get("style"), scenes=job.get("scenes") or [], images=[])
+                   style=job.get("style"), scenes=job.get("scenes") or [], images=[],
+                   clips=job.get("clips") or [])
 
 
 @app.post("/api/video/upload")
@@ -5213,9 +5214,22 @@ async def video_prepare(job_id: str, topic: str, seconds: int, style: str,
             ("اطلب دلوقتي", "%s, clean hero shot, bright background" % base_txt),
         ]
         scenes = [{"text": t, "img": i} for t, i in shots]
+    # كليبات متحركة حقيقية من BigModel — المشاهد بتتولّد على السيرفر والـrunner بيركّب بس
+    clips = []
+    try:
+        import videobig  # noqa: PLC0415
+        plan = await asyncio.to_thread(videobig.plan_urls, topic, seconds, style or "", None, True, "")
+        if plan.get("ok"):
+            clips = list(plan.get("clips") or [])
+            log("video clips: %d/%d in %ss" % (len(clips), plan.get("shots") or 0, plan.get("elapsed")))
+        else:
+            log("video clips failed: %s" % str(plan.get("error"))[:120])
+    except Exception as exc:  # noqa: BLE001
+        log("video clips error: %s: %s" % (type(exc).__name__, str(exc)[:140]))
     job = VIDEO_QUEUE.get(job_id) or {}
     job.update({"topic": topic, "seconds": seconds, "style": style,
                 "scenes": [{"text": sc.get("text") or "", "img": sc.get("img") or ""} for sc in scenes],
+                "clips": clips,
                 "chat_id": chat_id, "uid": uid})
     VIDEO_QUEUE[job_id] = job
     # الصور بتتولد على الـrunner — السيرفر بيبعت نص المشاهد بس
