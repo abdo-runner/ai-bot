@@ -50,6 +50,56 @@ def _upload(path: str, job: str) -> str:
         return resp.read().decode()[:300]
 
 
+def _gemini_image(prompt: str, out_path: str) -> bool:
+    """صورة من Gemini image models بنفس مفتاح جوجل الموجود في الـsecrets."""
+    key = os.environ.get("GOOGLE_API_KEY", "").strip()
+    if not key or not prompt:
+        return False
+    for model in ("gemini-2.5-flash-image", "gemini-3-pro-image-preview"):
+        try:
+            payload = {"contents": [{"parts": [{"text": prompt}]}],
+                       "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}}
+            req = urllib.request.Request(
+                "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s"
+                % (model, key),
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = json.loads(resp.read().decode())
+            for part in (data.get("candidates") or [{}])[0].get("content", {}).get("parts", []):
+                inline = part.get("inlineData") or part.get("inline_data") or {}
+                blob = inline.get("data")
+                if blob:
+                    import base64  # noqa: PLC0415
+                    with open(out_path, "wb") as fh:
+                        fh.write(base64.b64decode(blob))
+                    if os.path.getsize(out_path) > 20000:
+                        log("image ok:", model, os.path.getsize(out_path), "bytes")
+                        return True
+        except Exception as exc:  # noqa: BLE001
+            log("image fail:", model, type(exc).__name__, str(exc)[:120])
+    return False
+
+
+def _make_images(prompts: list) -> list:
+    """٦ صور متوازية على الـrunner — مفيش أي حمل على السيرفر."""
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+    os.makedirs("/tmp/vimgs", exist_ok=True)
+    paths = ["/tmp/vimgs/scene%d.jpg" % i for i in range(len(prompts))]
+
+    def work(pair):
+        idx, prompt = pair
+        full = ("vertical 9:16 cinematic photograph, no text, no watermark: " + prompt)[:400]
+        return idx, _gemini_image(full, paths[idx])
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(work, list(enumerate(prompts))))
+    ok = [paths[i] for i, good in results if good]
+    log("images ready:", len(ok), "of", len(prompts))
+    return ok
+
+
 def main() -> int:
     if not APP or not KEY or not JOB:
         log("APP_URL/APP_KEY/VIDEO_JOB مش مضبوطين")
@@ -62,7 +112,12 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         log("manifest failed:", type(exc).__name__, str(exc)[:160])
         return 1
-    log("manifest:", manifest.get("seconds"), "s,", len(manifest.get("images") or []), "images")
+    log("manifest:", manifest.get("seconds"), "s,", len(manifest.get("scenes") or []), "scenes,",
+        len(manifest.get("images") or []), "images")
+    # الصور بتتولد هنا على الـrunner — السيرفر بيبعت نص بس
+    prompts = [str((sc or {}).get("img") or "").strip() for sc in (manifest.get("scenes") or [])]
+    if prompts and not manifest.get("images"):
+        manifest["images"] = _make_images(prompts)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import video_render  # noqa: PLC0415
 
