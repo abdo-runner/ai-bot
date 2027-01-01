@@ -78,7 +78,38 @@ def _gemini_image(prompt: str, out_path: str) -> bool:
                         return True
         except Exception as exc:  # noqa: BLE001
             log("image fail:", model, type(exc).__name__, str(exc)[:120])
-    return False
+    return _pollinations_image(prompt, out_path)
+
+
+def _pollinations_image(prompt: str, out_path: str) -> bool:
+    """صورة مجانية بدون مفتاح (pollinations) + تكبير لـ1080x1920."""
+    if not prompt:
+        return False
+    seed = abs(hash(prompt)) % 1000000
+    url = ("https://image.pollinations.ai/prompt/%s?nologo=true&seed=%d"
+           % (urllib.parse.quote(prompt[:380]), seed))
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "zakai-video/1.0"})
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            blob = resp.read()
+        if len(blob) < 20000:
+            log("pollinations small:", len(blob))
+            return False
+        with open(out_path, "wb") as fh:
+            fh.write(blob)
+        try:
+            from PIL import Image  # noqa: PLC0415
+            im = Image.open(out_path).convert("RGB")
+            if im.size != (1080, 1920):
+                im = im.resize((1080, 1920), Image.LANCZOS)
+                im.save(out_path, "JPEG", quality=92)
+        except Exception as exc:  # noqa: BLE001
+            log("upscale fail:", type(exc).__name__)
+        log("pollinations ok:", os.path.getsize(out_path), "bytes")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log("pollinations fail:", type(exc).__name__, str(exc)[:120])
+        return False
 
 
 def _make_images(prompts: list) -> list:
