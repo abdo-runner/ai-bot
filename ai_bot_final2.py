@@ -8601,7 +8601,7 @@ def _channel_target() -> str:
 
 
 # ---------------------------------------------------------------- الصوت لكل مستخدم
-VOICE_CHOICES = (
+TTS_CHOICES = (
     ("بنت مصرية (الأساس)", "fish:" + FEMALE_VOICE_DEFAULT),
     ("راجل مصري", "fish:" + MALE_VOICE_DEFAULT),
     ("سلمى (edge)", "edge:ar-EG-SalmaNeural"),
@@ -8862,7 +8862,7 @@ def extra_features(bot: AsyncTeleBot) -> None:
         cur = (await ChatSetting.fetch(user.id, "voice:tts") or "").strip()
         rec = await _voice_reciter(user.id)
         now = "—"
-        for name, val in VOICE_CHOICES:
+        for name, val in TTS_CHOICES:
             if val == cur:
                 now = name
                 break
@@ -8992,7 +8992,7 @@ def extra_features(bot: AsyncTeleBot) -> None:
                                         message_id=call.message.message_id)
             return
         if action == "tts":
-            rows = [[(name, "vc:settts:%d" % i, "primary")] for i, (name, _v) in enumerate(VOICE_CHOICES)]
+            rows = [[(name, "vc:settts:%d" % i, "primary")] for i, (name, _v) in enumerate(TTS_CHOICES)]
             rows.append([("↩️ رجوع", "vc:home", "danger")])
             await bot.answer_callback_query(call.id)
             await _edit_kw(bot, "أصوات ذكية — اختار صوت الرد الصوتي:",
@@ -9002,12 +9002,19 @@ def extra_features(bot: AsyncTeleBot) -> None:
         if action.startswith("settts:"):
             try:
                 idx = int(action.split(":", 1)[1])
-                name, val = VOICE_CHOICES[idx]
-            except Exception:  # noqa: BLE001
+                entry = TTS_CHOICES[idx]
+                name = str(entry[0])
+                val = str(entry[1])
+                await ChatSetting.put(uid, "voice:tts", val)
+                await ChatSetting.put(uid, "voice:dbg", "ok|%s|%s" % (action, val))
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("extra voice set failed")
+                try:
+                    await ChatSetting.put(uid, "voice:dbg", "err|%s|%s" % (action, str(exc)[:90]))
+                except Exception:  # noqa: BLE001
+                    pass
                 await bot.answer_callback_query(call.id, "مش موجود", show_alert=True)
                 return
-            await ChatSetting.put(uid, "voice:tts", val)
-            logger.info("EXTRA-CB voice-set uid=%s val=%s", uid, val)
             await bot.answer_callback_query(call.id, "الصوت بقى: %s" % name, show_alert=False)
             return
         if action == "rec":
