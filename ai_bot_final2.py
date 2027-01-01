@@ -6767,6 +6767,58 @@ def payment_handlers(bot: AsyncTeleBot) -> None:
         except Exception:
             pass
 
+    # سؤال من صورة: أي صورة في الخاص (غير صور الدفع) → إجابة بالحل خطوة بخطوة
+    @bot.message_handler(
+        content_types=["photo"],
+        func=lambda m: (m.chat.type == "private" and m.from_user is not None
+                        and (onboard_bot.awaiting(m.from_user.id) or {}).get("step") != "photo"),
+    )
+    async def _(message: Message) -> None:
+        t0 = time.time()
+        try:
+            file_id = message.photo[-1].file_id if message.photo else ""
+            logger.info("photo-enter: file_id=%s caption=%r", bool(file_id), (message.caption or "")[:60])
+            if not file_id:
+                logger.warning("photo-exit: no file_id")
+                return
+            await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+            raw = b""
+            try:
+                info = await bot.get_file(file_id)
+                buf = io.BytesIO()
+                await bot.download_file(info.file_path, buf)
+                raw = buf.getvalue()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("photo download failed: %s: %s", type(exc).__name__, str(exc)[:120])
+            logger.info("photo download: %d bytes in %.1fs", len(raw), time.time() - t0)
+            if not raw:
+                await bot.send_message(message.chat.id,
+                                       "مقدرتش أفتح الصورة — ابعتها تاني أو اكتب السؤال نص.")
+                return
+            cap = (message.caption or "").strip()
+            ask = ("حل السؤال اللي في الصورة بالخطوات، واكتب الإجابة النهائية واضحة في سطر لوحده."
+                   if not cap else
+                   "جاوب على المطلوب في الصورة مع مراعاة النص المكتوب: %s" % cap[:300])
+            try:
+                reply = await manager.chat([{"role": "user", "content": [
+                    {"type": "text", "text": ask},
+                    {"type": "image_url",
+                     "image_url": {"url": "data:image/jpeg;base64,"
+                                          + __import__("base64").b64encode(raw).decode()}}]}],
+                    enabled=await ProviderSetting.enabled_for(message.from_user.id))
+                body = (reply.text or "").strip()
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("photo vision failed: %s", type(exc).__name__)
+                body = ""
+            logger.info("photo-exit: reply_len=%d in %.1fs", len(body), time.time() - t0)
+            if not body:
+                await bot.send_message(message.chat.id,
+                                       "مقدرتش أقرا الصورة دلوقتي — جرّب تبعتها أوضح أو اكتب السؤال نص.")
+                return
+            await bot.send_message(message.chat.id, body[:3800])
+        except Exception:  # noqa: BLE001
+            logger.exception("photo handler failed")
+
     @bot.message_handler(
         content_types=["photo"],
         func=lambda m: (m.chat.type == "private" and m.from_user is not None
