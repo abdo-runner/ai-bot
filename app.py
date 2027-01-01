@@ -5076,6 +5076,7 @@ def api_selftest_dispatch():
 # ------------------------------------------------------------------ video jobs
 VIDEO_QUEUE: dict = {}
 VIDEO_FILES: dict = {}
+VIDEO_IMG_FILES: dict = {}
 
 
 @app.get("/api/video/file/<job>.mp4")
@@ -5107,12 +5108,10 @@ def api_video_img(job: str, idx: int):
         loop = _holder.get("loop")
         if ai is None or loop is None:
             abort(503)
-        raw = asyncio.run_coroutine_threadsafe(
-            ai.KeyValue.fetch("videoimg:%s:%d" % (job, idx)), loop).result(timeout=20)
-        if not raw:
+        path = VIDEO_IMG_FILES.get((job, idx))
+        if not path or not os.path.exists(path):
             abort(404)
-        data = base64.b64decode(raw if isinstance(raw, str) else raw.decode())
-        return Response(data, mimetype="image/jpeg")
+        return send_file(path, mimetype="image/jpeg")
     except HTTPException:
         raise
     except Exception:  # noqa: BLE001
@@ -5233,12 +5232,11 @@ async def video_prepare(job_id: str, topic: str, seconds: int, style: str,
             if not raw_img:
                 continue
             data = raw_img if isinstance(raw_img, (bytes, bytearray)) else bytes(raw_img)
-            if ai is not None:
-                try:
-                    await ai.KeyValue.put("videoimg:%s:%d" % (job_id, idx),
-                                          base64.b64encode(data).decode())
-                except Exception as exc:  # noqa: BLE001
-                    log("video img store failed: %s" % type(exc).__name__)
+            # على الديسك مش في القاعدة: الصور كبيرة (٦٠٠ كيلو) والقاعدة بتبطّأ/تقطع
+            path = os.path.join(tempfile.gettempdir(), "vimg_%s_%d.jpg" % (job_id, idx))
+            with open(path, "wb") as fh:
+                fh.write(data)
+            VIDEO_IMG_FILES[(job_id, idx)] = path
             log("video image %d/%d: %d bytes" % (idx + 1, len(scenes), len(data)))
     except Exception as exc:  # noqa: BLE001
         log("video images failed: %s: %s" % (type(exc).__name__, str(exc)[:120]))
