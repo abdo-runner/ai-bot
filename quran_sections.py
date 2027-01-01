@@ -86,6 +86,7 @@ _ASCII_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234
 FAIL_PRAYER = "مش قادر أجيب المواقيت دلوقتي. جرّب تاني بعد شوية."
 
 _MEM: dict[str, str] = {}   # احتياطي لو القاعدة وقعت: الأقسام ماتقفش
+PENDING: set[int] = set()   # شاتات مستنية رقم صفحة بعد زرار البحث
 
 
 # ------------------------------------------------------------------ أدوات
@@ -104,6 +105,12 @@ def to_int(text: str) -> int | None:
         return int(digits)
     except ValueError:
         return None
+
+
+def is_number(text: str) -> bool:
+    """نص رقم صريح (عربي أو إنجليزي) وبس، عشان البحث مايمسكش كلام المستخدم العادي."""
+    raw = (text or "").strip().translate(_ASCII_DIGITS)
+    return bool(raw) and raw.isdigit()
 
 
 def clock_12(value: str) -> str:
@@ -284,6 +291,7 @@ def register(bot, kv) -> None:
         return "qs:tasbih:%s" % chat_id
 
     async def send_page(chat_id: int, page: int) -> None:
+        PENDING.discard(chat_id)
         page = max(1, min(PAGES, int(page)))
         await bot.send_photo(chat_id, PAGE_URL % page, caption=page_caption(page),
                              reply_markup=quran_kb())
@@ -294,6 +302,7 @@ def register(bot, kv) -> None:
                                          and (m.text or "").strip() == QURAN_LABEL))
     async def _(message: Message) -> None:
         chat_id = message.chat.id
+        PENDING.discard(chat_id)
         page = await get_int(page_key(chat_id), 1)
         try:
             await send_page(chat_id, page)
@@ -320,6 +329,7 @@ def register(bot, kv) -> None:
             await _answer(bot, call)
             return
         chat_id = call.message.chat.id
+        PENDING.discard(chat_id)
         try:
             step = int((call.data or "").split(":")[-1])
         except ValueError:
@@ -354,22 +364,39 @@ def register(bot, kv) -> None:
             return
         await _answer(bot, call)
         chat_id = call.message.chat.id
+        PENDING.add(chat_id)
+        cancel = InlineKeyboardMarkup(row_width=1)
+        cancel.row(InlineKeyboardButton("❌ إلغاء", callback_data="qs:cancel"))
         await bot.send_message(chat_id, "ابعت رقم الصفحة اللي عايزها (من ١ لـ %s) وأنا أجبها لك."
-                               % ar(PAGES))
-        bot.register_next_step_handler_by_chat_id(chat_id, page_step)
+                               % ar(PAGES), reply_markup=cancel)
 
-    async def page_step(message: Message) -> None:
+    @bot.callback_query_handler(func=lambda c: (c.data or "") == "qs:cancel")
+    async def _(call: CallbackQuery) -> None:
+        await _answer(bot, call, "تمام")
+        if call.message is None:
+            return
+        PENDING.discard(call.message.chat.id)
+        try:
+            await bot.edit_message_text(chat_id=call.message.chat.id,
+                                        message_id=call.message.message_id,
+                                        text="تمام، البحث اتلغى. اضغط 🔎 بحث برقم الصفحة لو حبيت.",
+                                        reply_markup=None)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # رقم صفحة بيتبعت لوحده بعد زرار البحث (مش أمر، ومش بيمسك أي كلام تاني)
+    @bot.message_handler(func=lambda m: (m.chat.type == "private" and m.from_user is not None
+                                         and m.chat.id in PENDING and is_number(m.text or "")))
+    async def _(message: Message) -> None:
         chat_id = message.chat.id
         number = to_int(message.text or "")
         if number is None:
-            await bot.send_message(chat_id, "ابعت رقم صفحة صحيح (من ١ لـ %s)، مثال: ٥٠" % ar(PAGES))
-            bot.register_next_step_handler_by_chat_id(chat_id, page_step)
             return
         if number < 1 or number > PAGES:
-            await bot.send_message(chat_id, "⚠️ رقم الصفحة لازم يكون من ١ لـ %s. المصحف %s صفحة بس."
+            await bot.send_message(chat_id, "⚠️ رقم الصفحة لازم يكون من ١ لـ %s، والمصحف %s صفحة."
                                    % (ar(PAGES), ar(PAGES)))
-            bot.register_next_step_handler_by_chat_id(chat_id, page_step)
             return
+        PENDING.discard(chat_id)
         try:
             await send_page(chat_id, number)
         except Exception:  # noqa: BLE001
@@ -380,6 +407,7 @@ def register(bot, kv) -> None:
     @bot.message_handler(func=lambda m: (m.chat.type == "private" and m.from_user is not None
                                          and (m.text or "").strip() == PRAYER_LABEL))
     async def _(message: Message) -> None:
+        PENDING.discard(message.chat.id)
         await bot.send_message(message.chat.id, "اختار محافظتك:",
                                reply_markup=cities_kb())
 
@@ -428,6 +456,7 @@ def register(bot, kv) -> None:
     @bot.message_handler(func=lambda m: (m.chat.type == "private" and m.from_user is not None
                                          and (m.text or "").strip() == TASBIH_LABEL))
     async def _(message: Message) -> None:
+        PENDING.discard(message.chat.id)
         count = await get_int(tasbih_key(message.chat.id), 0)
         await bot.send_message(message.chat.id, tasbih_text(count), parse_mode="HTML",
                                reply_markup=tasbih_kb(count))
@@ -461,6 +490,7 @@ def register(bot, kv) -> None:
         await _answer(bot, call)
         if call.message is None:
             return
+        PENDING.discard(call.message.chat.id)
         try:
             await bot.edit_message_text(chat_id=call.message.chat.id,
                                         message_id=call.message.message_id,
