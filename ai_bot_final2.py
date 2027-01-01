@@ -1508,6 +1508,7 @@ class ProviderManager:
         provider: str | None = None,
         enabled: Iterable[str] | None = None,
         model: str | None = None,
+        cap: int | None = None,
     ) -> ChatResult:
         _t_all = time.monotonic()
         messages = _with_persona(messages)
@@ -1517,7 +1518,10 @@ class ProviderManager:
             if isinstance(_item, dict) and str(_item.get("role") or "") == "user":
                 _last_user = flatten(_item.get("content"))
                 break
-        if _wants_story(_last_user):
+        if cap:
+            # سقف صريح للطلب ده (بناء المواقع بيرجّع JSON طويل بيتقطع بالسقف العادي)
+            TOKEN_CAP_OVERRIDE["value"] = int(cap)
+        elif _wants_story(_last_user):
             TOKEN_CAP_OVERRIDE["value"] = 1800
             messages = list(messages) + [{"role": "system", "content": STORY_DIRECTIVE}]
         else:
