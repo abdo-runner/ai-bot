@@ -54,10 +54,12 @@ def _req(method: str, path: str, body: dict | None = None, timeout: int = 90) ->
         return 0, {"error": f"{type(exc).__name__}: {exc}"}
 
 
-def _submit(prompt: str, size: str = "") -> str:
+def _submit(prompt: str, size: str = "", image_url: str = "") -> str:
     body = {"model": MODEL, "prompt": prompt,
             "quality": os.environ.get("BM_QUALITY", "quality"),
             "with_audio": False, "size": (size or SIZE), "fps": FPS}
+    if image_url:
+        body["image_url"] = image_url
     for attempt in range(4):
         status, res = _req("POST", "/videos/generations", body)
         if status == 200:
@@ -101,12 +103,12 @@ def _download(url: str, out: str) -> str:
     return out
 
 
-def shot(prompt: str, out: str, deadline_seconds: float = 420) -> str:
+def shot(prompt: str, out: str, deadline_seconds: float = 420, image_url: str = "") -> str:
     """لقطة واحدة: إرسال → انتظار → تنزيل. بيرفع استثناء لو فشلت."""
     started = time.time()
     try:
-        task_id = _submit(prompt)
-        logger.info("big submit ok task=%s", task_id)
+        task_id = _submit(prompt, "", image_url)
+        logger.info("big submit ok task=%s image=%s", task_id, bool(image_url))
         url = _wait(task_id, time.time() + deadline_seconds)
     except Exception as exc:  # noqa: BLE001
         if "1301" in str(exc) or "contentFilter" in str(exc):

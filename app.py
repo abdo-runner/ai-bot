@@ -5121,6 +5121,65 @@ def api_video_img(job: str, idx: int):
         abort(404)
 
 
+I2V = {}
+
+
+@app.get("/api/selftest/i2v")
+@require_api_key
+def api_selftest_i2v():
+    prompt = (request.args.get("prompt") or
+              "a white ceramic cup of dark coffee on a wooden table, morning light").strip()
+    motion = (request.args.get("motion") or "steam rising slowly, camera slowly pushes in").strip()
+    if I2V.get("running"):
+        return jsonify(ok=False, error="busy", state=dict(I2V))
+    I2V.clear()
+    I2V.update({"running": True, "started": int(time.time()), "prompt": prompt, "motion": motion})
+
+    def work():
+        try:
+            import videobig  # noqa: PLC0415
+            import ai_bot  # noqa: PLC0415
+            ai = _holder.get("ai")
+            loop = _holder.get("loop")
+            if ai is None or loop is None:
+                raise RuntimeError("bot not ready")
+            t0 = time.time()
+            raw = asyncio.run_coroutine_threadsafe(
+                ai_bot.generate_image(prompt, width=1080, height=1920), loop).result(timeout=150)
+            data = raw if isinstance(raw, (bytes, bytearray)) else bytes(raw)
+            img_path = os.path.join(tempfile.gettempdir(), "i2v_first.jpg")
+            with open(img_path, "wb") as fh:
+                fh.write(data)
+            VIDEO_IMG_FILES[("i2v", 0)] = img_path
+            I2V["image_bytes"] = len(data)
+            I2V["image_seconds"] = round(time.time() - t0, 1)
+            base = (os.environ.get("PUBLIC_URL") or "https://ai-bot-xxif.onrender.com").rstrip("/")
+            img_url = "%s/api/video/img/i2v/0.jpg" % base
+            I2V["image_url"] = img_url
+            t1 = time.time()
+            out = os.path.join(tempfile.gettempdir(), "i2v_clip.mp4")
+            path = videobig.shot(motion, out, deadline_seconds=300, image_url=img_url)
+            VIDEO_FILES["i2v"] = path
+            I2V["clip_bytes"] = os.path.getsize(path)
+            I2V["clip_seconds"] = round(time.time() - t1, 1)
+            I2V["clip_url"] = "/api/video/file/i2v.mp4"
+            I2V["ok"] = True
+        except Exception as exc:  # noqa: BLE001
+            I2V["ok"] = False
+            I2V["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:220])
+        finally:
+            I2V["running"] = False
+
+    threading.Thread(target=work, daemon=True).start()
+    return jsonify(ok=True, started=True, state=dict(I2V))
+
+
+@app.get("/api/selftest/i2v/status")
+@require_api_key
+def api_selftest_i2v_status():
+    return jsonify(state=dict(I2V))
+
+
 @app.get("/api/video/manifest")
 def api_video_manifest():
     if not _video_key_ok():
