@@ -110,20 +110,70 @@ def _secret_cipher() -> bytes:
     return hashlib.sha256(base).digest()
 
 
+def _secret_keys() -> tuple[bytes, bytes]:
+    """مفتاحين مشتقين من نفس الـseed: واحد للتشفير وواحد للتحقق (domain separation)."""
+    import hashlib
+    base = _SECRET_SEED.encode()
+    return (hashlib.sha256(b"enc:" + base).digest(),
+            hashlib.sha256(b"mac:" + base).digest())
+
+
+def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
+    """ستريم بطول المطلوب، مختلف لكل nonce — عشان مفيش إعادة استخدام."""
+    import hashlib
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        out.extend(hashlib.sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest())
+        counter += 1
+    return bytes(out[:length])
+
+
 def secret_put(name: str, value: str) -> None:
-    """يخزّن سرّ مشفّر (XOR بستريم من SECRET) — مش بيتعرض في أي واجهة."""
-    raw = value.encode()
-    key = _secret_cipher()
-    blob = bytes(b ^ key[i % len(key)] for i, b in enumerate(raw))
+    """يخزّن سرّ مشفّر بصيغة v2: nonce عشوائي لكل قيمة + HMAC للتحقق.
+
+    القديم كان XOR بستريم ثابت لنفس الـseed لكل القيم — يعني قيمتين متشفرتين
+    بيدّوا الفرق بين النصين. الجديد: ستريم مختلف لكل قيمة، وأي تعديل في المخزّن
+    بيترفض عند القراءة (HMAC).
+    """
     import base64 as _b64
-    _kv_put("secret:" + name, _b64.b64encode(blob).decode())
+    import hashlib
+    import hmac
+    import os as _os
+    enc, mac = _secret_keys()
+    raw = value.encode()
+    nonce = _os.urandom(16)
+    ct = bytes(a ^ b for a, b in zip(raw, _keystream(enc, nonce, len(raw))))
+    tag = hmac.new(mac, b"v2" + nonce + ct, hashlib.sha256).digest()
+    blob = "v2:%s:%s:%s" % (_b64.b64encode(nonce).decode(),
+                            _b64.b64encode(ct).decode(),
+                            _b64.b64encode(tag).decode())
+    _kv_put("secret:" + name, blob)
 
 
 def secret_get(name: str) -> str:
+    """بيقرأ v2 (بعد التحقق من HMAC) أو الصيغة القديمة — القديمة بتتحول أول كتابة."""
     import base64 as _b64
+    import hashlib
+    import hmac
     stored = _kv_get("secret:" + name)
     if not stored:
         return ""
+    if stored.startswith("v2:"):
+        parts = stored.split(":")
+        if len(parts) != 4:
+            return ""
+        try:
+            nonce = _b64.b64decode(parts[1].encode())
+            ct = _b64.b64decode(parts[2].encode())
+            tag = _b64.b64decode(parts[3].encode())
+        except Exception:  # noqa: BLE001
+            return ""
+        enc, mac = _secret_keys()
+        want = hmac.new(mac, b"v2" + nonce + ct, hashlib.sha256).digest()
+        if not hmac.compare_digest(want, tag):
+            return ""
+        return bytes(a ^ b for a, b in zip(ct, _keystream(enc, nonce, len(ct)))).decode(errors="ignore")
     try:
         blob = _b64.b64decode(stored.encode())
     except Exception:  # noqa: BLE001

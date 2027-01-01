@@ -193,6 +193,51 @@ def _add_route(app):
 
     app.add_url_rule("/api/selftest/gateprobe", "api_selftest_gateprobe", _view, methods=["GET"])
 
+    def _crypto():
+        """فحص تشفير أسرار الأدمن على السيرفر الحقيقي: v2 + منع التلاعب + قراءة القديم."""
+        if not _key_ok():
+            return jsonify(ok=False, error="key"), 401
+        import base64 as _b64
+        import secrets as _secrets
+        try:
+            import admin_panel  # noqa: PLC0415
+        except Exception as exc:  # noqa: BLE001
+            return jsonify(ok=False, error="admin_panel: %s" % exc), 500
+        value = "probe-" + _secrets.token_hex(4)
+        name = "probe:crypto"
+        old = "legacy-" + _secrets.token_hex(4)
+        out = {}
+        try:
+            admin_panel.secret_put(name, value)
+            raw = admin_panel._kv_get("secret:" + name) or ""
+            out["format_v2"] = raw.startswith("v2:")
+            out["roundtrip"] = admin_panel.secret_get(name) == value
+            parts = raw.split(":")
+            if len(parts) == 4:
+                ct = bytearray(_b64.b64decode(parts[2].encode()))
+                if ct:
+                    ct[0] ^= 1
+                bad = ":".join([parts[0], parts[1], _b64.b64encode(bytes(ct)).decode(), parts[3]])
+                admin_panel._kv_put("secret:" + name + ":tamper", bad)
+                out["tamper_rejected"] = admin_panel.secret_get(name + ":tamper") == ""
+            else:
+                out["tamper_rejected"] = False
+            key = admin_panel._secret_cipher()
+            blob = bytes(b ^ key[i % len(key)] for i, b in enumerate(old.encode()))
+            admin_panel._kv_put("secret:" + name + ":legacy", _b64.b64encode(blob).decode())
+            out["legacy_readable"] = admin_panel.secret_get(name + ":legacy") == old
+        except Exception as exc:  # noqa: BLE001
+            out["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:160])
+        finally:
+            for suffix in ("", ":tamper", ":legacy"):
+                try:
+                    admin_panel._exec("DELETE FROM key_values WHERE key = ?", ("secret:" + name + suffix,))
+                except Exception:  # noqa: BLE001
+                    pass
+        return jsonify(ok=True, **out)
+
+    app.add_url_rule("/api/selftest/cryptocheck", "api_selftest_cryptocheck", _crypto, methods=["GET"])
+
 
 
 try:
