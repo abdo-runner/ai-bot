@@ -5284,15 +5284,28 @@ async def video_prepare(job_id: str, topic: str, seconds: int, style: str,
     clips = []
     try:
         import videobig  # noqa: PLC0415
-        _prompts = [str((sc or {}).get("img") or "").strip() for sc in scenes]
-        _prompts = [x for x in _prompts if x]
-        plan = await asyncio.to_thread(videobig.plan_urls, topic, seconds, style or "",
-                                       None, True, "", _prompts, "1080x1920")
-        if plan.get("ok"):
+        import ai_bot  # noqa: PLC0415
+        base = (os.environ.get("PUBLIC_URL") or "https://ai-bot-xxif.onrender.com").rstrip("/")
+        _prompts = [str((sc or {}).get("img") or (sc or {}).get("text") or "").strip() for sc in scenes]
+        _prompts = [x for x in _prompts if x][:6]
+        imgs = []
+        for _i, _pr in enumerate(_prompts):
+            try:
+                _raw = await ai_bot.generate_image(_pr, width=1080, height=1920)
+                _data = _raw if isinstance(_raw, (bytes, bytearray)) else bytes(_raw)
+                _p = os.path.join(tempfile.gettempdir(), "vimg_%s_%d.jpg" % (job_id, _i))
+                with open(_p, "wb") as _fh:
+                    _fh.write(_data)
+                VIDEO_IMG_FILES[(job_id, _i)] = _p
+                imgs.append("%s/api/video/img/%s/%d.jpg" % (base, job_id, _i))
+                log("video image %d/%d: %d bytes" % (_i + 1, len(_prompts), len(_data)))
+            except Exception as _exc:  # noqa: BLE001
+                log("video image %d failed: %s" % (_i + 1, type(_exc).__name__))
+        if imgs:
+            _motions = ["slow cinematic camera push in, natural motion, no text"] * len(imgs)
+            plan = await asyncio.to_thread(videobig.plan_i2v, imgs, _motions, "1080x1920")
             clips = list(plan.get("clips") or [])
-            log("video clips: %d/%d in %ss" % (len(clips), plan.get("shots") or 0, plan.get("elapsed")))
-        else:
-            log("video clips failed: %s" % str(plan.get("error"))[:120])
+            log("video i2v clips: %d/%d in %ss" % (len(clips), len(imgs), plan.get("elapsed")))
     except Exception as exc:  # noqa: BLE001
         log("video clips error: %s: %s" % (type(exc).__name__, str(exc)[:140]))
     job = VIDEO_QUEUE.get(job_id) or {}

@@ -415,6 +415,33 @@ _VARIANTS = ("wide establishing shot", "low angle tracking shot", "close detail 
              "golden hour backlight", "blue hour wide shot", "night lights wide shot")
 
 
+def plan_i2v(images, motions, size: str = "1080x1920") -> dict:
+    """صورة→فيديو: كل صورة بتتحرك بكليب ٥ ثواني. ٣ طلبات متزامنة كحد أقصى."""
+    started = time.time()
+    results: list = [None] * len(images)
+    lock = threading.Semaphore(3)
+
+    def one(i: int) -> None:
+        with lock:
+            for attempt in range(2):
+                try:
+                    tid = _submit(motions[i], size, images[i])
+                    logger.info("i2v submit ok %d/%d", i + 1, len(images))
+                    results[i] = _wait(tid, time.time() + 420)
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    logger.info("i2v clip %d failed (%d): %s", i + 1, attempt + 1, str(exc)[:110])
+
+    threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(len(images))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=480)
+    clips = [u for u in results if u]
+    logger.info("i2v done: %d/%d in %.1fs", len(clips), len(images), time.time() - started)
+    return {"ok": bool(clips), "clips": clips, "elapsed": round(time.time() - started, 1)}
+
+
 def _vary(prompt: str) -> str:
     """وصف بديل مختلف فعليًا — لما لقطة تفشل أو يتكرر وصف."""
     pick = _VARIANTS[int(time.time() * 1000) % len(_VARIANTS)]
