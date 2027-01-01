@@ -1190,6 +1190,16 @@ async def enrich(spec: dict, hint: str = "") -> dict:
                               "desc": str(it.get("desc") or "")[:90]})
         if items:
             content["items"] = items
+        # تطبيق حجز: خيارات الخدمة تبقى خدمات النشاط نفسه (حلاقة/دقن) مش «استشارة/جلسة»
+        if spec.get("archetype") == "bookings":
+            names = [str(i["name"]).strip() for i in items if 2 <= len(str(i["name"]).strip()) <= 24][:5]
+            if len(names) >= 2:
+                for f in spec["fields"]:
+                    if f.get("k") == "service":
+                        f["opts"] = [[n, n, "s%d" % _i] for _i, n in enumerate(names)]
+                        for row in spec.get("seed") or []:
+                            if isinstance(row, dict) and row.get("service") not in (None, ""):
+                                row["service"] = f["opts"][0][2]
         spec["content"] = content
     except Exception:  # noqa: BLE001
         return spec
@@ -1988,7 +1998,7 @@ def quality_issues(spec: dict, html_text: str) -> list[str]:
     plain = [re.sub(r"<[^>]+>", "", h).strip() for h in heads]
     if any(h in GENERIC_HEADINGS for h in plain):
         issues.append("generic_heading")
-    if len(re.findall(r"<img", html_text or "")) < 2:
+    if spec.get("intent") != "app" and len(re.findall(r"<img", html_text or "")) < 2:
         issues.append("few_images")
     if not str(content.get("why") or "").strip():
         issues.append("no_why")
