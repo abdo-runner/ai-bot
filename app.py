@@ -5077,6 +5077,50 @@ def api_selftest_voicegate():
                    balance=ai.points_api().balance(uid))
 
 
+@app.get("/api/selftest/btnstyle")
+@require_api_key
+def api_selftest_btnstyle():
+    """هل تليجرام بيقبل style جوه زرار الـinline؟ بنبعت لشات غير موجود ونقرأ نوع الخطأ."""
+    import urllib.request as _ur
+    out = {"lib_supports_style": False, "api_accepted": None, "http": 0, "api_error": ""}
+    kb = None
+    try:
+        from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup  # noqa: PLC0415
+        try:
+            btn = InlineKeyboardButton("اختبار", callback_data="t:1", style="success")
+            out["lib_supports_style"] = True
+        except TypeError:
+            btn = InlineKeyboardButton("اختبار", callback_data="t:1")
+        mk = InlineKeyboardMarkup()
+        mk.row(btn)
+        kb = mk.to_dict()
+        out["keyboard"] = kb
+    except Exception as exc:  # noqa: BLE001
+        out["lib_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+    token = (os.environ.get("BOT_TOKEN") or "").strip()
+    if not token:
+        return jsonify(ok=False, error="no BOT_TOKEN", **out), 503
+    payload = {"chat_id": 1, "text": "style probe", "reply_markup": kb}
+    req = _ur.Request("https://api.telegram.org/bot%s/sendMessage" % token,
+                      data=json.dumps(payload).encode(),
+                      headers={"Content-Type": "application/json"})
+    try:
+        with _ur.urlopen(req, timeout=20) as resp:
+            out["http"] = resp.status
+            out["api_accepted"] = True
+            out["body"] = resp.read().decode()[:200]
+    except Exception as exc:  # noqa: BLE001
+        out["http"] = getattr(exc, "code", 0) or 0
+        try:
+            body = exc.read().decode()[:300]
+        except Exception:  # noqa: BLE001
+            body = str(exc)[:200]
+        out["api_error"] = body
+        low = body.lower()
+        out["api_accepted"] = ("chat not found" in low) or ("chat_id is empty" in low)
+    return jsonify(ok=True, **out)
+
+
 @app.get("/api/selftest/say/events")
 @require_api_key
 def api_selftest_say_events():
