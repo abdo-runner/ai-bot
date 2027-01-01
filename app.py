@@ -5215,7 +5215,7 @@ async def video_prepare(job_id: str, topic: str, seconds: int, style: str,
         scenes = [{"text": t, "img": i} for t, i in shots]
     job = VIDEO_QUEUE.get(job_id) or {}
     job.update({"topic": topic, "seconds": seconds, "style": style,
-                "scenes": [{"text": sc.get("text") or ""} for sc in scenes],
+                "scenes": [{"text": sc.get("text") or "", "img": sc.get("img") or ""} for sc in scenes],
                 "chat_id": chat_id, "uid": uid})
     VIDEO_QUEUE[job_id] = job
     # الصور بتتولد على الـrunner — السيرفر بيبعت نص المشاهد بس

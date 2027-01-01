@@ -115,8 +115,8 @@ def main() -> int:
     log("manifest:", manifest.get("seconds"), "s,", len(manifest.get("scenes") or []), "scenes,",
         len(manifest.get("images") or []), "images")
     # الصور بتتولد هنا على الـrunner — السيرفر بيبعت نص بس
-    prompts = [str((sc or {}).get("img") or "").strip() for sc in (manifest.get("scenes") or [])]
-    if prompts and not manifest.get("images"):
+    prompts = [str((sc or {}).get("img") or (sc or {}).get("text") or "").strip() for sc in (manifest.get("scenes") or [])]
+    if any(prompts) and not manifest.get("images"):
         manifest["images"] = _make_images(prompts)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import video_render  # noqa: PLC0415
