@@ -5270,6 +5270,57 @@ def api_selftest_hf_status():
     return jsonify(state=dict(HF))
 
 
+@app.get("/api/selftest/paycard")
+@require_api_key
+def api_selftest_paycard():
+    """يفحص مسار إشعار الأدمن: بيبعت كارت دفعة موجودة (أو تجريبية) ويرجّع النتيجة."""
+    import ai_bot  # noqa: PLC0415
+    import commerce  # noqa: PLC0415
+    pid = (request.args.get("pid") or "").strip()
+    make = (request.args.get("make") or "") == "1"
+    admin_id = 0
+    try:
+        admin_id = int((ai_bot.global_config or {}).get("admin_id") or 0)
+    except Exception:  # noqa: BLE001
+        admin_id = 0
+    out = {"admin_id": admin_id, "admin_env": (os.environ.get("ADMIN_ID") or "")[:20]}
+    if make and not pid:
+        pid = commerce.request_payment("selftest@zakai.local", 999000111,
+                                       amount_usd=float(request.args.get("usd") or 3),
+                                       method="test", sender_ref="selftest",
+                                       points=int(request.args.get("points") or 10))
+        out["created"] = pid
+    if not pid:
+        return jsonify(ok=False, error="محتاج pid أو make=1", **out)
+    row = commerce.payment(int(pid)) or {}
+    out["payment"] = {k: row.get(k) for k in ("id", "amount_usd", "points", "status",
+                                              "photo_file_id", "sender_ref", "tg_id")}
+    bot = _holder.get("bot")
+    loop = _holder.get("loop")
+    if bot is None or loop is None:
+        out["error"] = "bot not ready"
+        return jsonify(ok=False, **out)
+    text = "دفعة تجريبية للفحص: #%s · %s$ · %s نقطة" % (row.get("id"), row.get("amount_usd"),
+                                                       row.get("points"))
+    photo = row.get("photo_file_id") or ""
+    started = time.time()
+    try:
+        if photo:
+            fut = asyncio.run_coroutine_threadsafe(
+                bot.send_photo(admin_id, photo, caption=text[:1000]), loop)
+        else:
+            fut = asyncio.run_coroutine_threadsafe(bot.send_message(admin_id, text), loop)
+        msg = fut.result(timeout=45)
+        out["sent"] = True
+        out["message_id"] = getattr(msg, "message_id", None)
+        out["chat_id"] = getattr(getattr(msg, "chat", None), "id", None)
+    except Exception as exc:  # noqa: BLE001
+        out["sent"] = False
+        out["send_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:220])
+    out["seconds"] = round(time.time() - started, 2)
+    return jsonify(ok=bool(out.get("sent")), **out)
+
+
 @app.get("/api/video/manifest")
 def api_video_manifest():
     if not _video_key_ok():
