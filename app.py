@@ -359,6 +359,26 @@ def _boot() -> None:
         except Exception as exc:  # noqa: BLE001
             log(f"join prime failed: {type(exc).__name__}: {exc}")
 
+        # تسخين الموديل والجلسة: أول رسالة بعد أي ريستارت كانت بتاخد ~١٨ ث
+        def _warm_model() -> None:
+            try:
+                time.sleep(8)
+                mgr = getattr(ai, "manager", None)
+                if mgr is None:
+                    return
+                t0 = time.time()
+                fut = asyncio.run_coroutine_threadsafe(
+                    mgr.chat([{"role": "user", "content": "قول كلمة واحدة: تمام"}]), loop)
+                fut.result(timeout=60)
+                log("model warm-up ok in %.1fs" % (time.time() - t0))
+            except Exception as exc:  # noqa: BLE001
+                log("model warm-up failed: %s: %s" % (type(exc).__name__, str(exc)[:120]))
+
+        try:
+            threading.Thread(target=_warm_model, daemon=True).start()
+        except Exception as exc:  # noqa: BLE001
+            log("model warm-up thread failed: %s" % type(exc).__name__)
+
         # لوحة الأدمن: جداول/أعمدة جديدة + نسخة احتياطية قبل أي تغيير في المخطط.
         try:
             import admin_panel  # noqa: PLC0415
