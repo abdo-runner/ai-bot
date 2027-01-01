@@ -935,10 +935,21 @@ def register(app) -> None:
         request_text = str(payload.get("request") or "")[:800]
 
         def ask(messages):
+            # موديل لغوي عادي بس — مش مسار البوت الكامل (اللي بيروح لبحث/أخبار)
             def factory(ai):
                 async def go():
-                    res = await ai.manager.chat(messages)
-                    return getattr(res, "text", "") or ""
+                    for name in ("gemini", "gemini2", "openrouter"):
+                        provider = getattr(ai, name, None)
+                        if provider is None:
+                            continue
+                        try:
+                            res = await provider.chat(messages)
+                        except Exception:  # noqa: BLE001
+                            continue
+                        text = getattr(res, "text", "") or ""
+                        if text.strip():
+                            return text
+                    return ""
                 return go()
             return _run(factory, timeout=60)
 
