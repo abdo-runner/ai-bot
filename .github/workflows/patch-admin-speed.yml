@@ -1,0 +1,19 @@
+name: patch-admin-speed
+on:
+  workflow_dispatch:
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: apply
+        run: |
+          set -e
+          curl -s https://api.github.com/repos/abdo-runner/ai-bot/issues/1 -o /tmp/issue.json
+          python3 -c "import json;print(json.load(open('/tmp/issue.json'))['body'],end='')" > /tmp/p.py
+          python3 /tmp/p.py
+          git config user.email bot@zakai.local
+          git config user.name zakai-bot
+          git add -A
+          git commit -m "admin: cache overview+counts, points screen as buttons, point price 0.3, mandatory subchannels" || true
+          git push
