@@ -47,6 +47,7 @@ DEFAULT_POINTS = {
     "channel_daily_points": 100,
     # الشحن — السوق مصري بس دلوقتي، والعملة جزء من الإعداد
     # الباقات: كل باقة اسمها ونقاطها وسعرها بالدولار — مفيش سعر للنقطة في الكود
+    "packages_v": 2,
     "topups": [
         {"name": "١٠٠ نقطة", "points": 100, "price_usd": 60.0},
         {"name": "٥٠ نقطة", "points": 50, "price_usd": 30.0},
@@ -119,11 +120,8 @@ def config() -> dict:
                         except (TypeError, ValueError):
                             pass
                 tops = saved.get("topups")
-                # الباقات القديمة (ج.م، من غير اسم ومن غير سعر دولار) بتتبدّل بالجديدة مرة واحدة
-                legacy = bool(tops) and any(
-                    not isinstance(item, dict) or "name" not in item or "price_usd" not in item
-                    for item in (tops if isinstance(tops, list) else []))
-                if legacy:
+                # ترحيل مرة واحدة: أي باقات محفوظة قبل نسخة الباقات بالدولار بتتبدّل بالافتراضية
+                if int(saved.get("packages_v") or 0) < 2:
                     cfg["topups"] = json.loads(json.dumps(DEFAULT_POINTS["topups"]))
                     accounts._exec(conn, "INSERT INTO key_values (key, value) VALUES (?,?)"
                                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
