@@ -8444,6 +8444,19 @@ async def _edit_kw(bot, text, chat_id, message_id, reply_markup=None):
     except Exception:  # noqa: BLE001
         logger.exception("extra edit failed")
 
+TEST_IDS = {int(x) for x in (os.getenv("TEST_IDS") or "").replace(";", ",").split(",") if x.strip().isdigit()}
+
+
+def is_test_user(uid) -> bool:
+    """مستخدم تجريبي/وهمي: مايوصلش إشعار للمالك ولا يتخزن له أثر. أرقام تلجرام الحقيقية أكبر من ده."""
+    try:
+        value = int(uid)
+    except Exception:  # noqa: BLE001
+        return False
+    if value in TEST_IDS:
+        return True
+    return value < 100000000
+
 ATT_LIMIT_FALLBACK = 40
 TK_PENDING: set = set()          # مستخدمين مستنيين يكتبوا نص التذكرة
 TK_REPLY: dict = {}              # أدمن بيرد على تذكرة → رقم التذكرة
@@ -8814,13 +8827,20 @@ def extra_features(bot: AsyncTeleBot) -> None:
             admin = int((os.getenv("ADMIN_ID") or "0").strip() or 0)
         except Exception:  # noqa: BLE001
             admin = 0
-        if admin:
+        if is_test_user(uid):
+            try:
+                await ChatSetting.put(0, "tk:notify", "skip|%s|%s" % (uid, tid))
+            except Exception:  # noqa: BLE001
+                pass
+            logger.info("ticket notify skipped (test user) uid=%s tid=%s", uid, tid)
+        elif admin:
             try:
                 await bot.send_message(
                     admin,
                     "🎫 تذكرة جديدة #%d من %s (tg %s)\n\n%s" % (tid, user.display_name or "?", uid, text[:1200]),
                     reply_markup=inline([[("✍️ رد", "tk:reply:%d" % tid, "primary"),
                                           ("✅ قفل", "tk:close:%d" % tid, "danger")]]))
+                await ChatSetting.put(0, "tk:notify", "sent|%s|%s" % (uid, tid))
             except Exception:  # noqa: BLE001
                 logger.exception("ticket notify failed")
 
