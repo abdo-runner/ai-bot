@@ -4091,9 +4091,8 @@ def chat_command(bot: AsyncTeleBot) -> None:
             if answer and answer.strip() and message.chat.type == "private":
                 await ChatSetting.put(user.id, "rc:answer", answer[:3000])
                 await _lib_add(user.id, prompt, answer)
-                await send_result_card(bot, message.chat.id, user)
         except Exception:  # noqa: BLE001
-            logger.exception("result card failed")
+            logger.exception("result save failed")
         # رسالة مكتوبة → رد مكتوب بس. مفيش صوت ومفيش خلط.
         await Usage.bump(user.id)
     @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("bf:"))
@@ -4884,8 +4883,8 @@ async def voice_points_gate(bot, chat_id: int, uid: int, answer: str, text: str 
     lang = "en" if detect_locale(from_user, text).startswith("en") else "ar"
     if answer:
         await bot.send_message(chat_id, answer)
-    await bot.send_message(chat_id, points_text(VOICE_GATE_TEXT, VOICE_GATE_TEXT_EN, lang)
-                           + _gate_links_text(uid, lang))
+    await bot.send_message(chat_id, points_text(VOICE_GATE_TEXT, VOICE_GATE_TEXT_EN, lang),
+                           reply_markup=voice_gate_markup(uid, lang))
     return True
 
 
@@ -9363,6 +9362,7 @@ async def _lib_send(bot: AsyncTeleBot, chat_id: int, uid: int) -> None:
 def install_no_keyboard(bot: AsyncTeleBot) -> int:
     """أي كيبورد (رد أو inline) في شات المستخدم بيتشال قبل الإرسال — الأزرار بقت كلام."""
     done = 0
+    from telebot.types import ReplyKeyboardMarkup, ReplyKeyboardRemove  # noqa: PLC0415
     names = ("send_message", "reply_to", "send_photo", "send_video", "send_audio",
              "send_voice", "send_document", "send_animation", "edit_message_text",
              "edit_message_caption")
@@ -9373,25 +9373,17 @@ def install_no_keyboard(bot: AsyncTeleBot) -> int:
 
         def make(inner):
             async def wrapper(*args, **kwargs):
-                if kwargs.get("reply_markup") is not None:
-                    kwargs["reply_markup"] = None
+                markup = kwargs.get("reply_markup")
+                # الكيبورد الدائم تحت الشات بيتشال (ويختفي من عند اللي عنده)،
+                # وأزرار الـinline اللي اتفقنا عليها (بوابة النقاط مثلًا) بتفضل زي ما هي.
+                if isinstance(markup, ReplyKeyboardMarkup):
+                    kwargs["reply_markup"] = ReplyKeyboardRemove()
                 return await inner(*args, **kwargs)
             wrapper._no_kb = True
             return wrapper
 
         try:
             setattr(bot, name, make(orig))
-            done += 1
-        except Exception:  # noqa: BLE001
-            pass
-    if getattr(bot, "edit_message_reply_markup", None) is not None:
-
-        async def _noop(*args, **kwargs):
-            return None
-
-        _noop._no_kb = True
-        try:
-            bot.edit_message_reply_markup = _noop
             done += 1
         except Exception:  # noqa: BLE001
             pass
