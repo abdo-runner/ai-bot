@@ -1397,12 +1397,19 @@ async def cf_image(text: str, width: int = 1024, height: int = 1024,
     token = (os.environ.get("CF_API_TOKEN") or "").strip()
     if not (account and token):
         return None
-    boundary = "----zakai" + secrets.token_hex(8)
-    parts = []
-    for field, value in (("prompt", text), ("width", str(int(width))), ("height", str(int(height)))):
-        parts.append("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
-                     % (boundary, field, value))
-    body = ("".join(parts) + "--%s--\r\n" % boundary).encode("utf-8")
+    # flux-2-klein بياخد multipart/form-data (prompt + width + height) وبيرجع بايتات.
+    # flux-1-schnell بياخد JSON ويرجع base64 — كل موديل بشكله.
+    if "flux-2" in model:
+        boundary = "----zakai" + secrets.token_hex(8)
+        parts = []
+        for field, value in (("prompt", text), ("width", str(int(width))), ("height", str(int(height)))):
+            parts.append("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                         % (boundary, field, value))
+        body = ("".join(parts) + "--%s--\r\n" % boundary).encode("utf-8")
+        content_type = "multipart/form-data; boundary=%s" % boundary
+    else:
+        body = json.dumps({"prompt": text, "steps": 4}).encode("utf-8")
+        content_type = "application/json"
     url = ("https://api.cloudflare.com/client/v4/accounts/%s/ai/run/%s"
            % (account, model))
     try:
@@ -1412,7 +1419,7 @@ async def cf_image(text: str, width: int = 1024, height: int = 1024,
                 url,
                 data=body,
                 headers={"Authorization": "Bearer " + token,
-                         "Content-Type": "multipart/form-data; boundary=%s" % boundary},
+                         "Content-Type": content_type},
             ) as response:
                 status = response.status
                 ctype = (response.headers.get("Content-Type") or "").lower()
