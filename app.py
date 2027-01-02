@@ -323,6 +323,28 @@ async def _setup_telegram_ui(bot) -> None:
         log(f"menu button failed: {type(exc).__name__}: {exc}")
 
 
+def _supervise_boot() -> None:
+    """حارس الإقلاع: لو الـloop وقع أو الإقلاع فشل، يرجّع تاني بمهلة متزايدة ويسجّل السبب."""
+    delay = 5
+    for attempt in range(1, 6):
+        _holder["error"] = None
+        try:
+            _boot()
+        except Exception as exc:  # noqa: BLE001
+            _holder["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:200])
+        if not _holder.get("error") and STATE.get("ready"):
+            if attempt > 1:
+                log("supervisor: الإقلاع نجح في المحاولة %s" % attempt)
+            return
+        STATE["ready"] = False
+        STATE["last_error"] = _holder.get("error") or STATE.get("last_error") or "unknown"
+        log("supervisor: الإقلاع وقع (%s) — إعادة بعد %sث (محاولة %s)"
+            % (STATE["last_error"][:120], delay, attempt))
+        time.sleep(delay)
+        delay = min(delay * 2, 60)
+    log("supervisor: فشل الإقلاع 5 مرات — /healthz هيقول الحقيقة")
+
+
 def _boot() -> None:
     """يتشغّل في thread جوه عملية الخدمة: يعمل loop جديد + بوت + يحمّل الملف الأصلي."""
     loop = asyncio.new_event_loop()
@@ -492,7 +514,7 @@ def ensure_booted() -> None:
         STATE["pid"] = pid
         STATE["hb"] = None
         _holder["ready"] = threading.Event()
-        thread = threading.Thread(target=_boot, name="ai-bot-loop", daemon=True)
+        thread = threading.Thread(target=_supervise_boot, name="ai-bot-loop", daemon=True)
         _holder["thread"] = thread
         thread.start()
     _holder["ready"].wait(timeout=90)
@@ -4166,6 +4188,12 @@ def connect_youtube_callback():
 def stats():
     """حالة عامة فقط. أي تفاصيل أو نص مستخدم محتاجة SETUP_KEY — عزل بين المستخدمين."""
     out = dict(STATE)
+    _now = int(time.time())
+    _last = STATE.get("last_update_at") or 0
+    _hb = STATE.get("hb") or 0
+    out["updates_age"] = (_now - _last) if _last else None
+    out["hb_age"] = (_now - _hb) if _hb else None
+    out["stale"] = bool(STATE.get("ready")) and bool(_hb) and (_now - _hb) < 30 and (_now - _last) > 120
     ai = _holder.get("ai")
     try:
         ai.start_warmer()
@@ -4175,7 +4203,8 @@ def stats():
     if not (SETUP_KEY and key and hmac.compare_digest(key, SETUP_KEY)):
         return jsonify({k: out.get(k) for k in ("bot_id", "bot_username", "ready", "pid",
                                                 "updates", "processing", "last_update_at",
-                                                "hb", "last_error") if k in out})
+                                                "hb", "last_error", "updates_age", "hb_age",
+                                                "stale") if k in out})
     timing = getattr(ai, "VOICE_TIMING", None) if ai is not None else None
     if isinstance(timing, dict):
         out["voice_timing"] = dict(timing)
