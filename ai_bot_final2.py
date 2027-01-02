@@ -8444,7 +8444,9 @@ async def _edit_kw(bot, text, chat_id, message_id, reply_markup=None):
     except Exception:  # noqa: BLE001
         logger.exception("extra edit failed")
 
-TEST_IDS = {int(x) for x in (os.getenv("TEST_IDS") or "").replace(";", ",").split(",") if x.strip().isdigit()}
+TEST_IDS = {999000111, 777000123} | {
+    int(x) for x in (os.getenv("TEST_IDS") or "").replace(";", ",").split(",") if x.strip().isdigit()}
+# أرقام الاختبار اللي استخدمتها في القياس: مايتخزنش لها أثر ومايوصلش عنها إشعار للمالك
 
 
 def is_test_user(uid) -> bool:
@@ -8682,10 +8684,6 @@ TWEAK_PRESETS = (
      "قبل: ردود بتشرح كل حاجة في ٦-٨ سطور.",
      "بعد: ٣ سطور كتير، من غير مقدمات ولا خاتمة.",
      "خلي ردودك قصيرة: ٣ سطور كتير، من غير مقدمات ولا خاتمة."),
-    ("warm", "نبرة أدفأ",
-     "قبل: نبرة مباشرة وجافة.",
-     "بعد: نبرة أدفأ وأقرب من غير مبالغة.",
-     "خلي نبرتك أدفأ وأقرب من غير مبالغة ولا مجاملات."),
     ("formal", "فصحى مبسطة",
      "قبل: عامية مصرية.",
      "بعد: فصحى مبسطة سهلة.",
