@@ -5968,11 +5968,13 @@ async def video_prepare(job_id: str, topic: str, seconds: int, style: str,
 def video_request(chat_id: int, uid: int, topic: str, seconds: int = 30,
                   style: str = "") -> str:
     """فيديو حقيقي محلي (صور + تعليق صوتي + ffmpeg) وإلا مسار GitHub القديم."""
-    engine = (os.environ.get("VIDEO_ENGINE") or "local").strip().lower()
     ai = _holder.get("ai")
     bot = _holder.get("bot")
     loop = _holder.get("loop")
-    if engine == "local" and ai is not None and bot is not None and loop is not None \
+    # المسار المحلي هو الافتراضي لأنه بيسلّم mp4 فعلي. مسار GitHub يشتغل بس لو
+    # VIDEO_ENGINE=gh صريح، وأي فشل محلي بيرجع للمسار القديم بدل ما يسيبه وعد.
+    _engine = (os.environ.get("VIDEO_ENGINE") or "local").strip().lower()
+    if _engine != "gh" and ai is not None and bot is not None and loop is not None \
             and hasattr(ai, "video_job"):
         async def _run_local() -> None:
             try:
