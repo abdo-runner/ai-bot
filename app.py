@@ -5402,6 +5402,7 @@ def api_selftest_extra():
         try:
             res["voice"] = await ai.ChatSetting.fetch(uid, "voice:tts") or ""
             res["vdbg"] = await ai.ChatSetting.fetch(uid, "voice:dbg") or ""
+            res["notify"] = await ai.ChatSetting.fetch(0, "tk:notify") or ""
             res["reciter"] = await ai.ChatSetting.fetch(uid, "voice:reciter") or ""
         except Exception:  # noqa: BLE001
             pass
@@ -5417,6 +5418,31 @@ def api_selftest_extra():
             res["tweaks"] = list(ai.TWEAKS.get("lines") or [])
         except Exception:  # noqa: BLE001
             res["tweaks"] = []
+        if request.args.get("clean"):
+            removed = []
+            try:
+                kept = []
+                for item in await ai._tickets_load():
+                    if ai.is_test_user(item.get("uid")):
+                        removed.append(item.get("id"))
+                    else:
+                        kept.append(item)
+                await ai._tickets_save(kept)
+                res["tickets_removed"] = removed
+            except Exception as exc:  # noqa: BLE001
+                res["tickets_error"] = str(exc)[:120]
+            try:
+                db = ai.ChatSetting.db()
+                cur = await db.execute("DELETE FROM chat_settings WHERE chat_id > 0 AND chat_id < 100000000")
+                res["settings_deleted"] = getattr(cur, "rowcount", None)
+            except Exception as exc:  # noqa: BLE001
+                res["settings_error"] = str(exc)[:120]
+            try:
+                await ai.KeyValue.put("tweaks:active", "[]")
+                await ai.KeyValue.put("tweaks:log", "[]")
+                res["tweaks_reset"] = True
+            except Exception as exc:  # noqa: BLE001
+                res["tweaks_error"] = str(exc)[:120]
         if set_att is not None:
             try:
                 bucket = time.strftime("%Y-%m-%dT%H", time.gmtime())
