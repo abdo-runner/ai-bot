@@ -449,7 +449,9 @@ class Database:
     def __init__(self, path: str = "bot.db") -> None:
         self.path = path
         self._conn = None
-        self._lock = asyncio.Lock()
+        # قفل لكل event loop على حدة. القفل الواحد كان بيربط نفسه بأول loop
+        # ويفضل مربوط بيه، فأي loop جديد كان بيقع بـ "Lock is bound to a different event loop".
+        self._locks: dict = {}
         self._remote = bool(TURSO_URL)
     async def connect(self) -> Database:
         if self._conn is None:
@@ -462,6 +464,18 @@ class Database:
                 self._conn.execute("PRAGMA journal_mode=WAL")
                 self._conn.execute("PRAGMA foreign_keys=ON")
         return self
+
+    def _lock(self):
+        """قفل خاص بالـloop الشغال دلوقتي — مش قفل عام مربوط بأول loop."""
+        try:
+            key = id(asyncio.get_running_loop())
+        except RuntimeError:
+            key = 0
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks = {key: lock}
+        return lock
 
     def _as_dict(self, cursor, row):
         if row is None:
@@ -477,7 +491,7 @@ class Database:
         return self._conn
     async def execute(self, sql: str, params: Params = ()) -> int:
         """ Returns lastrowid for inserts, rowcount for the rest."""
-        async with self._lock:
+        async with self._lock():
             return await asyncio.to_thread(self._execute, sql, params)
     def _execute(self, sql: str, params: Params) -> int:
         cursor = self.conn.execute(sql, params)
@@ -487,7 +501,7 @@ class Database:
         def run():
             cursor = self.conn.execute(sql, params)
             return self._as_dict(cursor, cursor.fetchone())
-        async with self._lock:
+        async with self._lock():
             return await asyncio.to_thread(run)
     async def fetchall(self, sql: str, params: Params = ()) -> list[dict[str, Any]]:
         def run():
@@ -497,7 +511,7 @@ class Database:
                 cols = [d[0] for d in (cursor.description or [])]
                 return [dict(zip(cols, row)) for row in rows]
             return [dict(row) for row in rows]
-        async with self._lock:
+        async with self._lock():
             return await asyncio.to_thread(run)
     async def close(self) -> None:
         if self._conn is not None:
@@ -1889,18 +1903,34 @@ async def load_text_overrides() -> dict:
             TEXT_OVERRIDES[f"{language}:{raw}"] = row.get("value") or ""
     return TEXT_OVERRIDES
 _events: dict[int, asyncio.Event] = {}
+_event_loops: dict[int, int] = {}
 def drafts_new_id() -> int:
     return secrets.randbits(31) or 1
 def drafts_register(draft_id: int) -> asyncio.Event:
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = 0
     event = asyncio.Event()
     _events[draft_id] = event
+    _event_loops[draft_id] = loop_id
     return event
 def drafts_cancel(draft_id: int) -> None:
     event = _events.get(draft_id)
-    if event is not None:
-        event.set()
+    if event is None:
+        return
+    try:
+        same_loop = _event_loops.get(draft_id) == id(asyncio.get_running_loop())
+    except RuntimeError:
+        same_loop = False
+    if not same_loop:  # حدث مربوط بـloop قديم — مايتمسكش
+        _events.pop(draft_id, None)
+        _event_loops.pop(draft_id, None)
+        return
+    event.set()
 def drafts_unregister(draft_id: int) -> None:
     _events.pop(draft_id, None)
+    _event_loops.pop(draft_id, None)
 def filter_private(message: Message) -> bool:
     return message.chat.type == "private"
 def filter_group(message: Message) -> bool:
@@ -2026,7 +2056,14 @@ async def typing_indicator(bot, chat_id: int, action: str = "typing", interval: 
     بعدّاد، وبيتقفل لما آخر واحد يخلص.
     """
     key = (int(chat_id), str(action))
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = 0
     entry = _TYPING.get(key)
+    if entry is not None and entry.get("loop") != loop_id:
+        entry = None  # ثريد من loop قديم — ارميه وابدأ واحد جديد
+        _TYPING.pop(key, None)
     if entry is not None:
         entry["n"] += 1
     else:
@@ -2034,7 +2071,7 @@ async def typing_indicator(bot, chat_id: int, action: str = "typing", interval: 
             while True:
                 await _typing_send(bot, chat_id, action, interval)
                 await asyncio.sleep(interval)
-        entry = {"task": asyncio.create_task(loop()), "n": 1}
+        entry = {"task": asyncio.create_task(loop()), "n": 1, "loop": loop_id}
         _TYPING[key] = entry
     try:
         yield
