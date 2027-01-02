@@ -5433,7 +5433,11 @@ def api_selftest_extra():
                 res["tickets_error"] = str(exc)[:120]
             try:
                 db = ai.ChatSetting.db()
-                cur = await db.execute("DELETE FROM chat_settings WHERE chat_id > 0 AND chat_id < 100000000")
+                test_ids = sorted(getattr(ai, "TEST_IDS", set()) | {999000111, 777000123})
+                marks = ",".join(str(int(x)) for x in test_ids)
+                cur = await db.execute(
+                    "DELETE FROM chat_settings WHERE chat_id IN (%s) OR (chat_id > 0 AND chat_id < 100000000)"
+                    % marks)
                 res["settings_deleted"] = getattr(cur, "rowcount", None)
             except Exception as exc:  # noqa: BLE001
                 res["settings_error"] = str(exc)[:120]
