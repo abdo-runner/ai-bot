@@ -1398,8 +1398,11 @@ async def cf_image(text: str, width: int = 1024, height: int = 1024,
     if not (account and token):
         return None
     boundary = "----zakai" + secrets.token_hex(8)
-    body = ("--%s\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n%s\r\n"
-            "--%s--\r\n" % (boundary, text, boundary)).encode("utf-8")
+    parts = []
+    for field, value in (("prompt", text), ("width", str(int(width))), ("height", str(int(height)))):
+        parts.append("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                     % (boundary, field, value))
+    body = ("".join(parts) + "--%s--\r\n" % boundary).encode("utf-8")
     url = ("https://api.cloudflare.com/client/v4/accounts/%s/ai/run/%s"
            % (account, model))
     try:
@@ -1411,12 +1414,19 @@ async def cf_image(text: str, width: int = 1024, height: int = 1024,
                 headers={"Authorization": "Bearer " + token,
                          "Content-Type": "multipart/form-data; boundary=%s" % boundary},
             ) as response:
-                payload = await response.text()
                 status = response.status
+                ctype = (response.headers.get("Content-Type") or "").lower()
+                if status < 400 and ctype.startswith("image/"):
+                    # الرد بيرجع بايتات الصورة نفسها
+                    return await response.read()
+                payload = await response.text()
         if status >= 400:
             logger.warning("cf image HTTP %s %s", status, payload[:120])
             return None
-        data = json.loads(payload)
+        try:
+            data = json.loads(payload)
+        except Exception:  # noqa: BLE001
+            return None
         b64 = ((data.get("result") or {}).get("image") or "")
         if not b64:
             logger.warning("cf image: no image field")
@@ -3932,6 +3942,17 @@ def chat_command(bot: AsyncTeleBot) -> None:
             if not await points_gate_ids(bot, message.chat.id, _uid_now, "image", _img_lang):
                 _tmark("image_gate_block", _t0, _cid)
                 return
+            if not await image_quota_ok(_uid_now):
+                try:
+                    await asyncio.to_thread(points_api().refund, _uid_now, "image", "image-quota")
+                except Exception:  # noqa: BLE001
+                    logger.warning("image quota refund failed")
+                await bot.send_message(
+                    message.chat.id,
+                    "وصلت الحد اليومي للصور (%d صورة في اليوم). جرّب تاني بكرة." % IMAGE_DAILY_CAP)
+                _tmark("image_quota_block", _t0, _cid)
+                return
+            await image_quota_bump(_uid_now)
             _IMG_LAST_SUBJECT[_uid_now] = {"subject": _subject, "at": time.time()}
             logger.info("image request accepted: subject=%r", _subject[:120])
             try:
@@ -3947,6 +3968,8 @@ def chat_command(bot: AsyncTeleBot) -> None:
             if raw:
                 try:
                     await bot.send_photo(message.chat.id, photo=raw, caption=_subject[:200])
+                    if message.chat.type == "private":
+                        await send_result_card(bot, message.chat.id, user)
                 except Exception:  # noqa: BLE001
                     logger.exception("send photo failed")
                 _tmark("image_done", _t0, _cid)
@@ -8903,6 +8926,14 @@ def extra_features(bot: AsyncTeleBot) -> None:
                 logger.exception("ticket reply send failed")
         await bot.send_message(aid, "اتبعت الرد على #%d." % tid)
 
+    # ---------- فيديو حقيقي من الكلام ----------
+    @bot.message_handler(func=lambda m: _wants_video(m.text or ""), content_types=["text"])
+    async def _video_intent(message: Message) -> None:
+        user = await get_user(message.from_user)
+        uid = int(message.from_user.id)
+        await bot.send_message(message.chat.id, "تمام، بعمل الفيديو دلوقتي — دقيقة كده.")
+        asyncio.create_task(video_job(bot, message.chat.id, uid, (message.text or "").strip(), user))
+
     # ---------- القدرات بالكلام مش بالأزرار ----------
     @bot.message_handler(func=lambda m: (
         _wants_voice_menu(m.text or "") or _wants_library(m.text or "")
@@ -9493,3 +9524,116 @@ def _pending_number(text: str):
     if raw.isdigit() and len(raw) <= 2:
         return int(raw)
     return None
+
+
+# ================== صور وفيديو حقيقيين: كوتة يومية + محرّك فيديو ==================
+IMAGE_DAILY_CAP = int((os.getenv("IMAGE_DAILY_CAP") or "40").strip() or 40)
+
+
+def _today() -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
+async def image_quota_ok(uid: int) -> bool:
+    """٤٠ صورة في اليوم لكل مستخدم — نفس كوتة القنوات ما تتاكلش."""
+    if is_unlimited(int(uid)):
+        return True
+    try:
+        raw = await ChatSetting.fetch(uid, "img:day") or ""
+        day, _, cnt = raw.partition(":")
+        if day != _today():
+            return True
+        return int(cnt or 0) < IMAGE_DAILY_CAP
+    except Exception:  # noqa: BLE001
+        return True
+
+
+async def image_quota_bump(uid: int) -> int:
+    if is_unlimited(int(uid)):
+        return 0
+    try:
+        raw = await ChatSetting.fetch(uid, "img:day") or ""
+        day, _, cnt = raw.partition(":")
+        used = int(cnt or 0) if day == _today() else 0
+        used += 1
+        await ChatSetting.put(uid, "img:day", "%s:%d" % (_today(), used))
+        return used
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+VIDEO_WORDS = ("اعمل فيديو", "اعملي فيديو", "اعمل لي فيديو", "انشاء فيديو", "إنشاء فيديو",
+               "عايز فيديو", "عاوز فيديو", "فيديو عن", "اصنع فيديو", "سجل فيديو",
+               "make a video", "create a video", "generate a video")
+
+
+def _wants_video(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low or len(low) > 200:
+        return False
+    return any(k in low for k in VIDEO_WORDS)
+
+
+async def make_video_file(prompt: str, uid: int) -> tuple:
+    """فيديو mp4 حقيقي: ٣ صور + تعليق صوتي + ffmpeg. بيرجع (path, error)."""
+    import tempfile  # noqa: PLC0415
+    tmp = tempfile.mkdtemp(prefix="zakai-vid-")
+    scenes = [prompt, prompt + " — wide establishing shot", prompt + " — close-up detail"]
+    for i, scene in enumerate(scenes, 1):
+        raw = await generate_image(scene, width=768, height=1344)
+        if not raw:
+            return "", "مقدرتش أطلع صور الفيديو"
+        with open(os.path.join(tmp, "img%02d.jpg" % i), "wb") as fh:
+            fh.write(raw)
+    audio = b""
+    try:
+        _, _, audio = await speak((prompt or "").strip()[:400] or "فيديو", "female")
+    except Exception:  # noqa: BLE001
+        audio = b""
+    audio_path = os.path.join(tmp, "voice.mp3")
+    if audio:
+        with open(audio_path, "wb") as fh:
+            fh.write(audio)
+    out = os.path.join(tmp, "out.mp4")
+    try:
+        import imageio_ffmpeg  # noqa: PLC0415
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as exc:  # noqa: BLE001
+        return "", "ffmpeg مش متاح: %s" % type(exc).__name__
+    cmd = [exe, "-y", "-hide_banner", "-loglevel", "error",
+           "-framerate", "1/4", "-i", os.path.join(tmp, "img%02d.jpg")]
+    if audio:
+        cmd += ["-i", audio_path]
+    cmd += ["-c:v", "libx264", "-r", "25", "-pix_fmt", "yuv420p"]
+    if audio:
+        cmd += ["-c:a", "aac", "-shortest"]
+    cmd += [out]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=240)
+    except Exception as exc:  # noqa: BLE001
+        return "", "ffmpeg وقف: %s" % type(exc).__name__
+    if proc.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) < 20000:
+        return "", "ffmpeg فشل: " + (proc.stderr or b"").decode("utf-8", "replace")[:160]
+    return out, ""
+
+
+async def video_job(bot: AsyncTeleBot, chat_id: int, uid: int, prompt: str, user) -> None:
+    """مسار الفيديو: يوعد مرة واحدة، وبعدها لازم مخرج أو فشل صريح."""
+    try:
+        path, err = await make_video_file(prompt, uid)
+        if not path:
+            await bot.send_message(chat_id, "مقدرتش أطلع الفيديو — %s." % (err or "سبب غير معروف"))
+            return
+        try:
+            with open(path, "rb") as fh:
+                await bot.send_video(chat_id, fh, caption=(prompt or "")[:150])
+            try:
+                await send_result_card(bot, chat_id, user)
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            with suppress(Exception):
+                os.remove(path)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("video job failed")
+        await bot.send_message(chat_id, "مقدرتش أطلع الفيديو — %s." % type(exc).__name__)
