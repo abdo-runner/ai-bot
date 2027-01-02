@@ -4312,6 +4312,12 @@ def chat_command(bot: AsyncTeleBot) -> None:
     async def _(message: Message) -> None:
         text = (message.text or "").strip()
         low = text.lower()
+        try:  # الأقسام بالكلام: قرآن/مواقيت/تسبيح/قرّاء قبل أي حاجة تانية
+            import quran_sections  # noqa: PLC0415
+            if await quran_sections.try_text(bot, message, text):
+                return
+        except Exception:  # noqa: BLE001
+            logger.exception("quran text router failed")
         if await banned_guard(bot, message.chat.id, int(message.from_user.id), text):
             return
         _auto_lang = "ar" if looks_arabic(text) else "en"
@@ -8357,7 +8363,7 @@ def register(bot: AsyncTeleBot) -> None:
     admin_button_handler(bot)
     try:  # أقسام القرآن ومواقيت الصلاة والتسبيح: أزرار بس، من غير أي أمر ظاهر
         import quran_sections  # noqa: PLC0415
-        quran_sections.register(bot, KeyValue)
+        quran_sections.register(bot, KeyValue, reciters=_reciters)
     except Exception:  # noqa: BLE001
         logger.exception("quran sections register failed")
     video_publish_handler(bot)

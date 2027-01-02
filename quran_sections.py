@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -259,8 +260,12 @@ def tasbih_text(count: int) -> str:
 
 
 # ------------------------------------------------------------------ التسجيل
-def register(bot, kv) -> None:
-    """kv = كلاس KeyValue بتاع البوت (تخزين دائم في Turso)."""
+def register(bot, kv, reciters=None) -> None:
+    """kv = كلاس KeyValue بتاع البوت (تخزين دائم في Turso).
+
+    reciters = دالة async بترجّع لستة القرّاء (من ai_bot_final2).
+    """
+    CTX["reciters"] = reciters
 
     async def get_value(key: str, default: str = "") -> str:
         try:
@@ -566,6 +571,9 @@ def register(bot, kv) -> None:
         await set_value("qs:prayer:offset", str(offset), ttl=OFFSET_TTL)
         return offset
 
+    CTX.update(send_page=send_page, get_int=get_int, get_value=get_value,
+               set_value=set_value, fetch_timings=fetch_timings, local_now=local_now,
+               page_key=page_key, tasbih_key=tasbih_key)
     logger.info("quran sections registered")
 
 
@@ -574,3 +582,208 @@ async def _answer(bot, call: CallbackQuery, text: str | None = None) -> None:
         await bot.answer_callback_query(call.id, text or None)
     except Exception:  # noqa: BLE001
         pass
+
+
+# ------------------------------------------------------------------ الكلام بدل الأزرار
+_SURAH_RAW = "الفاتحة 1|البقرة 2|آل عمران 50|النساء 77|المائدة 106|الأنعام 128|الأعراف 151|الأنفال 177|التوبة 187|يونس 208|هود 221|يوسف 235|الرعد 249|ابراهيم 255|الحجر 262|النحل 267|الإسراء 282|الكهف 293|مريم 305|طه 312|الأنبياء 322|الحج 332|المؤمنون 342|النور 350|الفرقان 359|الشعراء 367|النمل 377|القصص 385|العنكبوت 396|الروم 404|لقمان 411|السجدة 415|الأحزاب 418|سبإ 428|فاطر 434|يس 440|الصافات 446|ص 453|الزمر 458|غافر 467|فصلت 477|الشورى 483|الزخرف 489|الدخان 496|الجاثية 499|الأحقاف 502|محمد 507|الفتح 511|الحجرات 515|ق 518|الذاريات 520|الطور 523|النجم 526|القمر 528|الرحمن 531|الواقعة 534|الحديد 537|المجادلة 542|الحشر 545|الممتحنة 549|الصف 551|الجمعة 553|المنافقون 554|التغابن 556|الطلاق 558|التحريم 560|الملك 562|القلم 564|الحاقة 566|المعارج 568|نوح 570|الجن 572|المزمل 574|المدثر 575|القيامة 577|الانسان 578|المرسلات 580|النبإ 582|النازعات 583|عبس 585|التكوير 586|الإنفطار 587|المطففين 587|الإنشقاق 589|البروج 590|الطارق 591|الأعلى 591|الغاشية 592|الفجر 593|البلد 594|الشمس 595|الليل 595|الضحى 596|الشرح 596|التين 597|العلق 597|القدر 598|البينة 598|الزلزلة 599|العاديات 599|القارعة 600|التكاثر 600|العصر 601|الهمزة 601|الفيل 601|قريش 602|الماعون 602|الكوثر 602|الكافرون 603|النصر 603|المسد 603|الإخلاص 604|الفلق 604|الناس 604"
+SURAHS = tuple((p.rsplit(" ", 1)[0], int(p.rsplit(" ", 1)[1])) for p in _SURAH_RAW.split("|"))
+
+
+def _norm(text: str) -> str:
+    """تطبيع عربي للمقارنة: من غير تشكيل ولا همزات ولا علامات."""
+    t = (text or "").translate(_ASCII_DIGITS)
+    t = re.sub(r"[\u064B-\u0652\u0670\u0640]", "", t)
+    for a, b in (("\u0623", "\u0627"), ("\u0625", "\u0627"), ("\u0622", "\u0627"),
+                 ("\u0649", "\u064A"), ("\u0629", "\u0647"), ("\u0624", "\u0648"),
+                 ("\u0626", "\u064A")):
+        t = t.replace(a, b)
+    t = re.sub(r"[^\w\s]", " ", t)
+    return re.sub(r"\s+", " ", t).strip().lower()
+
+
+def _bare(name: str) -> str:
+    return name[2:] if name.startswith("\u0627\u0644") else name
+
+
+def _has(t: str, word: str) -> bool:
+    return bool(re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", t))
+
+
+_SURAH_NORM = tuple((_norm(n), p) for n, p in SURAHS)
+_CITY_NORM = tuple((_norm(n), n, e) for n, e in CITIES)
+
+
+def surah_page(text: str) -> int | None:
+    t = _norm(text)
+    best = None
+    for name, page in _SURAH_NORM:
+        for form in {name, _bare(name)}:
+            if len(form) >= 3 and _has(t, form) and (best is None or len(form) > best[0]):
+                best = (len(form), page)
+    return best[1] if best else None
+
+
+def find_city(text: str):
+    t = _norm(text)
+    for name, ar_name, en in _CITY_NORM:
+        if _has(t, _bare(name)):
+            return ar_name, en
+    return None
+
+CTX: dict = {}          # الدوال اللي جوه register()، عشان الكلام يوصلها
+
+PRAYER_WORDS = ("مواقيت", "المواقيت", "موعد الصلاه", "ميعاد الصلاه", "اوقات الصلاه",
+                "اذان", "الاذان", "وقت الصلاه")
+PRAYER_KEYS = (("الفجر", "Fajr"), ("الشروق", "Sunrise"), ("الظهر", "Dhuhr"),
+               ("العصر", "Asr"), ("المغرب", "Maghrib"), ("العشاء", "Isha"))
+TASBIH_WORDS = ("تسبيح", "التسبيح", "سبح", "سبحان", "استغفر")
+READER_WORDS = ("قاري", "القاري", "قراء", "القراء", "استمع", "اسمع", "اسمعلي", "سمعني")
+NEXT_WORDS = ("التالي", "تالي", "اللي بعده", "بعدها")
+PREV_WORDS = ("السابق", "سابق", "اللي قبله", "قبلها")
+QURAN_WORDS = ("مصحف", "المصحف", "قران", "القران")
+
+
+def _prayer_in(t: str):
+    for name, key in PRAYER_KEYS:
+        if _has(t, _norm(name)):
+            return key
+    return None
+
+
+def _is_prayer(t: str) -> bool:
+    if any(_has(t, _norm(w)) for w in PRAYER_WORDS):
+        return True
+    return bool(_prayer_in(t)) and any(w in t for w in ("امتي", "امتى", "وقت", "كام", "النهارده"))
+
+
+def _is_tasbih(t: str) -> bool:
+    return t in {"سبح", "سبحان", "تسبيح", "التسبيح"} or any(_has(t, _norm(w)) for w in TASBIH_WORDS[:2])
+
+
+def _is_readers(t: str) -> bool:
+    return any(_has(t, _norm(w)) for w in READER_WORDS)
+
+
+def _is_quran(t: str) -> bool:
+    return any(_has(t, _norm(w)) for w in QURAN_WORDS) or _has(t, "سوره")
+
+
+def _kbd(rows):
+    kb = InlineKeyboardMarkup(row_width=1)
+    for label, data in rows:
+        kb.row(InlineKeyboardButton(label, callback_data=data))
+    return kb
+
+
+async def _send_tasbih(bot, chat_id: int) -> None:
+    count = await CTX["get_int"](CTX["tasbih_key"](chat_id), 0)
+    await bot.send_message(chat_id, tasbih_text(count), parse_mode="HTML",
+                           reply_markup=tasbih_kb(count))
+
+
+async def _send_prayer(bot, chat_id: int, text: str) -> None:
+    city = find_city(text) or await _last_city()
+    city_ar, city_en = city
+    body, payload, now = FAIL_PRAYER, None, None
+    try:
+        payload = await CTX["fetch_timings"](city_ar, city_en)
+        now = await CTX["local_now"]()
+        body = prayer_text(city_ar, payload, now)
+        await CTX["set_value"]("qs:city", city_en)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("prayer text fetch failed: %s", type(exc).__name__)
+    focus = _prayer_in(_norm(text))
+    if payload and now and focus:
+        raw = str((payload.get("timings") or {}).get(focus) or "").split(" ")[0]
+        if raw:
+            body = "🕌 %s النهاردة: <b>%s</b>\n\n%s" % (
+                AR_NAME.get(focus, focus), clock_12(raw), body)
+    await bot.send_message(chat_id, body, parse_mode="HTML", reply_markup=cities_kb())
+
+
+async def _last_city():
+    try:
+        saved = await CTX["get_value"]("qs:city", "Cairo")
+    except Exception:  # noqa: BLE001
+        saved = "Cairo"
+    for name, en in CITIES:
+        if en == saved:
+            return name, en
+    return CITIES[0]
+
+
+async def _send_quran(bot, chat_id: int, page) -> None:
+    if page is None:
+        page = await CTX["get_int"](CTX["page_key"](chat_id), 1)
+    try:
+        await CTX["send_page"](chat_id, page)
+        await CTX["set_value"]("qs:nav:%s" % chat_id, str(int(time.time())))
+    except Exception:  # noqa: BLE001
+        logger.exception("quran text open failed")
+        await bot.send_message(chat_id, "مش قادر أعرض صفحة المصحف دلوقتي. جرّب تاني بعد شوية.")
+
+
+async def _nav(bot, chat_id: int, t: str) -> bool:
+    key = "qs:nav:%s" % chat_id
+    last = await CTX["get_int"](key, 0)
+    if not last or int(time.time()) - last > 3600:
+        return False
+    page = await CTX["get_int"](CTX["page_key"](chat_id), 1)
+    page += 1 if t in {_norm(w) for w in NEXT_WORDS} else -1
+    if page < 1:
+        await bot.send_message(chat_id, "دي أول صفحة في المصحف 📖")
+        return True
+    if page > PAGES:
+        await bot.send_message(chat_id, "دي آخر صفحة في المصحف 📖")
+        return True
+    await _send_quran(bot, chat_id, page)
+    return True
+
+
+async def _send_reciters(bot, chat_id: int, text: str) -> bool:
+    getter = CTX.get("reciters")
+    reciters = []
+    if getter is not None:
+        try:
+            reciters = list(await getter() or [])
+        except Exception:  # noqa: BLE001
+            reciters = []
+    if not reciters:
+        await bot.send_message(chat_id, "لستة القرّاء مش جاهزة دلوقتي. جرّب تاني بعد شوية.")
+        return True
+    t = _norm(text)
+    hit = -1
+    for i, rec in enumerate(reciters):
+        words = [_norm(w) for w in str(rec.get("name") or "").split()]
+        if any(len(w) >= 4 and _has(t, w) for w in words):
+            hit = i
+            break
+    order = ([hit] if hit >= 0 else []) + [i for i in range(len(reciters)) if i != hit]
+    head = ("🎧 %s — دوس عليه:" % reciters[hit]["name"]) if hit >= 0 else "🎧 القرّاء — دوس على اللي تحبه:"
+    rows = [(reciters[i]["name"], "vc:setrec:%d" % i) for i in order[:8]]
+    await bot.send_message(chat_id, head, reply_markup=_kbd(rows))
+    return True
+
+
+async def try_text(bot, message, text) -> bool:
+    """بيرجّع True لو الرسالة دي بتاعة قسم من الأقسام واتردّ عليها."""
+    if not CTX or not (text or "").strip():
+        return False
+    chat_id = message.chat.id
+    t = _norm(text)
+    if _is_tasbih(t):
+        await _send_tasbih(bot, chat_id)
+        return True
+    if _is_readers(t):
+        return await _send_reciters(bot, chat_id, text)
+    if _is_prayer(t):
+        await _send_prayer(bot, chat_id, text)
+        return True
+    if t in {_norm(w) for w in NEXT_WORDS + PREV_WORDS}:
+        return await _nav(bot, chat_id, t)
+    found = re.search(r"صفحه\s*(\d{1,3})", t)
+    page = int(found.group(1)) if found else surah_page(text)
+    if page is not None or _is_quran(t):
+        await _send_quran(bot, chat_id, page)
+        return True
+    return False
