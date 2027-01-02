@@ -501,8 +501,8 @@ def _boot() -> None:
     loop.run_forever()
 
 
-def ensure_booted() -> None:
-    """يضمن إن الـloop شغال جوه العملية الحالية (بعد أي fork)."""
+def _kick_boot() -> None:
+    """يشغّل الإقلاع لو مش شغال — من غير ما يستنى."""
     if os.environ.get("ZAKAI_NO_BOOT", "").strip() == "1":
         return  # وضع الفحص الذاتي: من غير بوت ومن غير شبكة
     pid = os.getpid()
@@ -517,6 +517,13 @@ def ensure_booted() -> None:
         thread = threading.Thread(target=_supervise_boot, name="ai-bot-loop", daemon=True)
         _holder["thread"] = thread
         thread.start()
+
+
+def ensure_booted() -> None:
+    """يضمن إن الـloop شغال جوه العملية الحالية (بعد أي fork)."""
+    _kick_boot()
+    if os.environ.get("ZAKAI_NO_BOOT", "").strip() == "1":
+        return
     _holder["ready"].wait(timeout=90)
 
 
@@ -1260,9 +1267,14 @@ def _channel_fast_path(bot, ai, msg: dict) -> bool:
 
 @app.post("/telegram/<secret>")
 def hook(secret: str):
-    ensure_booted()
+    # ممنوع نستنى الإقلاع جوه الويبهوك: تليجرام بيعتبر الطلب فاشل بعد ~٦٠ ثانية
+    # (ده كان سبب "Read timeout expired" وضياع رسايل المستخدمين).
+    # بنرجّع 503 بسرعة، وتليجرام يعيد المحاولة لحد ما البوت يبقى جاهز.
+    _kick_boot()
     if not SECRET or secret != SECRET:
         abort(404)
+    if not STATE.get("ready"):
+        return jsonify(ok=False, error="booting"), 503
     bot = _holder["bot"]
     if bot is None:
         return jsonify(ok=False, error=_holder["error"] or "البوت لسه بيقوم"), 503
