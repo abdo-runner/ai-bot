@@ -4884,8 +4884,8 @@ async def voice_points_gate(bot, chat_id: int, uid: int, answer: str, text: str 
     lang = "en" if detect_locale(from_user, text).startswith("en") else "ar"
     if answer:
         await bot.send_message(chat_id, answer)
-    await bot.send_message(chat_id, points_text(VOICE_GATE_TEXT, VOICE_GATE_TEXT_EN, lang),
-                           reply_markup=voice_gate_markup(uid, lang))
+    await bot.send_message(chat_id, points_text(VOICE_GATE_TEXT, VOICE_GATE_TEXT_EN, lang)
+                           + _gate_links_text(uid, lang))
     return True
 
 
@@ -8309,6 +8309,10 @@ async def _boot_broadcast(bot) -> None:
 
 
 def register(bot: AsyncTeleBot) -> None:
+    try:  # صفر أزرار في شات المستخدم — أول حاجة تتظبط قبل أي هاندلر
+        install_no_keyboard(bot)
+    except Exception:  # noqa: BLE001
+        logger.exception("no-keyboard install failed")
     try:  # الإضافات الأولى عشان أزرارها تسبق معالج النص العام
         extra_features(bot)
     except Exception:  # noqa: BLE001
@@ -8900,6 +8904,54 @@ def extra_features(bot: AsyncTeleBot) -> None:
                 logger.exception("ticket reply send failed")
         await bot.send_message(aid, "اتبعت الرد على #%d." % tid)
 
+    # ---------- القدرات بالكلام مش بالأزرار ----------
+    @bot.message_handler(func=lambda m: (
+        _wants_voice_menu(m.text or "") or _wants_library(m.text or "")
+        or _wants_support(m.text or "") or _wants_topup(m.text or "")
+        or (m.from_user is not None and int(m.from_user.id) in NUM_PENDING
+            and _pending_number(m.text or "") is not None)), content_types=["text"])
+    async def _talk_intents(message: Message) -> None:
+        user = await get_user(message.from_user)
+        uid = int(message.from_user.id)
+        text = (message.text or "").strip()
+        num = _pending_number(text)
+        if num is not None:
+            try:
+                pending_voice = (await ChatSetting.fetch(uid, "voice:pending") or "") == "1"
+                pending_lib = (await ChatSetting.fetch(uid, "lib:pending") or "") == "1"
+            except Exception:  # noqa: BLE001
+                pending_voice = pending_lib = False
+            if pending_voice and 1 <= num <= len(TTS_CHOICES):
+                entry = TTS_CHOICES[num - 1]
+                await ChatSetting.put(uid, "voice:tts", str(entry[1]))
+                await ChatSetting.put(uid, "voice:pending", "0")
+                NUM_PENDING.discard(uid)
+                await bot.send_message(message.chat.id, "تمام، الصوت بقى: %s" % str(entry[0]))
+                return
+            if pending_lib:
+                items = await _lib_load(uid)
+                if 1 <= num <= len(items):
+                    await ChatSetting.put(uid, "lib:pending", "0")
+                    NUM_PENDING.discard(uid)
+                    await bot.send_message(message.chat.id, (items[num - 1].get("a") or "")[:3500])
+                    return
+            NUM_PENDING.discard(uid)
+            await bot.send_message(message.chat.id, "الرقم ده مش في اللستة — ابعت «صوتي» أو «مكتبتي» من الأول.")
+            return
+        if _wants_voice_menu(text):
+            await _send_voice_menu(bot, message.chat.id, user)
+            return
+        if _wants_library(text):
+            await _send_library_text(bot, message.chat.id, uid)
+            return
+        if _wants_topup(text):
+            await _send_topup_text(bot, message.chat.id, uid, user)
+            return
+        if _wants_support(text):
+            TK_PENDING.add(uid)
+            await bot.send_message(message.chat.id, "اكتب مشكلتك في رسالة واحدة وأنا أوصلها لصاحب البوت.")
+            return
+
     # ---------- أزرار النص (مفيش أوامر ظاهرة) ----------
     @bot.message_handler(func=lambda m: (m.text or "").strip() == TICKET_LABEL, content_types=["text"])
     async def _ticket_entry(message: Message) -> None:
@@ -9304,3 +9356,148 @@ async def _lib_send(bot: AsyncTeleBot, chat_id: int, uid: int) -> None:
             for i, it in enumerate(items[:8])]
     await bot.send_message(chat_id, "📚 مكتبتك — آخر %d نتيجة:" % min(len(items), 8),
                            reply_markup=inline(rows))
+
+
+# ================== صفر أزرار في شات المستخدم: البوت يتكلم زي شخص ==================
+
+def install_no_keyboard(bot: AsyncTeleBot) -> int:
+    """أي كيبورد (رد أو inline) في شات المستخدم بيتشال قبل الإرسال — الأزرار بقت كلام."""
+    done = 0
+    names = ("send_message", "reply_to", "send_photo", "send_video", "send_audio",
+             "send_voice", "send_document", "send_animation", "edit_message_text",
+             "edit_message_caption")
+    for name in names:
+        orig = getattr(bot, name, None)
+        if orig is None or getattr(orig, "_no_kb", False):
+            continue
+
+        def make(inner):
+            async def wrapper(*args, **kwargs):
+                if kwargs.get("reply_markup") is not None:
+                    kwargs["reply_markup"] = None
+                return await inner(*args, **kwargs)
+            wrapper._no_kb = True
+            return wrapper
+
+        try:
+            setattr(bot, name, make(orig))
+            done += 1
+        except Exception:  # noqa: BLE001
+            pass
+    if getattr(bot, "edit_message_reply_markup", None) is not None:
+
+        async def _noop(*args, **kwargs):
+            return None
+
+        _noop._no_kb = True
+        try:
+            bot.edit_message_reply_markup = _noop
+            done += 1
+        except Exception:  # noqa: BLE001
+            pass
+    logger.info("no-keyboard installed on %s methods", done)
+    return done
+
+
+def _topup_url(uid: int) -> str:
+    base = (os.getenv("PUBLIC_URL") or "https://ai-bot-xxif.onrender.com").rstrip("/")
+    return "%s/topup?uid=%s" % (base, int(uid))
+
+
+def _gate_links_text(uid: int, lang: str = "ar") -> str:
+    """بدل أزرار بوابة النقاط: اللينكات نص عادي جوه الرسالة."""
+    link = ""
+    try:
+        link = _referral_url(uid)
+    except Exception:  # noqa: BLE001
+        link = ""
+    if lang == "en":
+        out = "\n\n💳 Top up: %s" % _topup_url(uid)
+        if link:
+            out += "\n🎁 Invite a friend: %s" % link
+        return out
+    out = "\n\n💳 اشحن نقاط: %s" % _topup_url(uid)
+    if link:
+        out += "\n🎁 دعوة صاحبك: %s" % link
+    return out
+
+
+VOICE_LIST_HEAD = ("أصواتي المتاحة — اكتب الرقم اللي تحبه:\n"
+                   "1) بنت مصرية (الأساس)\n2) راجل مصري\n3) سلمى\n4) شاكر")
+VOICE_LIST_HEAD_EN = ("My voices — send the number you like:\n"
+                      "1) Egyptian girl (default)\n2) Egyptian man\n3) Salma\n4) Shakir")
+
+
+NUM_PENDING: set = set()   # مستخدمين مستنيين يختاروا رقم من لستة (صوت/مكتبة)
+
+
+def _wants_voice_menu(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low or len(low) > 40:
+        return False
+    return any(k in low for k in ("صوتي", "غيّر الصوت", "غير الصوت", "اختار الصوت", "الاصوات",
+                                  "الأصوات", "my voice", "change voice"))
+
+
+def _wants_library(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low or len(low) > 40:
+        return False
+    return any(k in low for k in ("مكتبتي", "المكتبه", "المكتبة", "نتائجي", "my library"))
+
+
+def _wants_support(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low or len(low) > 60:
+        return False
+    return any(k in low for k in ("عندي مشكلة", "عايز اشتكي", "عايز أشتكي", "الدعم", "شكوى",
+                                  "مشكلة في البوت", "support", "complain"))
+
+
+def _wants_topup(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low or len(low) > 40:
+        return False
+    return any(k in low for k in ("اشحن", "أشحن", "شحن نقاط", "باقات", "top up", "topup"))
+
+
+async def _send_voice_menu(bot, chat_id: int, user) -> None:
+    head = VOICE_LIST_HEAD_EN if _ui_text(user, "ar", "en") == "en" else VOICE_LIST_HEAD
+    await ChatSetting.put(user.id, "voice:pending", "1")
+    NUM_PENDING.add(int(user.id))
+    await bot.send_message(chat_id, head)
+
+
+async def _send_library_text(bot, chat_id: int, uid: int) -> None:
+    items = await _lib_load(uid)
+    if not items:
+        await bot.send_message(chat_id, "مكتبتك فاضية — كل نتيجة بتتحفظ هنا أوتوماتيك.")
+        return
+    lines = ["📚 آخر نتائجك:"]
+    for i, item in enumerate(items[:5], 1):
+        lines.append("%d) %s" % (i, (item.get("q") or "بدون سؤال")[:60]))
+    lines.append("\nاكتب رقم النتيجة وأنا أبعتهالك تاني.")
+    await ChatSetting.put(uid, "lib:pending", "1")
+    NUM_PENDING.add(int(uid))
+    await bot.send_message(chat_id, "\n".join(lines))
+
+
+async def _send_topup_text(bot, chat_id: int, uid: int, user) -> None:
+    lines = []
+    try:
+        for item in points_api().topup_options()[:6]:
+            lines.append("• %s — %s نقطة — %s %s" % (
+                item.get("name") or "", item.get("points") or "", item.get("price") or "",
+                item.get("currency") or ""))
+    except Exception:  # noqa: BLE001
+        lines = []
+    body = "💳 الباقات المتاحة:\n" + ("\n".join(lines) if lines else "الباقات مش جاهزة دلوقتي.")
+    body += "\n\nللدخول على صفحة الشحن: %s" % _topup_url(uid)
+    await bot.send_message(chat_id, body)
+
+
+def _pending_number(text: str):
+    raw = (text or "").strip().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    if raw.isdigit() and len(raw) <= 2:
+        return int(raw)
+    return None
